@@ -14,7 +14,7 @@ mirror_repository:
     - apk add --no-cache git git-lfs
     - |
       case "$CI_PROJECT_PATH" in
-        StarPilotHQ/StarBot|StarPilotHQ/polaris-relay|StarPilotHQ/agnos-builder|StarPilotHQ/agnos-kernel-sdm845)
+        StarPilotHQ/docs|StarPilotHQ/StarBot|StarPilotHQ/polaris-relay|StarPilotHQ/agnos-builder|StarPilotHQ/agnos-kernel-sdm845)
           repository=${CI_PROJECT_PATH#*/}
           ;;
         *) echo "No upstream mapping for $CI_PROJECT_PATH" >&2; exit 1 ;;
