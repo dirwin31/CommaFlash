@@ -76,8 +76,16 @@ export function planForkSpace(reserved, partition, blocks, writes) {
 }
 
 export async function stageUserdata(base, partition, directory, status, username, wifi, expectedBlocks, fork) {
-  const response = await fetch(new URL('userdata.json', base), {credentials:'omit', cache:'no-cache'});
-  if (response.status === 404 || (response.ok && !response.headers.get('content-type')?.includes('application/json'))) {
+  const fetchBundle = async (file, options = {}) => {
+    try {
+      return await fetch(new URL(file, base), {credentials:'omit', ...options});
+    } catch {
+      throw new BundleUnavailable('Could not connect to download the offline installer');
+    }
+  };
+  const response = await fetchBundle('userdata.json', {cache:'no-cache'});
+  if (response.status === 404 || response.status >= 500 ||
+      (response.ok && !response.headers.get('content-type')?.includes('application/json'))) {
     throw new BundleUnavailable('Clean recovery image is unavailable for this branch and device. No data was erased.');
   }
   if (!response.ok) throw new Error('Could not download clean recovery metadata (HTTP ' + response.status + ')');
@@ -85,7 +93,8 @@ export async function stageUserdata(base, partition, directory, status, username
   const writes = planUserdata(manifest, partition, expectedBlocks);
   const forkSpace = fork ? planForkSpace(manifest.fork,partition,manifest.blocks,writes) : [];
   if (fork && fork.size > 1024 ** 3) throw new Error('Fork installer exceeds userdata capacity');
-  const download = await fetch(new URL('userdata.bin', base), {credentials:'omit'});
+  const download = await fetchBundle('userdata.bin');
+  if (download.status === 404 || download.status >= 500) throw new BundleUnavailable('Offline installer download is unavailable');
   if (!download.ok || !download.body) throw new Error('Could not download the offline installer');
   const file = await directory.getFileHandle('userdata.bin', {create:true});
   const hash = sha256.create();

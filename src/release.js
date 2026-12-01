@@ -1,4 +1,4 @@
-import {browserRef, github} from './github.js';
+import {browserRef, COMMIT, github, STAR_PILOT_MIRROR} from './github.js';
 
 const SOURCE = 'https://raw.githubusercontent.com/StarPilotHQ/StarPilot';
 const HARDWARE = 'openpilot/common/hardware/comma';
@@ -49,15 +49,25 @@ async function read(url, format, options = {}) {
 
 export async function loadRelease(branch) {
   if (!validBranch(branch)) throw new Error('Unknown StarPilot branch');
-  const resolved = await browserRef('StarPilotHQ/StarPilot',branch);
-  const sha = resolved?.revision ?? (await read('https://api.github.com/repos/StarPilotHQ/StarPilot/commits/' + branch, 'json', {cache:'no-cache'})).sha;
-  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) throw new Error('Invalid StarPilot revision');
-  const base = SOURCE + '/' + sha;
-  const [env, main, c3] = await Promise.all([
-    read(base + '/launch_env.sh', 'text'),
-    read(base + '/' + HARDWARE + '/agnos.json', 'json'),
-    read(base + '/' + HARDWARE + '/agnos-c3.json', 'json'),
-  ]);
+  const files = ['launch_env.sh', HARDWARE + '/agnos.json', HARDWARE + '/agnos-c3.json'];
+  const inputs = url => Promise.all(files.map((path, index) => read(url(path), index ? 'json' : 'text')));
+  let revision, data, mirror = false;
+  try {
+    const resolved = await browserRef('StarPilotHQ/StarPilot',branch).catch(() => null);
+    const sha = resolved?.revision ?? (await read('https://api.github.com/repos/StarPilotHQ/StarPilot/commits/' + branch, 'json', {cache:'no-cache'})).sha;
+    if (!COMMIT.test(sha ?? '')) throw new Error('Invalid StarPilot revision');
+    revision = sha;
+    data = await inputs(path => SOURCE + '/' + revision + '/' + path);
+  } catch {
+    mirror = true;
+    if (!revision) {
+      const ref = await read(STAR_PILOT_MIRROR + '/branches/' + branch, 'json', {cache:'no-cache'});
+      if (ref.name !== branch || !COMMIT.test(ref.commit?.id ?? '')) throw new Error('Invalid GitLab branch information');
+      revision = ref.commit.id;
+    }
+    data = await inputs(path => STAR_PILOT_MIRROR + '/files/' + encodeURIComponent(path) + '/raw?ref=' + revision);
+  }
+  const [env, main, c3] = data;
   const version = env.match(/^\s*export AGNOS_VERSION=["']?(\d+(?:\.\d+)+)["']?\s*$/m)?.[1];
   if (!version) throw new Error('Could not read the AGNOS version for ' + branch);
   const images = parseImages(main);
@@ -66,7 +76,7 @@ export async function loadRelease(branch) {
   if (abl(c3Images) === NEWER_ABL || abl(c3Images) === abl(images)) {
     throw new Error('AGNOS bootloader manifests do not match the supported hardware families');
   }
-  return {version, revision:sha, images, c3Images};
+  return {version, revision, images, c3Images, mirror};
 }
 
 export async function loadForkRelease(fork, flash = true) {

@@ -7,6 +7,20 @@ export default {
   async fetch(request, env) {
     const target = new URL(request.url);
     const path = target.pathname;
+    if (path.startsWith('/official-pack/')) {
+      const match = path.match(/^\/official-pack\/(stable|testing)\/([a-f0-9]{40})$/);
+      if (request.method !== 'GET' || !match) return new Response(null,{status:404});
+      const response = await fetch('https://gitlab.com/StarPilotHQ/starpilot.git/git-upload-pack', {
+        method:'POST',
+        redirect:'error',
+        headers:{'content-type':'application/x-git-upload-pack-request','accept':'application/x-git-upload-pack-result'},
+        body:packRequest(match[2]),
+      });
+      if (!response.ok || !response.headers.get('content-type')?.includes('git-upload-pack-result')) {
+        return new Response(null,{status:502});
+      }
+      return new Response(response.body,{headers:{'content-type':'application/octet-stream','cache-control':'no-store'}});
+    }
     if (path.startsWith('/fork-ref/')) {
       const project = path.slice(10);
       const branch = target.searchParams.get('branch');

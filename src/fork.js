@@ -1,6 +1,7 @@
 import { sha1 } from '@noble/hashes/sha1';
 import { bytesToHex } from '@noble/hashes/utils';
-import { COMMIT, github, submoduleRepo } from './github.js';
+import { COMMIT, github, STAR_PILOT_MIRROR, submoduleRepo } from './github.js';
+import { validBranch } from './release.js';
 
 const CAPACITY = 1024 ** 3;
 
@@ -107,10 +108,29 @@ export async function copyGitPack(source, writer, max, progress = () => {}) {
 export async function stageFork(fork, directory, status) {
   status('Reading ' + fork.repo + ' and its pinned submodules');
   const repos = await discoverRepos(fork);
+  return stagePacks(fork.branch, repos, entry => '/fork-pack/' + entry.repo + '/' + entry.revision, directory, status);
+}
+
+export async function stageOfficialMirror(branch, revision, directory, status) {
+  if (!validBranch(branch) || !COMMIT.test(revision)) throw new Error('Invalid official recovery revision');
+  const file = path => fetch(STAR_PILOT_MIRROR + '/files/' + path + '?ref=' + revision, {
+    credentials:'omit', redirect:'error', signal:AbortSignal.timeout(15000),
+  });
+  const [launcher, modules] = await Promise.all([file('launch_openpilot.sh'), file('.gitmodules')]);
+  if (!launcher.ok || modules.status !== 404) throw new Error('Could not verify the official GitLab checkout');
+  const metadata = await launcher.json();
+  if (metadata.commit_id !== revision || metadata.execute_filemode !== true || metadata.file_path !== 'launch_openpilot.sh') {
+    throw new Error('GitLab did not supply the pinned executable launcher');
+  }
+  const repos = [{repo:'StarPilotHQ/StarPilot',revision,path:''}];
+  return stagePacks(branch, repos, () => '/official-pack/' + branch + '/' + revision, directory, status);
+}
+
+async function stagePacks(branch, repos, packUrl, directory, status) {
   const packs = [];
   let remaining = CAPACITY - 65548;
   for (const [i, entry] of repos.entries()) {
-    const response = await fetch('/fork-pack/' + entry.repo + '/' + entry.revision, {credentials:'omit'});
+    const response = await fetch(packUrl(entry), {credentials:'omit'});
     if (!response.ok || !response.body) throw new Error('Could not download Git objects for ' + entry.repo);
     const file = await directory.getFileHandle('git-pack-' + i,{create:true});
     const writer = await file.createWritable();
@@ -128,7 +148,7 @@ export async function stageFork(fork, directory, status) {
     packs.push(stored);
     remaining -= entry.size;
   }
-  const metadata = new TextEncoder().encode(JSON.stringify({branch:fork.branch,repos}));
+  const metadata = new TextEncoder().encode(JSON.stringify({branch,repos}));
   if (metadata.length > 65536) throw new Error('Fork recovery manifest exceeds 64 KiB');
   const size = new DataView(new ArrayBuffer(4));
   size.setUint32(0,metadata.length,true);

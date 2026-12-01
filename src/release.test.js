@@ -35,3 +35,36 @@ test('uses one live revision for each branch and preserves its mirror order', as
     fetchMock.mockRestore();
   }
 });
+
+test('falls back for official channels and pins every GitLab input to one commit', async () => {
+  const stable = '1'.repeat(40);
+  const testing = '2'.repeat(40);
+  const gitlabCalls = [];
+  const fetchMock = spyOn(globalThis,'fetch').mockImplementation(async url => {
+    const path = new URL(url);
+    if (path.hostname === 'api.github.com') {
+      return url.endsWith('/stable') ? new Response(null,{status:404}) : Response.json({sha:testing});
+    }
+    if (path.hostname === 'raw.githubusercontent.com') return new Response(null,{status:503});
+    expect(path.hostname).toBe('gitlab.com');
+    gitlabCalls.push(path);
+    if (path.pathname.endsWith('/branches/stable')) {
+      return Response.json({name:'stable',commit:{id:stable}});
+    }
+    if (path.pathname.endsWith('/launch_env.sh/raw')) return new Response('export AGNOS_VERSION=20.6.1\n');
+    const hash = (path.pathname.endsWith('agnos-c3.json/raw') ? 'a' : 'b').repeat(64);
+    return Response.json(['xbl','xbl_config','abl','aop','devcfg','boot','system'].map(name => ({
+      name,size:4096,has_ab:true,sparse:false,hash,hash_raw:hash,url:'https://files.firestar.link/image',
+    })));
+  });
+  try {
+    expect(await loadRelease('stable')).toMatchObject({revision:stable,version:'20.6.1',mirror:true});
+    expect(await loadRelease('testing')).toMatchObject({revision:testing,version:'20.6.1',mirror:true});
+    expect(gitlabCalls.map(url => url.searchParams.get('ref'))).toEqual([
+      null,stable,stable,stable,testing,testing,testing,
+    ]);
+    await expect(loadRelease('other')).rejects.toThrow('Unknown StarPilot branch');
+  } finally {
+    fetchMock.mockRestore();
+  }
+});

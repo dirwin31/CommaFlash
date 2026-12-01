@@ -1,6 +1,7 @@
 const ACCOUNT = /^[a-z\d]+(?:-[a-z\d]+)*$/i;
 const REPO_PATH = /^([a-z\d-]+)\/([a-z\d_.-]+)$/i;
 export const COMMIT = /^[a-f0-9]{40}$/;
+export const STAR_PILOT_MIRROR = 'https://gitlab.com/api/v4/projects/StarPilotHQ%2Fstarpilot/repository';
 
 export function validAccount(value) {
   return value.length <= 39 && ACCOUNT.test(value);

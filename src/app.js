@@ -6,7 +6,7 @@ import { flashRelease, planFlash } from './flash.js';
 import { downloadImage, probeStorage } from './images.js';
 import { loadForkRelease, loadRelease, verifyForkBootChain } from './release.js';
 import { resolveFork, validRef } from './github.js';
-import { stageFork } from './fork.js';
+import { stageFork, stageOfficialMirror } from './fork.js';
 import { imagesForDevice } from './devices.js';
 import { eraseInstallData, planClean } from './clean.js';
 import { readGpts } from './gpt.js';
@@ -183,18 +183,29 @@ async function runRecovery(flash, erase, setup, selectedRelease) {
       attempt.userdataSectors = String(userdata.sectors);
       const blocks = bundleGeometry(userdata.sectors);
       const stage = (variant, fork) => stageUserdata(
-        new URL(`./bundles/${variant}/${blocks}/`,location.href),
+        new URL(`./${variant}/${blocks}/`,location.href),
         userdata,directory,status,setup.username,setup.wifi,blocks,fork,
       );
       if (setup.fork && setup.branch) {
-        offline = await stage('other',await stageFork(release,directory,status));
+        offline = await stage('bundles/other',await stageFork(release,directory,status));
+      } else if (!setup.branch) {
+        offline = await stage('bundles/clean');
       } else {
-        try {
-          offline = await stage(setup.branch ? release.revision : 'clean');
-        } catch (cause) {
-          if (!setup.branch || !(cause instanceof BundleUnavailable)) throw cause;
+        if (!release.mirror) {
+          try {
+            offline = await stage('bundles/' + release.revision);
+          } catch (cause) {
+            if (!(cause instanceof BundleUnavailable)) throw cause;
+          }
+        }
+        if (!offline && !release.mirror) {
           const fork = {repo:'StarPilotHQ/StarPilot',branch:setup.branch,revision:release.revision};
-          offline = await stage('other',await stageFork(fork,directory,status));
+          const pack = await stageFork(fork,directory,status).catch(() => null);
+          if (pack) offline = await stage('official-template',pack);
+        }
+        if (!offline) {
+          const pack = await stageOfficialMirror(setup.branch,release.revision,directory,status);
+          offline = await stage('official-template',pack);
         }
       }
     }
