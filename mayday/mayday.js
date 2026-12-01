@@ -8,7 +8,7 @@ const status = message => { statusText.textContent = message; };
 if (navigator.usb) {
   button.disabled = false;
 } else {
-  status('Open this page in desktop Chrome or Edge to connect over USB.');
+  status('Open this page in Chrome or Edge on a computer, or Chrome on an Android phone with USB accessory support.');
 }
 
 button.addEventListener('click', async () => {

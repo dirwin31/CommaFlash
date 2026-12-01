@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 
 const output = 'dist/mayday';
-await mkdir(output + '/assets', {recursive:true});
-for (const file of ['favicon.svg', 'starpilot.svg', 'wordmark.png', 'sora.ttf', 'eclipse.png']) {
+await mkdir(output + '/assets/recovery', {recursive:true});
+for (const file of ['favicon.svg', 'starpilot.svg', 'wordmark.png', 'sora.ttf', 'eclipse.png', 'recovery/rear-ports.svg', 'recovery/side-ports.svg']) {
   await copyFile('assets/' + file, output + '/assets/' + file);
 }
 await copyFile('style.css', output + '/style.css');

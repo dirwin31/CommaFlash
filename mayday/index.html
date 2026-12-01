@@ -21,12 +21,29 @@
     <p class="lede">Restore updates on older StarPilot installs and keep your settings and recordings.</p>
     <section aria-labelledby="connection">
       <h2 id="connection">Connect your comma</h2>
-      <p><strong>No DFU or recovery mode required.</strong> Use desktop Chrome or Edge.</p>
+      <p><strong>No DFU or recovery mode required.</strong> Open this page in Chrome or Edge on a computer, or Chrome on an Android phone that supports USB accessories.</p>
       <ol>
         <li>Power your comma from a wall charger or your car and leave it running. If you use car power, stay parked.</li>
         <li>On your comma, open <strong>Settings → Developer</strong> and turn on <strong>Enable ADB</strong>.</li>
-        <li>Connect the comma’s USB‑C data port to this computer. Click <strong>Add StarPilot mirror</strong> and select <strong>Linux USB Gadget</strong> if Chrome asks.</li>
-        <li>Wait for your comma to reboot, then open <strong>Settings → Software</strong> and check for updates. Once you install the newer StarPilot release, it will automatically prefer GitHub again when GitHub is available.</li>
+        <li>
+          Use a USB‑C data cable to connect the comma’s <strong>accessory port</strong> to your computer or phone. Select <strong>Add StarPilot mirror</strong>, choose <strong>Linux USB Gadget</strong>, and allow USB access if prompted.
+          <details class="connection-guide">
+            <summary>Show accessory USB ports</summary>
+            <p>Use the port marked <strong>1</strong>.</p>
+            <div class="port-layouts">
+              <figure class="port-layout">
+                <figcaption>comma 3 and 3X · Rear accessory port</figcaption>
+                <img class="port-diagram" src="./assets/recovery/rear-ports.svg" alt="Rear view of a comma 3 or 3X with accessory port 1 marked" loading="lazy">
+              </figure>
+              <figure class="port-layout">
+                <figcaption>comma four · Side accessory port</figcaption>
+                <img class="port-diagram" src="./assets/recovery/side-ports.svg" alt="Side view of a comma four with accessory port 1 marked" loading="lazy">
+              </figure>
+            </div>
+            <small class="guide-credit">Port diagrams by comma.ai.</small>
+          </details>
+        </li>
+        <li>Wait for your comma to reboot, then open <strong>Settings → Software</strong> and check for updates. Once you install the newer StarPilot release, it’ll switch between GitHub and GitLab automatically depending on what’s available. You won’t need to run Mayday again.</li>
       </ol>
       <button type="button" id="start" disabled>Add StarPilot mirror</button>
     </section>
