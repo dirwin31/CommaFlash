@@ -61,11 +61,11 @@ async function bounded(operation, message, milliseconds = 15000) {
 }
 
 export async function connectMirrorUsb(device, status, timeout = 20000) {
-  status('Opening USB. On Android, tap Allow if Chrome asks for USB access.');
+  status('Opening USB. On Android, tap Allow if Chrome asks for USB access.', 'Opening USB…');
   if (!device.raw.opened) {
     await bounded(device.raw.open(), 'USB access did not finish. Close any USB prompt, unplug the data cable, then reconnect and retry.', timeout);
   }
-  status('Access granted. Connecting to the comma’s ADB interface.');
+  status('Access granted. Connecting to the comma’s ADB interface.', 'Opening ADB…');
   try {
     return await bounded(device.connect(), 'The USB interface did not respond. Reconnect the data cable and retry.', timeout);
   } catch (error) {
@@ -78,22 +78,22 @@ export async function connectMirrorUsb(device, status, timeout = 20000) {
 
 export async function addMirror(status) {
   const manager = AdbDaemonWebUsbDeviceManager.BROWSER;
-  status('Choose Linux USB Gadget and tap Connect if shown. On Android, allow Chrome’s USB request.');
+  status('Choose Linux USB Gadget and tap Connect if shown. On Android, keep the phone unlocked and approve Chrome’s separate USB access prompt.', 'Waiting for USB selection…');
   const filters = [USB_FILTER];
   const permitted = await bounded(manager.getDevices({filters}), 'Chrome did not return the connected USB devices. Reconnect the data cable and retry.');
   const device = permitted.length === 1 ? permitted[0] : await bounded(manager.requestDevice({filters}),
-    'USB selection did not finish. Close the USB prompt and try again.', 45000);
+    'Chrome did not finish USB selection. Mayday has not changed your comma. Close the USB prompt, reconnect the data cable, and try again. If it still stalls on Android, use a computer.', 45000);
   if (!device) throw new Error('No comma selected. Enable ADB on your comma, then connect its USB data port.');
   let adb;
   try {
     const connection = await connectMirrorUsb(device,status);
-    status('Waiting for ADB. If the comma asks to allow USB debugging, approve it.');
+    status('Waiting for ADB. If the comma asks to allow USB debugging, approve it.', 'Waiting for ADB…');
     const transport = await bounded(AdbDaemonTransport.authenticate({
       serial:device.serial, connection, credentialStore:new AdbWebCredentialStore('Ground Control'),
     }), 'USB debugging did not respond. Check that ADB is enabled on your comma and retry.', 30000);
     adb = new Adb(transport);
     const shell = command => adb.subprocess.noneProtocol.spawnWaitText(command);
-    status('Checking your StarPilot install and adding the mirror');
+    status('Checking your StarPilot install and adding the mirror', 'Adding mirror…');
     const script = asShellArgument(ADD_MIRROR);
     const command = `if [ "$(id -u)" = 0 ]; then exec /usr/sbin/runuser -u comma -- /bin/sh -c ${script}; else exec /bin/sh -c ${script}; fi`;
     const result = (await bounded(shell(command), 'The comma did not confirm the change. Retry to check it.')).trim().split(/\\r?\\n/).at(-1);
@@ -103,7 +103,7 @@ export async function addMirror(status) {
     }
     if (result !== 'MIRROR_SAVED') throw new Error(messages[result] ?? 'The comma did not confirm the change. Retry to check it.');
 
-    status('Mirror saved. Requesting a restart.');
+    status('Mirror saved. Requesting a restart.', 'Restarting…');
     try {
       const reply = await bounded(shell(`${PARKED} && sudo -n systemctl --no-block reboot && printf '%s\\n' RESTART_REQUESTED`), 'Restart was not confirmed.', 5000);
       if (reply.trim() === 'RESTART_REQUESTED') {

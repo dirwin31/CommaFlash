@@ -3,7 +3,10 @@ import { addMirror } from '../src/mirror.js';
 const button = document.getElementById('start');
 const statusText = document.getElementById('status');
 const errorText = document.getElementById('error');
-const status = message => { statusText.textContent = message; };
+const status = (message, waiting) => {
+  statusText.textContent = message;
+  if (waiting) button.textContent = waiting;
+};
 
 if (navigator.usb) {
   button.disabled = false;
