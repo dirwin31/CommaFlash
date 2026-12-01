@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { ADD_MIRROR, connectMirrorUsb } from './mirror.js';
 
 const github = 'https://github.com/starpilothq/openpilot.git';
+const legacyGitHub = 'https://github.com/firestar5683/openpilot';
 const gitlab = 'https://gitlab.com/StarPilotHQ/starpilot.git';
 
 test('mirror setup changes only the official parked legacy checkout config', () => {
@@ -38,7 +39,7 @@ test('mirror setup changes only the official parked legacy checkout config', () 
     expect(git('remote','get-url','origin')).toBe(github);
     write('data/params/d/IsEngaged','0');
     git('remote','set-url','origin','https://github.com/other/openpilot.git');
-    expect(repair()).toBe('UNSUPPORTED');
+    expect(repair()).toBe('UNSUPPORTED_ORIGIN');
     git('remote','set-url','origin',github);
     write('data/safe_staging/finalized/.overlay_consistent','');
     expect(repair()).toBe('UPDATE_READY');
@@ -58,6 +59,15 @@ test('mirror setup changes only the official parked legacy checkout config', () 
     git('remote','set-url','origin',github);
     expect(repair()).toBe('ALREADY_SUPPORTED');
     expect(git('remote','get-url','origin')).toBe(github);
+
+    git('checkout','-B','stable',head);
+    for (const origin of [legacyGitHub, legacyGitHub + '.git']) {
+      git('remote','set-url','origin',origin);
+      expect(repair()).toBe('MIRROR_SAVED');
+      expect(git('remote','get-url','origin')).toBe(gitlab);
+      expect(git('branch','--show-current')).toBe('stable');
+      expect(git('rev-parse','HEAD')).toBe(head);
+    }
   } finally {
     rmSync(root,{force:true,recursive:true});
   }

@@ -17,17 +17,18 @@ ${PARKED} || fail PARK_REQUIRED
 [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ] || fail UNSUPPORTED
 case "$(git symbolic-ref --short HEAD 2>/dev/null)" in
   stable|testing) ;;
-  *) fail UNSUPPORTED ;;
+  *) fail UNSUPPORTED_BRANCH ;;
 esac
-origin=$(git config --local --get-all remote.origin.url) || fail UNSUPPORTED
+origin=$(git config --local --get-all remote.origin.url) || fail UNSUPPORTED_ORIGIN
 case "$(printf %s "$origin" | tr A-Z a-z)" in
   'https://github.com/starpilothq/starpilot.git'|'https://github.com/starpilothq/starpilot'|\
   'https://github.com/starpilothq/openpilot.git'|'https://github.com/starpilothq/openpilot'|\
   'https://github.com/firestar5683/starpilot.git'|'https://github.com/firestar5683/starpilot'|\
+  'https://github.com/firestar5683/openpilot.git'|'https://github.com/firestar5683/openpilot'|\
   '${MIRROR.toLowerCase()}') ;;
-  *) fail UNSUPPORTED ;;
+  *) fail UNSUPPORTED_ORIGIN ;;
 esac
-[ "$(git remote get-url origin)" = "$origin" ] || fail UNSUPPORTED
+[ "$(git remote get-url origin)" = "$origin" ] || fail UNSUPPORTED_ORIGIN
 if git cat-file -e HEAD:openpilot/starpilot/software/update_sources.py 2>/dev/null; then
   printf '%s\\n' ALREADY_SUPPORTED
   exit 0
@@ -42,7 +43,9 @@ printf '%s\\n' MIRROR_SAVED
 `;
 
 const messages = {
-  UNSUPPORTED:'This option requires an official StarPilot Stable or Testing install.',
+  UNSUPPORTED:'Mayday could not find a supported StarPilot checkout on this comma.',
+  UNSUPPORTED_BRANCH:'Mayday could not find Stable or Testing as the installed Git branch.',
+  UNSUPPORTED_ORIGIN:'Mayday could not recognize this checkout’s update URL as an official StarPilot source.',
   PARK_REQUIRED:'Park your car and wait for your comma to go off-road, then try again.',
   UPDATE_READY:'Your comma already has an update ready. Install it from the Software screen first.',
   SAVE_FAILED:'Ground Control could not save the update URL. Retry the mirror option.',
