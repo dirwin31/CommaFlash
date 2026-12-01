@@ -1,0 +1,15 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"'
+
+mirror_flash:
+  image: alpine:3.23
+  resource_group: flash-mirror
+  timeout: 10m
+  variables:
+    GIT_DEPTH: "0"
+    GIT_TERMINAL_PROMPT: "0"
+  script:
+    - apk add --no-cache git
+    - git fetch --atomic --no-tags https://github.com/StarPilotHQ/flash.git refs/heads/main:refs/remotes/github/main 'refs/tags/*:refs/mirror-tags/*'
+    - git push --atomic origin refs/remotes/github/main:refs/heads/main 'refs/mirror-tags/*:refs/tags/*'
