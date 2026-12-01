@@ -26,7 +26,7 @@
         <li>Power your comma from a wall charger or your car and leave it running. If you use car power, stay parked.</li>
         <li>On your comma, open <strong>Settings → Developer</strong> and turn on <strong>Enable ADB</strong>.</li>
         <li>
-          Use a USB‑C data cable to connect the comma’s <strong>accessory port</strong> to your computer or phone. Select <strong>Add StarPilot mirror</strong>, choose <strong>Linux USB Gadget</strong>, and allow USB access if prompted.
+          Use a USB‑C data cable to connect the comma’s <strong>accessory port</strong> to your computer or phone. Select <strong>Add StarPilot mirror</strong>, choose <strong>Linux USB Gadget</strong>, then tap <strong>Connect</strong> or <strong>Allow</strong> if prompted.
           <details class="connection-guide">
             <summary>Show accessory USB ports</summary>
             <p>Use <strong>Port 1</strong> for the USB data cable.</p>
@@ -46,9 +46,6 @@
         <li>Wait for your comma to reboot, then open <strong>Settings → Software</strong> and check for updates. Once you install the newer StarPilot release, it’ll switch between GitHub and GitLab automatically depending on what’s available. You won’t need to run Mayday again.</li>
       </ol>
       <button type="button" id="start" disabled>Add StarPilot mirror</button>
-    </section>
-    <section class="result" aria-labelledby="status-heading">
-      <h2 id="status-heading">Status</h2>
       <p id="status" role="status" aria-live="polite">Waiting for a USB connection.</p>
       <p id="error" role="alert" hidden></p>
     </section>

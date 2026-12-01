@@ -49,7 +49,6 @@ const messages = {
 };
 
 const USB_FILTER = {vendorId:0x04d8, productId:0x1234};
-// Keep the authorization wait bounded even on daemons that never answer the handshake.
 async function bounded(operation, message, milliseconds = 15000) {
   let timer;
   try {
@@ -61,22 +60,34 @@ async function bounded(operation, message, milliseconds = 15000) {
   }
 }
 
+export async function connectMirrorUsb(device, status, timeout = 20000) {
+  status('Opening USB. On Android, tap Allow if Chrome asks for USB access.');
+  if (!device.raw.opened) {
+    await bounded(device.raw.open(), 'USB access did not finish. Close any USB prompt, unplug the data cable, then reconnect and retry.', timeout);
+  }
+  status('Access granted. Connecting to the comma’s ADB interface.');
+  try {
+    return await bounded(device.connect(), 'The USB interface did not respond. Reconnect the data cable and retry.', timeout);
+  } catch (error) {
+    if (error instanceof AdbDaemonWebUsbDevice.DeviceBusyError) {
+      throw new Error('The USB interface is in use. Close other ADB tools or USB tabs, then retry.', {cause:error});
+    }
+    throw error;
+  }
+}
+
 export async function addMirror(status) {
   const manager = AdbDaemonWebUsbDeviceManager.BROWSER;
-  status('Select your running comma in the USB prompt');
+  status('Choose Linux USB Gadget and tap Connect if shown. On Android, allow Chrome’s USB request.');
   const filters = [USB_FILTER];
-  const permitted = await manager.getDevices({filters});
-  const device = permitted.length === 1 ? permitted[0] : await manager.requestDevice({filters});
+  const permitted = await bounded(manager.getDevices({filters}), 'Chrome did not return the connected USB devices. Reconnect the data cable and retry.');
+  const device = permitted.length === 1 ? permitted[0] : await bounded(manager.requestDevice({filters}),
+    'USB selection did not finish. Close the USB prompt and try again.', 45000);
   if (!device) throw new Error('No comma selected. Enable ADB on your comma, then connect its USB data port.');
   let adb;
   try {
-    const connection = await device.connect().catch(error => {
-      if (error instanceof AdbDaemonWebUsbDevice.DeviceBusyError) {
-        throw new Error('The USB interface is in use. Close other ADB tools or USB tabs, then retry.', {cause:error});
-      }
-      throw error;
-    });
-    status('Connecting over USB. If your comma asks to allow USB debugging, approve it.');
+    const connection = await connectMirrorUsb(device,status);
+    status('Waiting for ADB. If the comma asks to allow USB debugging, approve it.');
     const transport = await bounded(AdbDaemonTransport.authenticate({
       serial:device.serial, connection, credentialStore:new AdbWebCredentialStore('Ground Control'),
     }), 'USB debugging did not respond. Check that ADB is enabled on your comma and retry.', 30000);
@@ -104,7 +115,7 @@ export async function addMirror(status) {
     }
     status('Mirror saved. If your comma has not restarted, restart it normally. Then check for updates in Settings → Software and turn off ADB if you enabled it for this step.');
   } finally {
-    if (adb) await adb.close().catch(() => {});
-    if (device.raw.opened) await device.raw.close().catch(() => {});
+    if (adb) await bounded(adb.close(),'ADB close timed out.',2000).catch(() => {});
+    if (device.raw.opened) await bounded(device.raw.close(),'USB close timed out.',2000).catch(() => {});
   }
 }

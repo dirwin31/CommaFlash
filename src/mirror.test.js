@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ADD_MIRROR } from './mirror.js';
+import { ADD_MIRROR, connectMirrorUsb } from './mirror.js';
 
 const github = 'https://github.com/starpilothq/openpilot.git';
 const gitlab = 'https://gitlab.com/StarPilotHQ/starpilot.git';
@@ -61,4 +61,25 @@ test('mirror setup changes only the official parked legacy checkout config', () 
   } finally {
     rmSync(root,{force:true,recursive:true});
   }
+});
+
+test('USB permission and interface claims time out with distinct feedback', async () => {
+  const statuses = [];
+  const status = message => statuses.push(message);
+  const stalled = () => new Promise(() => {});
+  const device = {
+    raw:{opened:false, open:stalled},
+    connect:() => { throw new Error('USB must open before the interface is claimed'); },
+  };
+  await expect(connectMirrorUsb(device,status,10)).rejects.toThrow('USB access did not finish');
+  expect(statuses).toHaveLength(1);
+  expect(statuses[0]).toContain('tap Allow');
+
+  device.raw.open = async () => { device.raw.opened = true; };
+  device.connect = stalled;
+  await expect(connectMirrorUsb(device,status,10)).rejects.toThrow('USB interface did not respond');
+  expect(statuses.at(-1)).toContain('ADB interface');
+
+  device.connect = async () => 'connected';
+  await expect(connectMirrorUsb(device,status,10)).resolves.toBe('connected');
 });

@@ -13,6 +13,7 @@ if (navigator.usb) {
 
 button.addEventListener('click', async () => {
   button.disabled = true;
+  button.textContent = 'Connecting…';
   errorText.hidden = true;
   try {
     await addMirror(status);
@@ -21,6 +22,7 @@ button.addEventListener('click', async () => {
     errorText.textContent = error.message;
     errorText.hidden = false;
   } finally {
+    button.textContent = 'Add StarPilot mirror';
     button.disabled = false;
   }
 });
