@@ -12,7 +12,7 @@ export default {
       if (request.method !== 'GET' || !match) return new Response(null,{status:404});
       const response = await fetch('https://gitlab.com/StarPilotHQ/starpilot.git/git-upload-pack', {
         method:'POST',
-        redirect:'error',
+        redirect:'manual',
         headers:{'content-type':'application/x-git-upload-pack-request','accept':'application/x-git-upload-pack-result'},
         body:packRequest(match[2]),
       });
