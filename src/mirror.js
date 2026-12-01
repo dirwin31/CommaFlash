@@ -90,7 +90,7 @@ export async function addMirror(status) {
     status('Waiting for ADB. If the comma asks to allow USB debugging, approve it.', 'Waiting for ADB…');
     const transport = await bounded(AdbDaemonTransport.authenticate({
       serial:device.serial, connection, credentialStore:new AdbWebCredentialStore('Ground Control'),
-    }), 'USB debugging did not respond. Check that ADB is enabled on your comma and retry.', 30000);
+    }), 'The comma’s ADB service did not respond. Unplug the USB data cable and reboot the comma. Once it’s back on, confirm Enable ADB is on, reconnect the cable, and retry. You can also restart ADB by turning Enable ADB off and back on while the cable is unplugged.', 30000);
     adb = new Adb(transport);
     const shell = command => adb.subprocess.noneProtocol.spawnWaitText(command);
     status('Checking your StarPilot install and adding the mirror', 'Adding mirror…');
