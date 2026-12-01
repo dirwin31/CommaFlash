@@ -1,0 +1,5 @@
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
+  Permissions-Policy: usb=(self)
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff

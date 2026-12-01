@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Restore StarPilot updates on your comma while keeping your settings and recordings.">
+  <title>Operation Mayday · StarPilot</title>
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./mayday.js"></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <span class="brand">
+        <img class="brand-icon" src="./assets/starpilot.svg" alt="">
+        <img class="wordmark" src="./assets/wordmark.png" alt="StarPilot">
+      </span>
+    </header>
+    <h1>Operation Mayday</h1>
+    <p class="lede">Restore updates on older StarPilot installs and keep your settings and recordings.</p>
+    <section aria-labelledby="connection">
+      <h2 id="connection">Connect your comma</h2>
+      <p><strong>No DFU or recovery mode required.</strong> Use desktop Chrome or Edge.</p>
+      <ol>
+        <li>Disconnect the car harness and leave your comma running on wall power.</li>
+        <li>On your comma, open <strong>Settings → Developer</strong> and turn on <strong>Enable ADB</strong>.</li>
+        <li>Connect the comma’s USB‑C data port to this computer. Click <strong>Add StarPilot mirror</strong> and select <strong>Linux USB Gadget</strong> if Chrome asks.</li>
+      </ol>
+      <button type="button" id="start" disabled>Add StarPilot mirror</button>
+    </section>
+    <section class="result" aria-labelledby="status-heading">
+      <h2 id="status-heading">Status</h2>
+      <p id="status" role="status" aria-live="polite">Waiting for a USB connection.</p>
+      <p id="error" role="alert" hidden></p>
+    </section>
+  </main>
+</body>
+</html>

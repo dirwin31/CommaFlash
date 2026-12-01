@@ -1,0 +1,26 @@
+import { addMirror } from '../src/mirror.js';
+
+const button = document.getElementById('start');
+const statusText = document.getElementById('status');
+const errorText = document.getElementById('error');
+const status = message => { statusText.textContent = message; };
+
+if (navigator.usb) {
+  button.disabled = false;
+} else {
+  status('Open this page in desktop Chrome or Edge to connect over USB.');
+}
+
+button.addEventListener('click', async () => {
+  button.disabled = true;
+  errorText.hidden = true;
+  try {
+    await addMirror(status);
+  } catch (error) {
+    status('Mirror setup stopped.');
+    errorText.textContent = error.message;
+    errorText.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
