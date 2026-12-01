@@ -43,7 +43,7 @@ printf '%s\\n' MIRROR_SAVED
 
 const messages = {
   UNSUPPORTED:'This option requires an official StarPilot Stable or Testing install.',
-  PARK_REQUIRED:'Park your car and disconnect the comma from the car harness before trying again.',
+  PARK_REQUIRED:'Park your car and wait for your comma to go off-road, then try again.',
   UPDATE_READY:'Your comma already has an update ready. Install it from the Software screen first.',
   SAVE_FAILED:'Ground Control could not save the update URL. Retry the mirror option.',
 };
@@ -96,13 +96,13 @@ export async function addMirror(status) {
     try {
       const reply = await bounded(shell(`${PARKED} && sudo -n systemctl --no-block reboot && printf '%s\\n' RESTART_REQUESTED`), 'Restart was not confirmed.', 5000);
       if (reply.trim() === 'RESTART_REQUESTED') {
-        status('Mirror saved. After restart, turn off ADB if you enabled it for this step. Update whenever you’re ready.');
+        status('Mirror saved. Wait for the reboot, then check for updates in Settings → Software. Turn off ADB if you enabled it for this step.');
         return;
       }
     } catch {
       // Closing USB may be the first visible sign that reboot started.
     }
-    status('Mirror saved. If your comma has not restarted, restart it normally. Turn off ADB if you enabled it for this step.');
+    status('Mirror saved. If your comma has not restarted, restart it normally. Then check for updates in Settings → Software and turn off ADB if you enabled it for this step.');
   } finally {
     if (adb) await adb.close().catch(() => {});
     if (device.raw.opened) await device.raw.close().catch(() => {});
