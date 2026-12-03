@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ADD_MIRROR, connectMirrorUsb } from './mirror.js';
+import { ADD_MIRROR, connectMirrorUsb, runMirrorScript } from './mirror.js';
 
 const github = 'https://github.com/starpilothq/openpilot.git';
 const legacyGitHub = 'https://github.com/firestar5683/openpilot';
@@ -92,4 +92,34 @@ test('USB permission and interface claims time out with distinct feedback', asyn
 
   device.connect = async () => 'connected';
   await expect(connectMirrorUsb(device,status,10)).resolves.toBe('connected');
+});
+
+test('streams the mirror command through an ADB connection limited to 4096-byte packets', async () => {
+  const fragments = [];
+  const encoder = new TextEncoder();
+  const response = Promise.withResolvers();
+  const adb = {subprocess:{noneProtocol:{
+    async spawn(args) {
+      expect(args).toEqual(['/bin/sh']);
+      expect(encoder.encode('exec:' + args.join(' ') + '\0').length).toBeLessThan(4096);
+      return {
+        stdin:new WritableStream({ write(bytes) {
+          expect(bytes.length).toBeGreaterThan(4096);
+          for (let start = 0; start < bytes.length; start += 4096) fragments.push(bytes.subarray(start,start + 4096));
+          response.resolve();
+        } }),
+        output:new ReadableStream({async start(controller) {
+          await response.promise;
+          controller.enqueue(encoder.encode('MIRROR_SAVED\n'));
+          controller.close();
+        }}),
+      };
+    },
+  }}};
+  expect(await runMirrorScript(adb)).toBe('MIRROR_SAVED\n');
+  const command = await new Blob(fragments).text();
+  expect(fragments).toHaveLength(2);
+  expect(command).toContain('runuser -u comma');
+  expect(command).toContain('remote.origin.url');
+  expect(command).toEndWith('fi\n');
 });

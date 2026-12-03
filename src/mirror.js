@@ -79,6 +79,23 @@ export async function connectMirrorUsb(device, status, timeout = 20000) {
   }
 }
 
+export async function runMirrorScript(adb) {
+  const script = asShellArgument(ADD_MIRROR);
+  const command = `if [ "$(id -u)" = 0 ]; then exec /usr/sbin/runuser -u comma -- /bin/sh -c ${script}; else exec /bin/sh -c ${script}; fi`;
+  // ADB chunks shell input, while the command used to open a shell must fit in one packet.
+  const process = await adb.subprocess.noneProtocol.spawn(['/bin/sh']);
+  const input = process.stdin.getWriter();
+  try {
+    const [output] = await Promise.all([
+      new Response(process.output).text(),
+      input.write(new TextEncoder().encode(command + '\n')),
+    ]);
+    return output;
+  } finally {
+    input.releaseLock();
+  }
+}
+
 export async function addMirror(status) {
   const manager = AdbDaemonWebUsbDeviceManager.BROWSER;
   status('Choose Linux USB Gadget and tap Connect if shown. On Android, keep the phone unlocked and approve Chrome’s separate USB access prompt.', 'Waiting for USB selection…');
@@ -97,9 +114,7 @@ export async function addMirror(status) {
     adb = new Adb(transport);
     const shell = command => adb.subprocess.noneProtocol.spawnWaitText(command);
     status('Checking your StarPilot install and adding the mirror', 'Adding mirror…');
-    const script = asShellArgument(ADD_MIRROR);
-    const command = `if [ "$(id -u)" = 0 ]; then exec /usr/sbin/runuser -u comma -- /bin/sh -c ${script}; else exec /bin/sh -c ${script}; fi`;
-    const result = (await bounded(shell(command), 'The comma did not confirm the change. Retry to check it.')).trim().split(/\\r?\\n/).at(-1);
+    const result = (await bounded(runMirrorScript(adb), 'The comma did not confirm the change. Retry to check it.')).trim().split(/\r?\n/).at(-1);
     if (result === 'ALREADY_SUPPORTED') {
       status('Your StarPilot updater already supports GitHub and GitLab.');
       return;
