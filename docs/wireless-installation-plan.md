@@ -6,7 +6,7 @@ Deliver this in two releases. The first needs a bootable AGNOS installation and 
 
 ## First release scope
 
-Ship a standalone ARM64 installer with its UI dependencies. Provide an HTTPS custom installer URL for factory setup and a **Ground Control** entry in StarPilot settings. Both launch the same local worker. Target comma 3, 3X and four. Default to Stable and keep Testing selectable. Third-party fork installation stays in the USB tool.
+Ship a standalone ARM64 installer with its UI dependencies. Provide an HTTPS custom installer URL for factory setup and a **Ground Control** entry in StarPilot settings. Both launch the same local worker. The current factory setup screens require the downloaded installer to have an ELF header. The [bootstrap builder](../ground_control/build_bootstrap.py) wraps a self-contained Python zipapp in an ARM64 ELF and runs it from memory. [Factory setup source](https://github.com/StarPilotHQ/StarPilot/blob/stable/openpilot/system/ui/mici_setup.py) Target comma 3, 3X and four. Default to Stable and keep Testing selectable. Third-party fork installation stays in the USB tool.
 
 Above the slider, show the detected model, channel, pinned revision, AGNOS version and the active Wi-Fi network to retain. Spell out the loss of software, settings, recordings, SSH keys and other saved networks. Clean files from userdata. This is a logical deletion. Device identity and calibration partitions stay outside the write set. Returning to the previous OS slot cannot restore deleted files.
 
@@ -48,7 +48,7 @@ python3 -m ground_control <release.json> <release.sig> <staging-directory> \
   --public-key <public.pem> --channel stable --model 'comma mici'
 ```
 
-Publish `checkout.pack` at the revision-addressed URL in the descriptor before staging. The staging command accepts a local descriptor and detached signature and writes prepared files under its working directory.
+Publish `checkout.pack` at `<release-base-url>/<revision>/checkout.pack`. Upload the descriptor and signature to `<release-base-url>/<revision>/<descriptor-sha256>/`, then publish `channel.json` at `<release-base-url>/channels/stable.json` or `testing.json`. The worker resolves the channel pointer once and checks the signed revision before following any artifact URLs. The local staging command accepts a descriptor and detached signature and writes prepared files under its working directory.
 
 ## Installation transaction and restart
 

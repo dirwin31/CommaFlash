@@ -145,6 +145,32 @@ class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def fetch_release(base_url, public_key, channel, model):
+    """Resolve the channel once and fetch its immutable signed descriptor."""
+    require(channel in ("stable", "testing"), "Unsupported release channel")
+    require(https(base_url) and "?" not in base_url, "Release base must be an HTTPS directory")
+    base = base_url.rstrip("/")
+    opener = urllib.request.build_opener(HTTPSRedirect())
+
+    def read(url, limit):
+        with opener.open(url, timeout=30) as response:
+            data = response.read(limit + 1)
+        require(len(data) <= limit, "Release metadata exceeds its size limit")
+        return data
+
+    pointer = json.loads(read(f"{base}/channels/{channel}.json", 4096), object_pairs_hook=unique_object)
+    revision, sha256 = pointer["revision"], pointer["descriptor_sha256"]
+    require(type(revision) is str and re.fullmatch(r"[a-f0-9]{40}", revision) and digest(sha256),
+            "Invalid channel pointer")
+    path = f"{base}/{revision}/{sha256}"
+    descriptor = read(f"{path}/release.json", MAX_DESCRIPTOR)
+    signature = read(f"{path}/release.sig", 64)
+    require(hashlib.sha256(descriptor).hexdigest() == sha256, "Channel descriptor digest mismatch")
+    release = verify_descriptor(descriptor, signature, public_key, channel, model)
+    require(release.revision == revision, "Release revision differs from the selected channel pointer")
+    return release, descriptor, signature
+
+
 def check_space(directory, release):
     images = sum(image.raw_size for image in release.images
                  if not file_matches(directory / image.name, image.raw_size, image.raw_sha256))

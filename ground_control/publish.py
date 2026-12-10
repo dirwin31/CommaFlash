@@ -112,7 +112,9 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key):
             ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", signing_key, "-in", json_path, "-out", signature_path],
             check=True,
         )
-        verify_descriptor(data, signature_path.read_bytes(), public_key, channel, "comma tici")
+        release = verify_descriptor(data, signature_path.read_bytes(), public_key, channel, "comma tici")
+        pointer = {"revision": revision, "descriptor_sha256": release.descriptor_sha256}
+        atomic_file(directory / "channel.json", lambda target: target.write(json.dumps(pointer).encode() + b"\n"))
         require(not output.exists(), "Release output directory already exists")
         directory.rename(output)
 
