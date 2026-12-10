@@ -103,6 +103,8 @@ SCENARIOS = (
              userdata="corrupt", provision="download"),
     Scenario("provision after killing the download worker", "recovery provision-kill-resumed",
              userdata="corrupt", provision="kill"),
+    Scenario("provision after interrupting checkout", "recovery provision-checkout-resumed",
+             userdata="corrupt", provision="checkout"),
 )
 
 
@@ -161,7 +163,7 @@ def system_volume(directory, slot, state):
 def fixture_disk(directory, scenario):
     image = directory / "disk.raw"
     labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata", "cache")
-    sizes = (8, 8, 256 if scenario.provision in ("download", "kill") else 8, 8)
+    sizes = (8, 8, 256 if scenario.provision in ("download", "kill", "checkout") else 8, 8)
     with image.open("wb") as drive:
         drive.truncate((sum(sizes) + 16) * 1024**2)
     table = "label: gpt\n" + "".join(f'size={size}MiB, name="{name}"\n' for size, name in zip(sizes, labels))
@@ -214,6 +216,7 @@ def run(scenario, kernel, ramdisk, workspace):
             "format": ("cut", "resume"),
             "download": ("download-cut", "download-resume"),
             "kill": ("kill-cut", "kill-resume"),
+            "checkout": ("checkout-cut", "checkout-resume"),
         }[scenario.provision]
         boot(command, f"{arguments} ground_control.test_provision={cut}", directory / "cut.log", f"recovery provision-{cut}")
         arguments += f" ground_control.test_provision={resume}"
@@ -245,7 +248,8 @@ def main():
         parser.error("--runtime-bundle and --release-bundle are required together")
     https_fixture = args.release_bundle / "https-fixture" if args.release_bundle else None
     has_https = https_fixture is not None and https_fixture.is_dir()
-    available = {"": True, "format": args.runtime_bundle is not None, "download": has_https, "kill": has_https}
+    available = {"": True, "format": args.runtime_bundle is not None, "download": has_https,
+                 "kill": has_https, "checkout": has_https}
     scenarios = []
     for scenario in SCENARIOS:
         if args.scenario is not None and scenario.name not in args.scenario:

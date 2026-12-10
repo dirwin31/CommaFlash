@@ -118,16 +118,23 @@ class ReleaseTests(unittest.TestCase):
                 path.chmod(0o600)
             symlink = directory / ".checkout.pack-junk_123"
             symlink.symlink_to(launcher)
+            interrupted_checkout = directory / ".checkout-open1234"
+            interrupted_checkout.mkdir(mode=0o700)
+            (interrupted_checkout / "foreign").symlink_to(source, target_is_directory=True)
+            (interrupted_checkout / "partial-object").write_bytes(b"partial")
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with self.assertRaises(BlockingIOError):
                     stage_release(directory, release)
                 self.assertTrue(all(path.exists() for path in orphans))
+                self.assertTrue(interrupted_checkout.is_dir())
             finally:
                 os.close(fd)
             stage_release(directory, release, progress=lambda *_: self.fail("Prepared artifacts should be reused"))
             self.assertTrue(all(not path.exists() for path in orphans))
+            self.assertFalse(interrupted_checkout.exists())
+            self.assertTrue(source.is_dir())
             self.assertEqual(preserved.read_bytes(), b"partial")
             self.assertTrue(symlink.is_symlink())
             self.assertEqual(symlink.read_bytes(), (checkout / launcher.name).read_bytes())

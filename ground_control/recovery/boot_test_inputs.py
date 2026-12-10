@@ -36,7 +36,8 @@ def checkout(source, assets):
     launcher = source / "launch_openpilot.sh"
     launcher.write_text("#!/bin/sh\n")
     launcher.chmod(0o755)
-    git(source, "add", launcher.name)
+    (source / "fixture-data").write_bytes(random.Random(1).randbytes(2 * CHUNK))
+    git(source, "add", launcher.name, "fixture-data")
     git(source, "-c", "user.name=Boot Test", "-c", "user.email=boot-test@example.org", "commit", "-qm", "Boot fixture")
     revision = git(source, "rev-parse", "HEAD").strip().decode()
     pack = subprocess.check_output(["git", "-C", source, "pack-objects", "--revs", "--stdout"],

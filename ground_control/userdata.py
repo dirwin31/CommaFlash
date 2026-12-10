@@ -59,8 +59,8 @@ def fd_mount(fd):
     raise ValueError("Missing filesystem identity")
 
 
-def empty_tree(fd, mount_id, preserve=(), check=lambda: None):
-    require(fd_mount(fd) == mount_id, "Directory crossed a mount boundary")
+def empty_tree(fd, mount_id, preserve=(), check=lambda: None, *, filesystem_id=fd_mount):
+    require(filesystem_id(fd) == mount_id, "Directory crossed a mount boundary")
     for name in os.listdir(fd):
         if name in preserve:
             continue
@@ -72,7 +72,7 @@ def empty_tree(fd, mount_id, preserve=(), check=lambda: None):
                 opened = os.fstat(child)
                 require((opened.st_dev, opened.st_ino) == (status.st_dev, status.st_ino),
                         "Userdata directory changed during cleanup")
-                empty_tree(child, mount_id, check=check)
+                empty_tree(child, mount_id, check=check, filesystem_id=filesystem_id)
             finally:
                 os.close(child)
             os.rmdir(name, dir_fd=fd)

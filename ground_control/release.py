@@ -9,6 +9,7 @@ import re
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import urllib.request
 from dataclasses import dataclass
@@ -191,11 +192,18 @@ def fetch_release(base_url, public_key, channel, model):
     return release, descriptor, signature
 
 
-def check_space(directory, release):
-    images = sum(image.raw_size for image in release.images
-                 if not file_matches(directory / image.name, image.raw_size, image.raw_sha256))
-    scratch = max(image.artifact.size for image in release.images)
-    checkout = 2 * release.checkout.size + release.checkout_bytes + release.checkout_entries * 4096
+def remaining_images(directory, release):
+    return [image for image in release.images if not file_matches(directory / image.name, image.raw_size, image.raw_sha256)]
+
+
+def check_space(directory, release, pending=None, *, checkout_prepared=False, pack_verified=False):
+    pending = remaining_images(directory, release) if pending is None else pending
+    images = sum(image.raw_size for image in pending)
+    scratch = max((image.artifact.size for image in pending), default=0)
+    checkout = 0
+    if not checkout_prepared:
+        pack_space = release.checkout.size if pack_verified else 2 * release.checkout.size
+        checkout = pack_space + release.checkout_bytes + release.checkout_entries * 4096
     headroom = 128 * CHUNK
     stats = os.statvfs(directory)
     require(stats.f_bavail * stats.f_frsize >= images + scratch + checkout + headroom,
@@ -306,18 +314,19 @@ def expand_image(archive, image, output):
     atomic_file(output, expand)
 
 
-def git(directory, *args, stdin=None, stderr=None):
+def git(directory, *args, stdin=None, stderr=None, lock_fd=None):
     environment = {
         "PATH": os.defpath,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_ALLOW_PROTOCOL": "",
         "GIT_LFS_SKIP_SMUDGE": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
     }
     return subprocess.check_output(
         ["git", "-C", directory, "-c", f"safe.directory={Path(directory).resolve()}",
          "-c", "core.hooksPath=/dev/null", *args],
-        env=environment, stdin=stdin, stderr=stderr,
+        env=environment, stdin=stdin, stderr=stderr, pass_fds=() if lock_fd is None else (lock_fd,),
     )
 
 
@@ -345,42 +354,65 @@ def verify_checkout(checkout, release):
             "Checkout is missing its executable launcher")
 
 
-def materialize_checkout(pack, release, output):
+def materialize_checkout(pack, release, output, *, lock_fd=None):
     """Build the selected branch in a fresh sibling directory, entirely offline."""
     require(not os.path.lexists(output), "Checkout destination already exists")
     require(file_matches(pack, release.checkout.size, release.checkout.sha256), "Checkout pack checksum mismatch")
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".checkout-") as work:
         tree = Path(work, "tree")
         tree.mkdir()
-        git(tree, "init", "--template=", "-q")
+        git(tree, "init", "--template=", "-q", lock_fd=lock_fd)
         roots = release.checkout_shallow or (release.revision,)
         (tree / ".git/shallow").write_text("\n".join(roots) + "\n")
         with pack.open("rb") as source:
-            git(tree, "index-pack", "--strict", "--stdin", stdin=source)
+            git(tree, "index-pack", "--strict", "--stdin", stdin=source, lock_fd=lock_fd)
         require(tree_budget(tree, release.revision) == (release.checkout_bytes, release.checkout_entries),
                 "Checkout tree does not match its declared description")
         remote = "https://github.com/StarPilotHQ/StarPilot.git"
-        git(tree, "remote", "add", "origin", remote)
-        git(tree, "update-ref", f"refs/remotes/origin/{release.channel}", release.revision)
-        git(tree, "checkout", "--no-recurse-submodules", "-b", release.channel, "--track", f"origin/{release.channel}")
+        git(tree, "remote", "add", "origin", remote, lock_fd=lock_fd)
+        git(tree, "update-ref", f"refs/remotes/origin/{release.channel}", release.revision, lock_fd=lock_fd)
+        git(tree, "checkout", "--no-recurse-submodules", "-b", release.channel, "--track",
+            f"origin/{release.channel}", lock_fd=lock_fd)
         verify_checkout(tree, release)
         tree.rename(output)
         if hasattr(os, "sync"):
             os.sync()
 
 
-def remove_partial_transfers(directory_fd):
+def remove_checkout_scratch(directory_fd, name, status):
+    from .userdata import DIRECTORY, empty_tree, fd_mount
+
+    def filesystem_id(fd):
+        return fd_mount(fd) if sys.platform == "linux" else os.fstat(fd).st_dev
+
+    child = os.open(name, DIRECTORY, dir_fd=directory_fd)
+    try:
+        opened = os.fstat(child)
+        require((opened.st_dev, opened.st_ino) == (status.st_dev, status.st_ino), "Checkout directory changed during cleanup")
+        empty_tree(child, filesystem_id(directory_fd), filesystem_id=filesystem_id)
+    finally:
+        os.close(child)
+    os.rmdir(name, dir_fd=directory_fd)
+
+
+def remove_stage_scratch(directory_fd):
     # atomic_file writes these artifacts as a private file with an eight-character tempfile suffix.
     names = "|".join(map(re.escape, ("image.xz", "checkout.pack", *PARTITIONS)))
-    pattern = re.compile(rf"\.(?:{names})-[a-z0-9_]{{8}}")
+    transfer = re.compile(rf"\.(?:{names})-[a-z0-9_]{{8}}")
+    checkout = re.compile(r"\.checkout-[a-z0-9_]{8}")
     with os.scandir(directory_fd) as entries:
         for entry in entries:
-            if not pattern.fullmatch(entry.name):
+            is_transfer = transfer.fullmatch(entry.name)
+            is_checkout = checkout.fullmatch(entry.name)
+            if not (is_transfer or is_checkout):
                 continue
             status = entry.stat(follow_symlinks=False)
-            if (stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid()
-                    and status.st_mode & 0o077 == 0 and status.st_nlink == 1):
+            if status.st_uid != os.geteuid() or status.st_mode & 0o077:
+                continue
+            if is_transfer and stat.S_ISREG(status.st_mode) and status.st_nlink == 1:
                 os.unlink(entry.name, dir_fd=directory_fd)
+            elif is_checkout and stat.S_ISDIR(status.st_mode):
+                remove_checkout_scratch(directory_fd, entry.name, status)
 
 
 def stage_release(directory, release, progress=lambda *_: None):
@@ -391,29 +423,30 @@ def stage_release(directory, release, progress=lambda *_: None):
         require(status.st_uid == os.geteuid() and status.st_mode & 0o077 == 0,
                 "Staging directory must be private and owned by the installer")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        remove_partial_transfers(fd)
-        stage_locked_release(directory, release, progress)
+        remove_stage_scratch(fd)
+        stage_locked_release(directory, release, progress, fd)
     finally:
         os.close(fd)
 
 
-def stage_locked_release(directory, release, progress):
+def stage_locked_release(directory, release, progress, lock_fd):
     output = directory / "checkout"
     prepared = os.path.lexists(output)
     if prepared:
         verify_checkout(output, release)
-        if all(file_matches(directory / image.name, image.raw_size, image.raw_sha256) for image in release.images):
-            return
-    check_space(directory, release)
-    for image in release.images:
+    pending = remaining_images(directory, release)
+    if prepared and not pending:
+        return
+    pack = directory / "checkout.pack"
+    pack_verified = not prepared and file_matches(pack, release.checkout.size, release.checkout.sha256)
+    check_space(directory, release, pending, checkout_prepared=prepared, pack_verified=pack_verified)
+    for image in pending:
         raw = directory / image.name
-        if file_matches(raw, image.raw_size, image.raw_sha256):
-            continue
         archive = directory / "image.xz"
         download(image.artifact, archive, lambda done, total: progress(image.name, done, total))
         expand_image(archive, image, raw)
         archive.unlink()
     if not prepared:
-        pack = directory / "checkout.pack"
-        download(release.checkout, pack, lambda done, total: progress("checkout", done, total))
-        materialize_checkout(pack, release, output)
+        if not pack_verified:
+            download(release.checkout, pack, lambda done, total: progress("checkout", done, total))
+        materialize_checkout(pack, release, output, lock_fd=lock_fd)

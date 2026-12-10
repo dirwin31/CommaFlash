@@ -126,6 +126,8 @@ The second test serves real signed fixture assets over HTTPS on the guest's loop
 
 A third test kills the worker after part of an HTTPS transfer reaches disk. It leaves too little available space to resume until staging reclaims that temporary file. The next guest boot takes an exclusive staging lock, removes incomplete transfer and decoder files before checking capacity, and reuses the verified image and filesystem UUID. The test verifies that the independent reservation file and active system partition survive.
 
+A fourth test kills the worker after Git indexes the verified checkout pack. The next guest boot clears the abandoned checkout directory without following symlinks or crossing a mount boundary. It reuses the verified pack and charges only the space still needed to materialize the checkout. It finishes offline, retains the filesystem UUID, and verifies the active system partition again. If a worker dies while Git is still writing, Git retains the staging lock until it exits.
+
 Run the same checks locally from the repository root.
 
 ```sh
