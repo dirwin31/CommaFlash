@@ -33,6 +33,27 @@ printf '\nInstaller and launcher availability\n'
 for file in /usr/comma/setup /usr/comma/comma.sh /data/continue.sh /data/openpilot/launch_openpilot.sh; do
   if test -f "$file"; then stat -c '%a %U %n' "$file"; fi
 done
+printf '\nPower and boot evidence\n'
+for supply in /sys/class/power_supply/*; do
+  [ -d "$supply" ] || continue
+  printf '%s' "${supply##*/}"
+  for attribute in type online present status usb_type voltage_now current_now; do
+    [ -r "$supply/$attribute" ] || continue
+    value=$(cat "$supply/$attribute" 2>/dev/null) || continue
+    printf ' %s=%s' "$attribute" "$value"
+  done
+  printf '\n'
+done
+printf 'display_socket='
+if [ -S /tmp/drmfd.sock ]; then printf 'present\n'; else printf 'absent\n'; fi
+printf 'qualified_admission_helper='
+if [ -x /usr/libexec/ground-control-admission ]; then printf 'present\n'; else printf 'absent\n'; fi
+if [ -r /data/params/d/IsOffroad ]; then
+  printf 'stored_offroad=%s\n' "$(cat /data/params/d/IsOffroad)"
+fi
+if [ -r /sys/class/rtc/rtc0/date ]; then
+  printf 'rtc_date=%s\n' "$(cat /sys/class/rtc/rtc0/date)"
+fi
 printf '\nRequired commands\n'
 command -v python3 openssl nmcli abctl
 openssl version

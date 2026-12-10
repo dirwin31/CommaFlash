@@ -207,8 +207,7 @@ class NativePlatform:
 
     def clean(self):
         self.progress("Removing old userdata")
-        self.check_admission()
-        userdata.clean_userdata(self.mounts)
+        userdata.clean_userdata(self.mounts, self.check_admission)
 
     def install_checkout(self, release):
         self.progress("Installing StarPilot")

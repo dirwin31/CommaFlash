@@ -22,3 +22,47 @@ test('only official channels use the fixed GitLab pack host and redirects are bl
     fetchMock.mockRestore();
   }
 });
+
+test('Ground Control serves only allowed release files and a byte-verified factory installer', async () => {
+  const revision = 'a'.repeat(40);
+  const descriptor = 'b'.repeat(64);
+  const elf = Uint8Array.from([127,69,76,70,2,1,0,0,0,0,0,0,0,0,0,0,2,0,183,0]);
+  const installer = new Bun.CryptoHasher('sha256').update(elf).digest('hex');
+  const pointer = {revision, descriptor_sha256: descriptor, installer_sha256: installer};
+  const repo = 'dirwin31/CommaFlash';
+  const root = `https://github.com/${repo}/releases/download/`;
+  let pointerBody = JSON.stringify(pointer);
+  let installerBody = elf;
+  const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async url => {
+    if (url === `https://raw.githubusercontent.com/${repo}/refs/heads/ground-control-channels/ground-control/channels/stable.json`) {
+      return new Response(pointerBody);
+    }
+    expect(url).toBe(`${root}gc-file-${installer}/installer`);
+    return new Response(installerBody);
+  });
+  const request = (path, method = 'GET') =>
+    worker.fetch(new Request('https://flash.firestar.link/ground-control/' + path,{method}), {GROUND_CONTROL_RELEASE_REPO: repo});
+  try {
+    expect((await request(`${revision}/${descriptor}/release.sig`)).headers.get('location'))
+      .toBe(`${root}gc-release-${revision}-${descriptor}/release.sig`);
+    expect((await request(`files/${descriptor}/checkout.pack`, 'HEAD')).headers.get('location'))
+      .toBe(`${root}gc-file-${descriptor}/checkout.pack`);
+    expect((await request(`files/${descriptor}/private.zip`)).status).toBe(404);
+    expect((await request(`files/${descriptor}/boot.xz?target=example.org`)).status).toBe(404);
+    expect((await request('channels/stable.json', 'POST')).status).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const channel = await request('channels/stable.json');
+    expect(channel.headers.get('cache-control')).toBe('no-store');
+    expect(await channel.json()).toEqual(pointer);
+    expect(new Uint8Array(await (await request('installer')).arrayBuffer())).toEqual(elf);
+    expect((await request('installer', 'HEAD')).headers.get('content-length')).toBe(String(elf.length));
+    installerBody = Uint8Array.from(elf, byte => byte + 1);
+    expect((await request('installer')).status).toBe(502);
+    pointerBody = JSON.stringify({...pointer, installer_sha256: '../../../other'});
+    expect((await request('channels/stable.json')).status).toBe(502);
+    pointerBody = 'a'.repeat(4097);
+    expect((await request('channels/stable.json')).status).toBe(502);
+  } finally {
+    fetchMock.mockRestore();
+  }
+});

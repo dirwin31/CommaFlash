@@ -1,5 +1,7 @@
 import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -14,7 +16,7 @@ class PowerCut(Exception):
 
 
 class FixturePlatform:
-    def __init__(self, root, cut=None):
+    def __init__(self, root, cut=None, *, existing=False):
         self.root = root
         self.cut = cut
         self.boot = BootState("a", "a", "boot-1")
@@ -22,10 +24,11 @@ class FixturePlatform:
         self.launches = 0
         self.cleanups = 0
         self.userdata = root / "userdata"
-        self.userdata.mkdir()
-        (self.userdata / "old").write_bytes(b"old")
-        for name in PARTITIONS:
-            (root / f"{name}_a").write_bytes(b"original OS")
+        if not existing:
+            self.userdata.mkdir()
+            (self.userdata / "old").write_bytes(b"old")
+            for name in PARTITIONS:
+                (root / f"{name}_a").write_bytes(b"original OS")
 
     def interrupt(self, point):
         if self.cut == point:
@@ -101,6 +104,44 @@ def fixture_release():
 
 
 class TransactionTests(unittest.TestCase):
+    def test_new_process_rewrites_partial_image_with_durable_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = """
+import os
+import sys
+from pathlib import Path
+from ground_control.test_transaction import FixturePlatform, fixture_release
+from ground_control.transaction import Transaction
+
+class Cut(FixturePlatform):
+    def interrupt(self, point):
+        if point == "partial-write":
+            os._exit(31)
+
+root = Path(sys.argv[1])
+platform = Cut(root)
+release = fixture_release()
+consent = (release.descriptor_sha256, platform.model(), platform.filesystem_id())
+Transaction(root, release, platform).run(consent=consent)
+"""
+            result = subprocess.run([sys.executable, "-c", code, directory], check=False, timeout=10)
+            self.assertEqual(result.returncode, 31)
+            self.assertEqual((root / "xbl_b").read_bytes(), b"x")
+            self.assertTrue((root / "userdata/old").is_file())
+
+            recovered = FixturePlatform(root, existing=True)
+            recovered.boot = BootState("a", "a", "boot-after-cut")
+            release = fixture_release()
+            worker = Transaction(root, release, recovered)
+            self.assertEqual(worker.load().phase, Phase.WRITE)
+            self.assertEqual(worker.run(), "reboot")
+            self.assertEqual((root / "xbl_b").read_bytes(), b"xbl")
+            self.assertEqual(recovered.boot_state().selected, "b")
+            self.assertFalse((root / "userdata/old").exists())
+            for name in PARTITIONS:
+                self.assertEqual((root / f"{name}_a").read_bytes(), b"original OS")
+
     def test_power_cuts_and_resume(self):
         for cut in ("disable", "partial-write", "full-write", "cleanup", "promotion", "selection", "launch",
                     "success", "finish"):

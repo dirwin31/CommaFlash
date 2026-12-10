@@ -1,17 +1,33 @@
 """Build the ARM64 installer accepted by AGNOS factory setup."""
 
 import argparse
+import io
 import shutil
 import subprocess
 import tempfile
 import zipapp
+import zipfile
 from pathlib import Path
 
 from .build_bootstrap import build as build_elf
 from .build_resume import MODULES, build as build_resume
-from .release import https, require
+from .release import CHUNK, atomic_file, https, require
 
 ROOT = Path(__file__).resolve().parent
+
+
+def verify_installer(binary, public_key, release_base):
+    require(20 <= len(binary) <= 32 * CHUNK and binary[:6] == b"\x7fELF\x02\x01"
+            and int.from_bytes(binary[18:20], "little") == 183, "Expected the Ground Control ARM64 installer ELF")
+    try:
+        with zipfile.ZipFile(io.BytesIO(binary)) as archive:
+            for filename, expected in (("release.pub.pem", public_key.read_bytes()),
+                                       ("release-url", (release_base.rstrip("/") + "\n").encode())):
+                path = f"ground_control/assets/{filename}"
+                require(archive.namelist().count(path) == 1 and archive.getinfo(path).file_size == len(expected)
+                        and archive.read(path) == expected, f"Factory installer has different {filename}")
+    except (KeyError, zipfile.BadZipFile) as error:
+        raise ValueError("Factory installer is missing its bundled release configuration") from error
 
 
 def build(output, public_key, release_base, admission=None):
@@ -39,7 +55,16 @@ def build(output, public_key, release_base, admission=None):
                         ROOT / "recovery/screen.c", "-o", assets / "screen.so", *flags], check=True)
         payload = work / "installer.pyz"
         zipapp.create_archive(work / "app", payload, main="ground_control.mounted:main", compressed=True)
-        build_elf(payload, output, "cc", "ld", require_root=True)
+        candidate = work / "installer"
+        build_elf(payload, candidate, "cc", "ld", require_root=True)
+        binary = candidate.read_bytes()
+        verify_installer(binary, public_key, release_base)
+
+        def write(stream):
+            stream.write(binary)
+            Path(stream.name).chmod(0o755)
+
+        atomic_file(output, write)
 
 
 if __name__ == "__main__":

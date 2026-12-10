@@ -11,6 +11,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+from .build_installer import verify_installer
 from .release import (
     CHUNK, MAX_ARTIFACT, PARTITIONS, HTTPSRedirect, Image, atomic_file,
     download, expand_image, git, https, materialize_checkout, require, tree_budget, verify_descriptor,
@@ -59,7 +60,7 @@ def image_descriptor(name, entry, directory):
     raise ValueError(f"No verified source for {name}: " + " | ".join(errors))
 
 
-def recovery_boot(stock, directory, ramdisk, address, boot_key, revision_base):
+def recovery_boot(stock, directory, ramdisk, address, boot_key, artifact_base):
     raw = directory / "stock-boot.img"
     archive = directory / "stock-boot.xz"
     candidate = directory / "recovery-boot.img"
@@ -75,7 +76,7 @@ def recovery_boot(stock, directory, ramdisk, address, boot_key, revision_base):
         shutil.copyfileobj(source, target)
     with compressed.open("rb") as source:
         transport = hashlib.file_digest(source, "sha256").hexdigest()
-    result = {"urls": [f"{revision_base}/{name}"], "size": compressed.stat().st_size, "sha256": transport,
+    result = {"urls": [f"{artifact_base}/files/{transport}/boot.xz"], "size": compressed.stat().st_size, "sha256": transport,
               "sparse": False, "decoded_sha256": raw_hash, "raw_size": candidate.stat().st_size, "raw_sha256": raw_hash}
     raw.unlink()
     archive.unlink()
@@ -94,7 +95,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
     require(git(repo, "remote", "get-url", "origin").strip().decode().removesuffix(".git").lower()
             == "https://github.com/starpilothq/starpilot", "Use the official StarPilot release checkout")
     revision = git(repo, "rev-parse", "HEAD").strip().decode()
-    revision_base = f"{artifact_base.rstrip('/')}/{revision}"
+    artifact_base = artifact_base.rstrip("/")
     git_dir = Path(git(repo, "rev-parse", "--absolute-git-dir").strip().decode())
     shallow = sorted((git_dir / "shallow").read_text().splitlines())
     require(1 <= len(shallow) <= 64 and all(re.fullmatch(r"[a-f0-9]{40}", commit) for commit in shallow),
@@ -119,6 +120,17 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
         require(pack.stat().st_size <= MAX_ARTIFACT, "Checkout pack exceeds size limit")
         with pack.open("rb") as source:
             pack_hash = hashlib.file_digest(source, "sha256").hexdigest()
+        installer = None
+        try:
+            binary = git(repo, "show", f"{revision}:openpilot/starpilot/ground-control-installer", stderr=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            binary = None
+        if binary is not None:
+            verify_installer(binary, public_key, artifact_base)
+            (directory / "installer").write_bytes(binary)
+            installer_hash = hashlib.sha256(binary).hexdigest()
+            installer = {"urls": [f"{artifact_base}/files/{installer_hash}/installer"],
+                         "size": len(binary), "sha256": installer_hash}
         descriptor = {
             "schema": 1,
             "minimum_installer": 2 if recovery or shallow != [revision] else 1,
@@ -128,7 +140,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             "revision": revision,
             "agnos_version": match[1],
             "checkout": {
-                "urls": [f"{revision_base}/checkout.pack"],
+                "urls": [f"{artifact_base}/files/{pack_hash}/checkout.pack"],
                 "sha256": pack_hash,
                 "size": pack.stat().st_size,
                 "expanded_size": expanded_size,
@@ -137,6 +149,8 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             },
             "images": {},
         }
+        if installer is not None:
+            descriptor["installer"] = installer
         image_cache = {}
         boots = {}
         for family, filename in (("main", "agnos.json"), ("c3", "agnos-c3.json")):
@@ -151,7 +165,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
                 if recovery and entry["name"] == "boot":
                     if key not in boots:
                         boots[key] = recovery_boot(image_cache[key], directory, ramdisk, ramdisk_address,
-                                                   boot_signing_key, revision_base)
+                                                   boot_signing_key, artifact_base)
                     images["boot"] = boots[key]
                 else:
                     images[entry["name"]] = image_cache[key]
@@ -167,6 +181,8 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
         with tempfile.TemporaryDirectory(dir=output.parent) as verified:
             materialize_checkout(pack, release, Path(verified, "checkout"))
         pointer = {"revision": revision, "descriptor_sha256": release.descriptor_sha256}
+        if installer is not None:
+            pointer["installer_sha256"] = installer["sha256"]
         atomic_file(directory / "channel.json", lambda target: target.write(json.dumps(pointer).encode() + b"\n"))
         require(not output.exists(), "Release output directory already exists")
         directory.rename(output)

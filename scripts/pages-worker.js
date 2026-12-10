@@ -1,3 +1,4 @@
+import { groundControl } from './ground-control-routes.js';
 import { COMMIT, packRequest, validRef, validRepo } from '../src/github.js';
 
 const ROOT = 'https://github.com/StarPilotHQ/flash/releases/download/';
@@ -7,6 +8,7 @@ export default {
   async fetch(request, env) {
     const target = new URL(request.url);
     const path = target.pathname;
+    if (path.startsWith('/ground-control/')) return groundControl(request, env, target);
     if (path.startsWith('/official-pack/')) {
       const match = path.match(/^\/official-pack\/(stable|testing)\/([a-f0-9]{40})$/);
       if (request.method !== 'GET' || !match) return new Response(null,{status:404});

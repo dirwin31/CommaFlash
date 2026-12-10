@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,11 +59,12 @@ def fd_mount(fd):
     raise ValueError("Missing filesystem identity")
 
 
-def empty_tree(fd, mount_id, preserve=()):
+def empty_tree(fd, mount_id, preserve=(), check=lambda: None):
     require(fd_mount(fd) == mount_id, "Directory crossed a mount boundary")
     for name in os.listdir(fd):
         if name in preserve:
             continue
+        check()
         status = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if stat.S_ISDIR(status.st_mode):
             child = os.open(name, DIRECTORY, dir_fd=fd)
@@ -70,7 +72,7 @@ def empty_tree(fd, mount_id, preserve=()):
                 opened = os.fstat(child)
                 require((opened.st_dev, opened.st_ino) == (status.st_dev, status.st_ino),
                         "Userdata directory changed during cleanup")
-                empty_tree(child, mount_id)
+                empty_tree(child, mount_id, check=check)
             finally:
                 os.close(child)
             os.rmdir(name, dir_fd=fd)
@@ -79,8 +81,17 @@ def empty_tree(fd, mount_id, preserve=()):
     os.fsync(fd)
 
 
-def clean_userdata(expected_mounts):
+def clean_userdata(expected_mounts, interlock):
     """Clean verified volumes while services that write to userdata are stopped."""
+    next_check = 0
+
+    def check():
+        nonlocal next_check
+        if time.monotonic() >= next_check:
+            interlock()
+            next_check = time.monotonic() + 2
+
+    check()
     require(mounts_at_userdata() == expected_mounts, "Userdata mount layout changed")
     with ExitStack() as stack:
         volumes = {}
@@ -97,6 +108,6 @@ def clean_userdata(expected_mounts):
                 "Ground Control staging or launcher is unsafe")
         preserve = (WORKER, LAUNCHER)
         if MEDIA in volumes:
-            empty_tree(volumes[MEDIA], expected_mounts[MEDIA].mount_id)
+            empty_tree(volumes[MEDIA], expected_mounts[MEDIA].mount_id, check=check)
             preserve += ("media",)
-        empty_tree(data_fd, expected_mounts[DATA].mount_id, preserve)
+        empty_tree(data_fd, expected_mounts[DATA].mount_id, preserve, check)

@@ -303,7 +303,7 @@ def expand_image(archive, image, output):
     atomic_file(output, expand)
 
 
-def git(directory, *args, stdin=None):
+def git(directory, *args, stdin=None, stderr=None):
     environment = {
         "PATH": os.defpath,
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -314,7 +314,7 @@ def git(directory, *args, stdin=None):
     return subprocess.check_output(
         ["git", "-C", directory, "-c", f"safe.directory={Path(directory).resolve()}",
          "-c", "core.hooksPath=/dev/null", *args],
-        env=environment, stdin=stdin,
+        env=environment, stdin=stdin, stderr=stderr,
     )
 
 
