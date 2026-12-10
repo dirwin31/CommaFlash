@@ -96,6 +96,9 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
     revision = git(repo, "rev-parse", "HEAD").strip().decode()
     revision_base = f"{artifact_base.rstrip('/')}/{revision}"
     expanded_size, entries = tree_budget(repo, revision)
+    launch = git(repo, "show", f"{revision}:launch_chffrplus.sh")
+    ui = git(repo, "show", f"{revision}:openpilot/selfdrive/ui/ui.py")
+    supports_trial = b"function ground_control_trial" in launch and b"after_trial_frame" in ui
     env = git(repo, "show", f"{revision}:launch_env.sh").decode()
     match = re.search(r"^\s*export AGNOS_VERSION=[\"']?(\d+(?:\.\d+)+)[\"']?\s*$", env, re.M)
     require(match, "Release does not declare an AGNOS version")
@@ -114,6 +117,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             "schema": 1,
             "minimum_installer": 2 if recovery else 1,
             "recovery": recovery,
+            "trial_protocol": 1 if supports_trial else 0,
             "channel": channel,
             "revision": revision,
             "agnos_version": match[1],

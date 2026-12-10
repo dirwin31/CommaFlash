@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
+from .partitions import partition_named
 from .release import require
 
 DATA = Path("/data")
@@ -40,9 +41,8 @@ def mounts_at_userdata():
         filesystem, source, _ = right.split()
         mounts[path] = Mount(int(identity), device, filesystem, source)
     require(DATA in mounts and mounts[DATA].fs_type == "ext4", "No mounted ext4 userdata filesystem")
-    source = Path("/dev/disk/by-partlabel/userdata").stat()
-    require(stat.S_ISBLK(source.st_mode)
-            and mounts[DATA].device == f"{os.major(source.st_rdev)}:{os.minor(source.st_rdev)}",
+    source = partition_named("userdata")
+    require(mounts[DATA].device == f"{os.major(source.device)}:{os.minor(source.device)}",
             "Mounted userdata differs from its partition label")
     if MEDIA in mounts:
         require(mounts[MEDIA].device != mounts[DATA].device and mounts[MEDIA].source == "/dev/nvme0n1",

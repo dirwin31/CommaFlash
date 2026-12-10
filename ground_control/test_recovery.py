@@ -3,6 +3,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from ground_control.recovery.ui import Slide
 from ground_control.recovery.network import parse_scan, psk_for
 from ground_control.recovery.provision import Phase, RecoveryPreparation, PinnedRelease
 from ground_control.test_transaction import fixture_release
@@ -45,6 +46,21 @@ class FixtureStorage:
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_consent_requires_a_continuous_full_slide(self):
+        track = (10, 100, 230, 140)
+        slider = Slide()
+        self.assertFalse(slider.update(1, 210, 120, track))
+        self.assertFalse(slider.update(3, 220, 120, track))
+        self.assertFalse(slider.update(1, 15, 120, track))
+        self.assertFalse(slider.update(3, 220, 120, track))
+        self.assertFalse(slider.update(1, 15, 120, track))
+        self.assertFalse(slider.update(2, 195, 98, track))
+        self.assertFalse(slider.update(3, 220, 120, track))
+        self.assertFalse(slider.update(1, 15, 120, track))
+        self.assertFalse(slider.update(2, 200, 120, track))
+        self.assertTrue(slider.update(3, 220, 120, track))
+        self.assertFalse(slider.update(3, 220, 120, track))
+
     def test_parse_scan_with_binary_names_duplicate_signals_and_unsupported_modes(self):
         scan = (b"bssid\tfrequency\tsignal level\tflags\tssid\n"
                 b"a\t2437\t-31\t[WPA2-PSK-CCMP][ESS]\tMy\\x20Network\n"

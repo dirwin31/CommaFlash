@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ground_control.build_resume import build as build_resume
 from ground_control.release import require
 
 EXES = (
@@ -39,7 +40,7 @@ def trim_python(path, names):
     return [name for name in names if name in IGNORED or name.endswith((".a", ".pyc"))]
 
 
-def assemble(output, public_key, release_base, build_epoch):
+def assemble(output, public_key, release_base, build_epoch, abctl=None, admission=None):
     from ground_control.release import https
 
     require(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64"),
@@ -52,6 +53,17 @@ def assemble(output, public_key, release_base, build_epoch):
     runtime = output / "root"
     payload = output / "payload"
     payload.mkdir()
+    require(admission is None or abctl is not None, "A qualified writer requires the AGNOS slot tool")
+    if abctl is not None:
+        target = runtime / "usr/sbin/abctl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(abctl, target)
+        target.chmod(0o755)
+    if admission is not None:
+        target = runtime / "usr/libexec/ground-control-admission"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(admission, target)
+        target.chmod(0o755)
 
     for binary in map(Path, EXES):
         copy(binary, runtime)
@@ -84,14 +96,15 @@ def assemble(output, public_key, release_base, build_epoch):
 
     package = payload / "ground_control"
     package.mkdir()
-    for filename in ("__init__.py", "release.py", "partitions.py", "slots.py", "transaction.py"):
+    for filename in ("__init__.py", "install.py", "release.py", "partitions.py", "slots.py", "transaction.py", "trial.py", "userdata.py", "wifi.py"):
         shutil.copy2(PROJECT / filename, package / filename)
     recovery = package / "recovery"
     recovery.mkdir()
-    for filename in ("clock.py", "network.py", "provision.py", "service.py", "storage.py", "ui.py"):
+    for filename in ("clock.py", "install.py", "network.py", "provision.py", "service.py", "storage.py", "ui.py"):
         shutil.copy2(PROJECT / "recovery" / filename, recovery / filename)
     for executable in ("start", "dhcp"):
         shutil.copy2(PROJECT / "recovery" / executable, payload / executable)
+    build_resume(payload / "resume.pyz", public_key)
     shutil.copy2(public_key, payload / "release.pub.pem")
     (payload / "release-url").write_text(release_base.rstrip("/") + "\n")
     (payload / "build-epoch").write_text(f"{build_epoch}\n")
@@ -103,5 +116,7 @@ if __name__ == "__main__":
     parser.add_argument("--public-key", required=True, type=Path)
     parser.add_argument("--release-base", required=True)
     parser.add_argument("--build-epoch", required=True, type=int)
+    parser.add_argument("--abctl", type=Path)
+    parser.add_argument("--admission", type=Path)
     args = parser.parse_args()
-    assemble(args.output, args.public_key, args.release_base, args.build_epoch)
+    assemble(args.output, args.public_key, args.release_base, args.build_epoch, args.abctl, args.admission)

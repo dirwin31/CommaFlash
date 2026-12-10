@@ -7,30 +7,14 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
-from ground_control.partitions import Partition, mount_devices
+from ground_control.install import blkid
+from ground_control.partitions import independent_recovery, mount_devices, partition_named
 from ground_control.release import atomic_file, require
 
 BUSYBOX = "/bin/busybox"
 RUNTIME = Path("/run/ground-control")
-BLKID = "/usr/sbin/blkid"
 MKFS = "/usr/sbin/mke2fs"
 FSCK = "/usr/sbin/e2fsck"
-
-
-def partition_named(label):
-    expected = "PARTNAME=" + label
-    names = [entry.parent.name for entry in Path("/sys/class/block").glob("*/uevent")
-             if expected in entry.read_text().splitlines()]
-    require(len(names) == 1, f"Missing or ambiguous {label} partition")
-    partition = Partition.from_device(Path("/dev", names[0]))
-    require(partition.label == label, "Recovery partition label changed")
-    return partition
-
-
-def blkid(path, field):
-    command = subprocess.run([BLKID, "-p", "-s", field, "-o", "value", path], text=True, capture_output=True,
-                             timeout=10, check=False)
-    return command.stdout.strip() if command.returncode == 0 else ""
 
 
 @contextmanager
@@ -44,13 +28,19 @@ def mounted(volume, target, options):
 
 
 @contextmanager
-def recoverable_cache():
+def recoverable_cache(readonly=False):
     cache = partition_named("cache")
     require(cache.size >= 8 * 1024**2 and cache.size <= 512 * 1024**2, "Unexpected recovery cache geometry")
     require(blkid(cache.path, "TYPE") == "ext4", "Recovery cache is unavailable")
-    with mounted(cache.path, RUNTIME / "cache", "rw,nosuid,nodev,noexec") as root:
+    options = ("ro" if readonly else "rw") + ",nosuid,nodev,noexec"
+    with mounted(cache.path, RUNTIME / "cache", options) as root:
+        require(root.stat().st_dev == cache.device, "Recovery mounted the wrong cache")
         directory = root / "ground-control"
-        directory.mkdir(mode=0o700, exist_ok=True)
+        if readonly and not os.path.lexists(directory):
+            yield directory
+            return
+        if not readonly:
+            directory.mkdir(mode=0o700, exist_ok=True)
         info = directory.lstat()
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_mode & 0o077 == 0,
                 "Unsafe recovery journal directory")
@@ -69,7 +59,7 @@ class RecoveryStorage:
         self.interlock = interlock
         self.journal_directory = journal_directory
         self.partition = partition_named("userdata")
-        self.live_mount = RUNTIME / "userdata"
+        self.live_mount = Path("/data")
 
     def model(self):
         return self.model_name
@@ -82,7 +72,7 @@ class RecoveryStorage:
         return f"{guid}:{current.start}:{current.size}"
 
     def preflight(self):
-        require(os.geteuid() == 0 and Path("/init").is_file() and not Path("/AGNOS").exists(),
+        require(os.geteuid() == 0 and independent_recovery(),
                 "Userdata formatting requires independent recovery boot")
         self.partition_identity()
         self.interlock()
@@ -107,6 +97,12 @@ class RecoveryStorage:
         # This recovery process is the only mount manager. Validate the
         # target just before passing the fixed ext4 parameters to mke2fs.
         make_filesystem(self.partition.path, filesystem)
+
+    def mount_existing(self):
+        filesystem = blkid(self.partition.path, "UUID")
+        require(re.fullmatch(r"[a-fA-F0-9-]{36}", filesystem) and blkid(self.partition.path, "TYPE") == "ext4",
+                "Userdata is not a recognized ext4 filesystem")
+        return self.mount(filesystem)
 
     def mount(self, filesystem):
         self.partition_identity()

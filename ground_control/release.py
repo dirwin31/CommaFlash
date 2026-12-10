@@ -90,6 +90,7 @@ class Release:
     checkout_entries: int
     images: tuple[Image, ...]
     recovery: bool = False
+    trial_protocol: int = 0
 
 
 def unique_object(pairs):
@@ -124,6 +125,8 @@ def parse_descriptor(descriptor, channel, model):
     require(re.fullmatch(r"[a-f0-9]{40}", value["revision"]), "Invalid StarPilot revision")
     require(re.fullmatch(r"[0-9]+(\.[0-9]+)+", value["agnos_version"]), "Invalid AGNOS version")
     recovery = value.get("recovery", False)
+    trial_protocol = value.get("trial_protocol", 0)
+    require(type(trial_protocol) is int and trial_protocol in (0, 1), "Unsupported StarPilot trial protocol")
     require(type(recovery) is bool and (not recovery or value["minimum_installer"] >= 2),
             "Invalid recovery boot capability")
     checkout = Artifact.parse(value["checkout"])
@@ -143,7 +146,7 @@ def parse_descriptor(descriptor, channel, model):
     c3_abl = parsed["c3"][2].raw_sha256
     require(c3_abl not in (C3_INCOMPATIBLE_ABL, parsed["main"][2].raw_sha256), "Incompatible comma 3 boot chain")
     return Release(hashlib.sha256(descriptor).hexdigest(), channel, value["revision"],
-                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]], recovery)
+                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]], recovery, trial_protocol)
 
 
 class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
@@ -302,7 +305,8 @@ def git(directory, *args, stdin=None):
         "GIT_LFS_SKIP_SMUDGE": "1",
     }
     return subprocess.check_output(
-        ["git", "-C", directory, "-c", "core.hooksPath=/dev/null", *args],
+        ["git", "-C", directory, "-c", f"safe.directory={Path(directory).resolve()}",
+         "-c", "core.hooksPath=/dev/null", *args],
         env=environment, stdin=stdin,
     )
 

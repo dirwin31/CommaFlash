@@ -6,6 +6,9 @@ from pathlib import Path
 
 from ground_control.release import MODELS, fetch_release, require
 from ground_control.recovery.clock import set_clock
+from ground_control.recovery.install import RecoveryInstaller, cached_release, profile_for
+from ground_control.recovery.provision import PinnedRelease
+from ground_control.recovery.storage import recoverable_cache
 from ground_control.recovery.network import BUSYBOX, WiFi
 from ground_control.recovery.ui import Display, Screen, hold
 
@@ -47,18 +50,43 @@ class Recovery:
         require(self.model in MODELS, "Unsupported AGNOS hardware")
         self.wifi = WiFi()
         self.release = None
+        self.profile = None
+        self.installer = RecoveryInstaller(self.model)
 
     def start(self):
         self.wifi.start()
+
+    def connect(self, network, password):
+        secret = self.wifi.connect(network, password)
+        self.profile = profile_for(network.ssid, secret)
 
     def select(self, channel):
         build_epoch = int((BOOT_ROOT / "build-epoch").read_text().strip())
         set_clock(build_epoch)
         base = (BOOT_ROOT / "release-url").read_text().strip()
-        release, _, _ = fetch_release(base, BOOT_ROOT / "release.pub.pem", channel, self.model)
-        require(release.recovery, "The selected release does not include the recovery environment")
-        self.release = release
-        return release
+        key = BOOT_ROOT / "release.pub.pem"
+        with recoverable_cache(readonly=True) as cache:
+            pinned = cached_release(cache, key, self.model)
+        if pinned is None:
+            release, descriptor, signature = fetch_release(base, key, channel, self.model)
+            pinned = PinnedRelease(release, descriptor, signature)
+        require(pinned.release.recovery, "The selected release does not include the recovery environment")
+        self.release = pinned
+        try:
+            return pinned.release, self.installer.review(pinned), ""
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return pinned.release, None, str(error)
+
+    def install(self, review, progress, cancellation):
+        require(self.release is not None and self.profile is not None, "Select a release and connect Wi-Fi first")
+        result = self.installer.run(self.release, review, self.profile, progress, cancellation)
+        require(result == "reboot", "Installation did not reach its reboot boundary")
+        return result
+
+    def reboot(self):
+        import os
+        os.sync()
+        subprocess.run([BUSYBOX, "reboot", "-f"], check=True, timeout=15)
 
 
 def main():

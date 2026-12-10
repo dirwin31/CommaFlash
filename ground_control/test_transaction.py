@@ -44,6 +44,9 @@ class FixturePlatform:
     def preflight(self, release, journal):
         assert journal.target == "b"
 
+    def prepare_write(self, release, journal):
+        pass
+
     def make_unbootable(self, target):
         assert target == "b"
         self.interrupt("disable")

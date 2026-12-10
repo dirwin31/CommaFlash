@@ -1,0 +1,175 @@
+"""Turn independent recovery review and gesture consent into a resumable installation."""
+
+import configparser
+import io
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+
+from ground_control import slots, userdata
+from ground_control.install import InstallFiles, NativePlatform, private_stage, trusted_file, verify_admission
+from ground_control.partitions import InactivePartitions
+from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
+from ground_control.transaction import Transaction
+from ground_control.trial import verify_trial_support
+from ground_control.recovery.provision import PinnedRelease, RecoveryPreparation
+from ground_control.recovery.storage import RecoveryStorage, recoverable_cache
+
+RECOVERY_ROOT = Path("/recovery")
+
+
+@dataclass(frozen=True)
+class Review:
+    release: Release
+    model: str
+    partition: str
+    original: str
+    target: str
+    reformat: bool
+    resumed: bool
+
+
+class InstallCancelled(Exception):
+    pass
+
+
+class Cancellation:
+    def __init__(self):
+        self.lock = Lock()
+        self.cancelled = False
+        self.committed = False
+
+    def cancel(self):
+        with self.lock:
+            if not self.committed:
+                self.cancelled = True
+
+    def check(self):
+        with self.lock:
+            if self.cancelled:
+                raise InstallCancelled()
+
+    def commit(self):
+        with self.lock:
+            if self.cancelled:
+                raise InstallCancelled()
+            self.committed = True
+
+    def available(self):
+        with self.lock:
+            return not self.committed and not self.cancelled
+
+
+def profile_for(ssid, psk):
+    require(1 <= len(ssid) <= 32 and (psk is None or re.fullmatch(r"[0-9a-f]{64}", psk)), "Invalid Wi-Fi profile")
+    config = configparser.ConfigParser(interpolation=None)
+    config["connection"] = {"id": "Ground Control Wi-Fi", "uuid": str(uuid4()), "type": "wifi", "autoconnect": "true"}
+    config["wifi"] = {"ssid": ";".join(str(byte) for byte in ssid) + ";", "mode": "infrastructure"}
+    if psk is not None:
+        config["wifi-security"] = {"key-mgmt": "wpa-psk", "proto": "rsn", "psk": psk}
+    config["ipv4"] = {"method": "auto"}
+    config["ipv6"] = {"method": "auto"}
+    with io.StringIO() as output:
+        config.write(output, space_around_delimiters=False)
+        return output.getvalue().encode()
+
+
+def cached_release(cache, key, model):
+    path = cache / "pinned-release"
+    if not os.path.lexists(cache / "pending"):
+        return None
+    channel = trusted_file(cache / "channel", 16).strip().decode()
+    return PinnedRelease.read(path, key, channel, model)
+
+
+class RecoveryInstaller:
+    def __init__(self, model, boot_root=RECOVERY_ROOT):
+        self.model = model
+        self.boot_root = boot_root
+
+    def review(self, pinned):
+        require(pinned.release.recovery and pinned.release.trial_protocol == 1,
+                "This release lacks the StarPilot first-boot handoff. Use USB recovery.")
+        verify_admission()
+        with recoverable_cache(readonly=True) as cache:
+            return self.inspect(pinned, cache)
+
+    def inspect(self, pinned, cache):
+        require(not Path("/dev/nvme0n1").exists(), "Recovery cannot verify the separate recording volume. Use USB recovery.")
+        storage = RecoveryStorage(self.model, verify_admission, cache)
+        recovery = RecoveryPreparation(cache, storage, None)
+        boot = slots.boot_state()
+        if boot.running != boot.selected:
+            expected = trusted_file(cache / "pending", 16).strip() if os.path.lexists(cache / "pending") else b""
+            require(expected == f"trial-{boot.selected}".encode(),
+                    "Current boot and selected slot disagree. Use USB recovery.")
+        target = "b" if boot.running == "a" else "a"
+        InactivePartitions(pinned.release.images, target)
+        if os.path.lexists(recovery.path):
+            plan = recovery.load()
+            require(plan.release == pinned.release.descriptor_sha256, "Recovery already has a different release")
+            reformat = True
+        else:
+            reformat = storage.cannot_mount_userdata()
+        return Review(pinned.release, self.model, storage.partition_identity(), boot.running, target, reformat,
+                      os.path.lexists(cache / "pending"))
+
+    def run(self, pinned, review, profile, progress, cancellation):
+        require(pinned.release.trial_protocol == 1 and pinned.release.recovery, "Incompatible recovery release")
+        cancellation.check()
+        verify_admission()
+        with recoverable_cache() as cache:
+            require(self.inspect(pinned, cache) == review, "The reviewed install target changed")
+            storage = RecoveryStorage(self.model, verify_admission, cache)
+            persisted = cached_release(cache, self.boot_root / "release.pub.pem", self.model)
+            require(persisted is None or persisted.release == pinned.release, "Recovery already has a different release")
+            pinned.save(cache / "pinned-release")
+            atomic_file(cache / "channel", lambda destination: destination.write((review.release.channel + "\n").encode()))
+
+            def prepare(root, release):
+                stage = private_stage(root)
+                sealed = stage / "pinned-release"
+                if os.path.lexists(sealed):
+                    existing = trusted_file(sealed, MAX_DESCRIPTOR + 64)
+                    require(existing == pinned.signature + pinned.descriptor, "Userdata has a different pending release")
+                else:
+                    pinned.save(sealed)
+                atomic_file(stage / "channel", lambda destination: destination.write((release.channel + "\n").encode()))
+                capsule = trusted_file(self.boot_root / "resume.pyz", 1024**2)
+                atomic_file(stage / "resume.pyz", lambda destination: destination.write(capsule))
+                atomic_file(stage / "wifi.nmconnection", lambda destination: destination.write(profile))
+                def download_progress(name, done, total):
+                    cancellation.check()
+                    progress(f"Downloading {name}", done, total)
+
+                stage_release(stage, release, download_progress)
+                cancellation.check()
+                verify_trial_support(stage / "checkout", release)
+
+            if review.reformat:
+                cancellation.commit()
+                progress("Checking userdata")
+                consent = (review.release.descriptor_sha256, review.model, review.partition, "reformat-userdata")
+                root = RecoveryPreparation(cache, storage, prepare).run(pinned, consent=consent)
+            else:
+                root = storage.mount_existing()
+
+            mounts = userdata.mounts_at_userdata()
+            require(userdata.MEDIA not in mounts, "Recovery mount layout changed")
+            stage = private_stage(root)
+            marker = cache / "pending"
+            worker = NativePlatform(InstallFiles(root, stage), marker, progress)
+            transaction = Transaction(stage, review.release, worker)
+            if not os.path.lexists(transaction.path):
+                if not review.reformat:
+                    progress("Preparing release")
+                    prepare(root, review.release)
+                cancellation.commit()
+                storage.retain_in_recovery()
+                consent = (review.release.descriptor_sha256, review.model, worker.filesystem_id())
+                return transaction.run(consent=consent)
+            cancellation.commit()
+            return transaction.run()

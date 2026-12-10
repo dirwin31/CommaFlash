@@ -6,12 +6,12 @@ import os
 import stat
 import struct
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from .release import CHUNK, MODELS, PARTITIONS, file_matches, require
 
-LABELS = Path("/dev/disk/by-partlabel")
 SYS_BLOCK = Path("/sys/dev/block")
 BLKGETSIZE64 = 0x80081272
 
@@ -53,12 +53,35 @@ class Partition:
         return fd
 
 
-def running_slot():
+def hardware_model():
     model = Path("/sys/firmware/devicetree/base/model").read_text().rstrip("\0\n")
-    require(model in MODELS and Path("/AGNOS").exists(), "Unsupported AGNOS hardware")
-    slot = subprocess.check_output(["/usr/sbin/abctl", "--boot_slot"], text=True, timeout=10).strip()
-    require(slot in ("_a", "_b"), "Could not identify the running slot")
-    return slot[-1]
+    require(model in MODELS, "Unsupported AGNOS hardware")
+    return model
+
+
+def independent_recovery():
+    return Path("/init").is_file() and Path("/recovery/start").is_file() and not Path("/AGNOS").exists()
+
+
+def running_slot():
+    hardware_model()
+    arguments = Path("/proc/cmdline").read_text().split()
+    slots = [arg for arg in arguments if arg.startswith("androidboot.slot_suffix=")]
+    require(slots in (["androidboot.slot_suffix=_a"], ["androidboot.slot_suffix=_b"]),
+            "Could not identify the running slot")
+    slot = slots[0][-1]
+    if not independent_recovery():
+        require(Path("/AGNOS").exists(), "Expected AGNOS or independent recovery")
+        reported = subprocess.check_output(["/usr/sbin/abctl", "--boot_slot"], text=True, timeout=10).strip()
+        require(reported == "_" + slot, "AGNOS slot disagrees with the kernel")
+    return slot
+
+
+def partition_named(label, table=None):
+    entries = partition_table() if table is None else table
+    candidates = [entry for entry in entries if entry.label == label]
+    require(len(candidates) == 1, f"Missing or ambiguous {label} partition")
+    return candidates[0]
 
 
 def mount_devices():
@@ -90,7 +113,8 @@ class InactivePartitions:
         require(tuple(image.name for image in images) == PARTITIONS, "Unexpected image set")
         self.original = original
         self.target = target
-        self.entries = {image.name: (image, Partition.from_device(LABELS / f"{image.name}_{target}"))
+        table = partition_table()
+        self.entries = {image.name: (image, partition_named(f"{image.name}_{target}", table))
                         for image in images}
         self.check()
 
@@ -99,13 +123,12 @@ class InactivePartitions:
         table = partition_table()
         mounts = mount_devices()
         devices = set()
-        active = [Partition.from_device(LABELS / f"{name}_{self.original}") for name in PARTITIONS]
-        require(all(partition.label == partition.path.name for partition in active), "Invalid running slot mapping")
+        active = [partition_named(f"{name}_{self.original}", table) for name in PARTITIONS]
         active_devices = {partition.device for partition in active}
         require(len(active_devices) == len(PARTITIONS), "Aliased running slot mapping")
         for name, (image, target) in self.entries.items():
-            current = Partition.from_device(target.path)
-            require(target == current and target.label == target.path.name
+            current = partition_named(f"{name}_{self.target}", table)
+            require(target == current
                     and target.device not in devices and target.device not in active_devices,
                     f"Invalid A/B mapping for {name}")
             devices.add(target.device)
@@ -125,14 +148,19 @@ class InactivePartitions:
                 count += len(block)
         return hasher.hexdigest() == image.raw_sha256
 
-    def write_image(self, slot, image, raw):
+    def write_image(self, slot, image, raw, guard=lambda: None):
         require(slot == self.target and self.entries[image.name][0] == image, "Unexpected image write request")
         require(file_matches(raw, image.raw_size, image.raw_sha256), "Staged raw image changed")
         self.check()
+        guard()
         partition = self.entries[image.name][1]
         with raw.open("rb") as source, os.fdopen(partition.open(os.O_WRONLY | os.O_EXCL), "wb") as output:
             count = 0
+            checked = time.monotonic()
             while count < image.raw_size:
+                if time.monotonic() - checked >= 2:
+                    guard()
+                    checked = time.monotonic()
                 block = source.read(min(CHUNK, image.raw_size - count))
                 require(block, "Truncated staged image")
                 output.write(block)

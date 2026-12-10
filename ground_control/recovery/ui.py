@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ground_control.release import require
+from ground_control.recovery.install import Cancellation, InstallCancelled
 
 BACKGROUND = 0x111B22
 CARD = 0x24343F
@@ -52,6 +53,31 @@ class Display:
         return event, x.value, y.value
 
 
+class Slide:
+    def __init__(self):
+        self.start = None
+        self.position = None
+
+    def update(self, event, x, y, track):
+        left, top, right, bottom = track
+        inside = top <= y < bottom and left <= x < right
+        handle = (bottom - top)
+        if event == 1:
+            self.start = x if inside and x <= left + handle else None
+            self.position = self.start
+        elif event in (2, 3) and self.start is not None:
+            if not inside:
+                self.start = self.position = None
+                return False
+            if event == 2:
+                self.position = x
+            else:
+                confirmed = self.position is not None and x >= right - handle // 2 and self.position >= right - handle
+                self.start = self.position = None
+                return confirmed
+        return False
+
+
 class Screen:
     def __init__(self, display, recovery, reason):
         self.display = display
@@ -69,11 +95,17 @@ class Screen:
         self.task = None
         self.result = None
         self.error = ""
+        self.slider = Slide()
+        self.cancellation = None
+        self.track = None
+        self.transfer = ("", 0, 0)
         self.width = display.width
         self.scale = max(1, min(self.width // 240, self.display.height // 520))
 
     def submit(self, message, job, result, after_error):
         self.press = None
+        self.slider = Slide()
+        self.transfer = ("", 0, 0)
         self.stage = "wait"
         self.message = message
         self.result = result
@@ -86,12 +118,15 @@ class Screen:
         self.error = ""
         try:
             result = self.task.result()
+        except InstallCancelled:
+            self.stage = "review"
         except Exception:
             self.error = self.after_error
             self.stage = "error"
         else:
             self.result(result)
         self.task = None
+        self.cancellation = None
 
     def scan(self):
         self.submit("Scanning for Wi-Fi", self.recovery.wifi.scan, self.show_networks,
@@ -114,7 +149,7 @@ class Screen:
     def connect(self):
         network, password = self.network, self.password
         self.password = ""
-        self.submit("Joining Wi-Fi", lambda: self.recovery.wifi.connect(network, password),
+        self.submit("Joining Wi-Fi", lambda: self.recovery.connect(network, password),
                     self.joined, "Could not join Wi-Fi. Check the password and try again.")
 
     def joined(self, _):
@@ -124,9 +159,21 @@ class Screen:
         self.submit(f"Checking {name.title()}", lambda: self.recovery.select(name), self.review,
                     "Could not verify the release. Check Wi-Fi and try again.")
 
-    def review(self, release):
-        self.selected = release
+    def review(self, result):
+        self.selected, self.plan, self.admission_error = result
         self.stage = "review"
+
+    def report(self, message, done=0, total=0):
+        self.transfer = (message, done, total)
+
+    def install(self):
+        plan = self.plan
+        cancellation = self.cancellation = Cancellation()
+        self.submit("Preparing installation", lambda: self.recovery.install(plan, self.report, cancellation),
+                    self.ready_to_reboot, "Installation paused. Reopen recovery to resume or use USB recovery.")
+
+    def ready_to_reboot(self, _):
+        self.stage = "reboot"
 
     def button(self, x, y, width, height, label, action, primary=False):
         self.display.rect(x, y, width, height, PRIMARY if primary else CARD)
@@ -143,10 +190,18 @@ class Screen:
 
     def draw(self):
         self.buttons.clear()
+        self.track = None
         self.display.rect(0, 0, self.width, self.display.height, BACKGROUND)
         self.title("Ground Control", 41)
         if self.stage == "wait":
-            self.title(self.message, 96, 15, MUTED)
+            message, done, total = self.transfer
+            self.title(message or self.message, 96, 15, MUTED)
+            if total > 0:
+                width = self.width - 32 * self.scale
+                self.display.rect(16 * self.scale, 120 * self.scale, width, 8 * self.scale, CARD)
+                self.display.rect(16 * self.scale, 120 * self.scale, width * min(done, total) // total, 8 * self.scale, PRIMARY)
+            if self.cancellation and self.cancellation.available():
+                self.line_button(170, "Cancel", self.cancellation.cancel)
         elif self.stage == "error":
             import textwrap
             for index, line in enumerate(textwrap.wrap(self.error, width=25)):
@@ -189,8 +244,30 @@ class Screen:
             self.title("Verified " + release.channel.title(), 88, 16)
             self.title("AGNOS " + release.agnos_version, 119, 14, MUTED)
             self.title("Revision " + release.revision[:12], 146, 13, MUTED)
-            self.title("USB recovery is available", 183, 13, MUTED)
-            self.line_button(215, "Choose another release", lambda: self.joined(None))
+            if self.plan is None:
+                import textwrap
+                for index, line in enumerate(textwrap.wrap(self.admission_error, width=27)[:6]):
+                    self.title(line, 186 + 22 * index, 13, MUTED)
+            else:
+                plan = self.plan
+                self.title(f"{plan.model}  {plan.original.upper()} to {plan.target.upper()}", 184, 14)
+                self.title("Software, accounts and", 218, 13, MUTED)
+                self.title("recordings will be erased.", 242, 13, MUTED)
+                if plan.reformat:
+                    self.title("Userdata will be reformatted.", 266, 13, MUTED)
+                self.title("Keep this Wi-Fi network:", 294, 13, MUTED)
+                self.title(self.network.name[:22], 316, 13)
+                x, y = 16 * self.scale, 344 * self.scale
+                self.track = (x, y, self.width - x, y + 42 * self.scale)
+                self.display.rect(x, y, self.width - 2 * x, 42 * self.scale, PRIMARY)
+                handle = x if self.slider.position is None else min(self.slider.position, self.width - x - 20 * self.scale)
+                self.display.rect(handle, y, 20 * self.scale, 42 * self.scale, CARD)
+                self.title("Slide to reformat" if plan.reformat else "Slide to erase and install", 412, 14)
+            self.line_button(454, "Choose another release", lambda: self.joined(None))
+        elif self.stage == "reboot":
+            self.title("Installation staged", 94, 16)
+            self.title("StarPilot will check its first boot.", 124, 12, MUTED)
+            self.line_button(150, "Reboot into StarPilot", self.recovery.reboot, primary=True)
         self.display.lib.gc_present()
 
     def change_page(self, delta):
@@ -217,7 +294,9 @@ class Screen:
                 self.poll_job()
                 self.draw()
                 event, x, y = self.display.poll()
-                if event == 1:
+                if event and self.track and self.slider.update(event, x, y, self.track):
+                    self.install()
+                elif event == 1:
                     self.press = (x, y)
                 elif event == 3:
                     self.release(x, y)

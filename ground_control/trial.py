@@ -70,6 +70,14 @@ class TrialSignal:
         self.close()
 
 
+def verify_trial_support(checkout, release):
+    verify_checkout(checkout, release)
+    launch = checkout / "launch_chffrplus.sh"
+    ui = checkout / "openpilot/selfdrive/ui/ui.py"
+    require("function ground_control_trial" in launch.read_text()
+            and "after_trial_frame" in ui.read_text(), "StarPilot revision does not support deferred boot success")
+
+
 class TrialBoot:
     """Supervise the normal StarPilot launcher as the AGNOS comma account."""
 
@@ -84,10 +92,7 @@ class TrialBoot:
         require(self.process is None, "StarPilot trial is already running")
         require(Path("/VERSION").read_text().strip() == self.release.agnos_version,
                 "Trial boot has the wrong AGNOS version")
-        verify_checkout(self.checkout, self.release)
-        launch = self.checkout / "launch_chffrplus.sh"
-        require("function ground_control_trial" in launch.read_text(),
-                "StarPilot revision does not support deferred boot success")
+        verify_trial_support(self.checkout, self.release)
         comma = pwd.getpwnam("comma")
         signal = TrialSignal(comma.pw_uid, comma.pw_gid)
         try:

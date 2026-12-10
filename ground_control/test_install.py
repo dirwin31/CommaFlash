@@ -1,0 +1,128 @@
+import hashlib
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from . import install, userdata
+from .install import InstallFiles, NativePlatform
+from .release import PARTITIONS, Image, Release, git
+from .transaction import BootState, Phase, Transaction
+
+
+class FixturePartitions:
+    def __init__(self, directory, target):
+        self.directory = directory
+        self.target = target
+
+    def check(self):
+        pass
+
+    def image_matches(self, slot, image):
+        assert slot == self.target
+        return (self.directory / f"{slot}-{image.name}").read_bytes() == image.name.encode()
+
+    def write_image(self, slot, image, path, guard):
+        assert slot == self.target
+        guard()
+        (self.directory / f"{slot}-{image.name}").write_bytes(path.read_bytes())
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root ownership and mount boundary checks")
+class InstallTests(unittest.TestCase):
+    def test_native_adapter_closes_a_resumable_file_backed_install(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work, "data")
+            root.mkdir()
+            stage = install.private_stage(root)
+            checkout = stage / "checkout"
+            checkout.mkdir()
+            git(checkout, "init", "--template=", "-q", "-b", "stable")
+            (checkout / "launch_openpilot.sh").write_text("#!/bin/sh\n")
+            (checkout / "launch_openpilot.sh").chmod(0o755)
+            (checkout / "launch_chffrplus.sh").write_text("function ground_control_trial { :; }\n")
+            ui = checkout / "openpilot/selfdrive/ui/ui.py"
+            ui.parent.mkdir(parents=True)
+            ui.write_text("def after_trial_frame(): pass\n")
+            git(checkout, "add", ".")
+            git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "Fixture")
+            revision = git(checkout, "rev-parse", "HEAD").strip().decode()
+            images = tuple(Image(name, None, False, "", len(name), hashlib.sha256(name.encode()).hexdigest())
+                           for name in PARTITIONS)
+            for name in PARTITIONS:
+                (stage / name).write_bytes(name.encode())
+                (Path(work) / f"a-{name}").write_bytes(b"active OS")
+                (Path(work) / f"b-{name}").write_bytes(b"old")
+            release = Release("b" * 64, "stable", revision, "20.8.3", None, 0, 0, images, True, 1)
+            (root / "old-recording").write_text("erase")
+            (stage / "resume.pyz").write_bytes(b"fixture")
+            (stage / "wifi.nmconnection").write_bytes(b"profile fixture")
+            other = Path(work, "persist")
+            other.write_bytes(b"identity")
+            (root / "symlink").symlink_to(other)
+            fd = os.open(root, userdata.DIRECTORY)
+            try:
+                actual_mount = userdata.fd_mount(fd)
+            finally:
+                os.close(fd)
+            mounts = {root: userdata.Mount(actual_mount, "1:1", "ext4", "/dev/userdata")}
+            volume = SimpleNamespace(path=Path("/dev/userdata"), start=4096, size=4096)
+            files = InstallFiles(root, stage)
+            marker = Path(work, "pending")
+            slot = {"running": "a", "selected": "a", "boot_id": "boot-1"}
+
+            class FakeTrial:
+                process = SimpleNamespace(poll=lambda: None)
+
+                def start(self):
+                    self.ready = True
+
+                def healthy(self):
+                    return self.ready
+
+            with (
+                patch.object(userdata, "DATA", root),
+                patch.object(userdata, "mounts_at_userdata", return_value=mounts),
+                patch.object(install, "partition_named", return_value=volume),
+                patch.object(install, "blkid", return_value="aaa0-bbb0"),
+                patch.object(install, "hardware_model", return_value="comma mici"),
+                patch.object(install, "verify_admission"),
+                patch.object(install, "InactivePartitions", side_effect=lambda _, target: FixturePartitions(Path(work), target)),
+                patch.object(install, "TrialBoot", side_effect=lambda *_: FakeTrial()),
+                patch.object(install.slots, "boot_state", side_effect=lambda: BootState(**slot)),
+                patch.object(install.slots, "make_unbootable") as disable,
+                patch.object(install.slots, "select", side_effect=lambda target: slot.update(selected=target)),
+                patch.object(install.slots, "verify_selection"),
+                patch.object(install.slots, "mark_successful") as mark,
+                patch.object(install.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1000, pw_gid=1000)),
+            ):
+                worker = NativePlatform(files, marker)
+                transaction = Transaction(stage, release, worker)
+                consent = (release.descriptor_sha256, "comma mici", worker.filesystem_id())
+                self.assertEqual(transaction.run(consent=consent), "reboot")
+                disable.assert_called_once_with("b")
+                self.assertEqual(slot["running"], "a")
+                self.assertFalse((root / "old-recording").exists())
+                self.assertFalse((root / "symlink").exists())
+                self.assertEqual(other.read_bytes(), b"identity")
+                self.assertEqual(marker.read_text(), "trial-b\n")
+                self.assertEqual(files.launcher.read_bytes(), install.STAGE_LAUNCHER)
+                self.assertEqual((root / "etc/NetworkManager/system-connections/ground-control.nmconnection").read_bytes(),
+                                 b"profile fixture")
+                for name in PARTITIONS:
+                    self.assertEqual((Path(work) / f"a-{name}").read_bytes(), b"active OS")
+                    self.assertEqual((Path(work) / f"b-{name}").read_bytes(), name.encode())
+                mark.assert_not_called()
+                slot.update(running="b", boot_id="boot-2")
+                resumed = Transaction(stage, release, NativePlatform(files, marker))
+                self.assertEqual(resumed.run(), "waiting-for-health")
+                mark.assert_not_called()
+                self.assertEqual(resumed.run(), "complete")
+                self.assertEqual(resumed.load().phase, Phase.DONE)
+                mark.assert_called_once_with("b")
+                self.assertFalse(marker.exists())
+                files.finish_handoff()
+                self.assertEqual(files.launcher.read_bytes(), install.NORMAL_LAUNCHER)

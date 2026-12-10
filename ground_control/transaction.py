@@ -18,6 +18,7 @@ class Phase(str, Enum):
     INSTALL = "installing"
     ACTIVATE = "activation-pending"
     TRIAL = "first-boot"
+    CONFIRM = "confirming-boot"
     FINISH = "confirmed"
     DONE = "complete"
 
@@ -52,6 +53,7 @@ class Platform(Protocol):
     def preflight(self, release: Release, journal: Journal) -> None:
         """Check power, offroad state, launcher, layout and pending artifacts."""
 
+    def prepare_write(self, release: Release, journal: Journal) -> None: ...
     def make_unbootable(self, target: str) -> None: ...
     def image_matches(self, slot: str, image: Image) -> bool: ...
     def write_image(self, slot: str, image: Image) -> None: ...
@@ -85,7 +87,7 @@ class Transaction:
         return journal
 
     def load(self):
-        with self.path.open("rb") as source:
+        with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
             data = source.read(8193)
         require(len(data) <= 8192, "Transaction journal exceeds size limit")
         value = json.loads(data, object_pairs_hook=unique_object)
@@ -133,6 +135,7 @@ class Transaction:
             platform.preflight(release, journal)
 
         if journal.phase == Phase.WRITE:
+            platform.prepare_write(release, journal)
             platform.make_unbootable(journal.target)
             for image in release.images:
                 if not platform.image_matches(journal.target, image):
@@ -174,6 +177,9 @@ class Transaction:
             if not platform.healthy(release):
                 platform.launch_trial(release)
                 return "waiting-for-health"
+            journal = self.save(journal, phase=Phase.CONFIRM)
+        if journal.phase == Phase.CONFIRM:
+            require(boot.running == boot.selected == journal.target, "Trial slot changed before confirmation")
             platform.mark_successful(journal.target)
             journal = self.save(journal, phase=Phase.FINISH)
         if journal.phase == Phase.FINISH:

@@ -1,0 +1,212 @@
+"""Connect the durable installation transaction to AGNOS and recovery."""
+
+import hashlib
+import os
+import pwd
+import re
+import stat
+import subprocess
+from pathlib import Path
+
+from . import slots, userdata, wifi
+from .partitions import InactivePartitions, hardware_model, partition_named
+from .release import atomic_file, file_matches, require
+from .trial import TrialBoot, verify_trial_support
+
+STAGE_LAUNCHER = b"""#!/bin/bash
+exec /usr/bin/sudo -n /usr/bin/python3 -I /data/.ground-control/resume.pyz
+"""
+NORMAL_LAUNCHER = b"""#!/bin/bash
+cd /data/openpilot
+exec ./launch_openpilot.sh
+"""
+ADMISSION = Path("/usr/libexec/ground-control-admission")
+
+
+def executable(path, data):
+    def write(output):
+        output.write(data)
+        os.fchmod(output.fileno(), 0o755)
+
+    atomic_file(path, write)
+
+
+def trusted_file(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        status = os.fstat(source.fileno())
+        require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022
+                and 0 < status.st_size <= limit, "Unsafe Ground Control transaction file")
+        return source.read(limit + 1)
+
+
+def private_stage(root):
+    directory = root / userdata.WORKER
+    directory.mkdir(mode=0o700, exist_ok=True)
+    status = directory.lstat()
+    require(stat.S_ISDIR(status.st_mode) and status.st_uid == 0 and status.st_mode & 0o077 == 0
+            and status.st_dev == root.stat().st_dev, "Unsafe Ground Control staging directory")
+    return directory
+
+
+def blkid(path, field):
+    process = subprocess.run(["/usr/sbin/blkid", "-p", "-s", field, "-o", "value", path],
+                             text=True, capture_output=True, timeout=10, check=False)
+    return process.stdout.strip() if process.returncode == 0 else ""
+
+
+def verify_admission():
+    require(ADMISSION.is_file(), "This build lacks a qualified power and offroad provider")
+    status = ADMISSION.lstat()
+    require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022,
+            "The power and offroad provider is unsafe")
+    status = subprocess.run([ADMISSION], text=True, capture_output=True, timeout=5, check=False)
+    require(status.returncode == 0 and status.stdout == "parked external-power writers-stopped\n",
+            "Installation requires external power, a parked device and stopped userdata writers")
+
+
+def sync_directory(directory):
+    fd = os.open(directory, userdata.DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class InstallFiles:
+    def __init__(self, root, directory):
+        self.root = root
+        self.directory = directory
+        self.launcher = root / userdata.LAUNCHER
+        self.checkout = root / "openpilot"
+        self.staged_checkout = directory / "checkout"
+        self.profile = directory / "wifi.nmconnection"
+
+    def verify_staged(self, release):
+        verify_trial_support(self.staged_checkout, release)
+        for image in release.images:
+            require(file_matches(self.directory / image.name, image.raw_size, image.raw_sha256),
+                    f"Prepared image {image.name} failed verification")
+        trusted_file(self.profile, wifi.MAX_KEYFILE)
+        trusted_file(self.directory / "resume.pyz", 1024**2)
+
+    def promote(self, release, uid, gid):
+        if os.path.lexists(self.staged_checkout):
+            require(not os.path.lexists(self.checkout), "Userdata cleanup left a checkout behind")
+            verify_trial_support(self.staged_checkout, release)
+            for directory, subdirectories, files in os.walk(self.staged_checkout, followlinks=False):
+                for name in (*subdirectories, *files):
+                    os.lchown(Path(directory, name), uid, gid)
+            os.chown(self.staged_checkout, uid, gid)
+            self.staged_checkout.rename(self.checkout)
+            sync_directory(self.directory)
+            sync_directory(self.root)
+        verify_trial_support(self.checkout, release)
+        require(self.checkout.stat().st_uid == uid and self.checkout.stat().st_gid == gid,
+                "Installed StarPilot checkout has unexpected ownership")
+        profile_dir = self.root / "etc/NetworkManager/system-connections"
+        profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        require(profile_dir.resolve(strict=True) == profile_dir, "Unsafe Wi-Fi restore directory")
+        profile = trusted_file(self.profile, wifi.MAX_KEYFILE)
+        atomic_file(profile_dir / "ground-control.nmconnection", lambda target: target.write(profile))
+        os.sync()
+
+    def install_handoff(self):
+        executable(self.launcher, STAGE_LAUNCHER)
+
+    def finish_handoff(self):
+        executable(self.launcher, NORMAL_LAUNCHER)
+
+
+class NativePlatform:
+    def __init__(self, files, marker=None, progress=lambda *_: None):
+        self.files = files
+        self.marker = marker
+        self.progress = progress
+        self.layout = None
+        self.trial = None
+        self.mounts = None
+
+    def model(self):
+        return hardware_model()
+
+    def filesystem_id(self):
+        mounts = userdata.mounts_at_userdata()
+        partition = partition_named("userdata")
+        identity = []
+        for path, mount in sorted(mounts.items()):
+            source = partition.path if path == userdata.DATA else Path(mount.source)
+            uuid = blkid(source, "UUID")
+            require(re.fullmatch(r"[a-fA-F0-9-]{8,64}", uuid), "Could not verify userdata filesystem identity")
+            identity.append(f"{path}:{source.name}:{uuid}")
+        identity.append(f"{partition.start}:{partition.size}")
+        return hashlib.sha256("\n".join(identity).encode()).hexdigest()
+
+    def boot_state(self):
+        return slots.boot_state()
+
+    def preflight(self, release, journal):
+        verify_admission()
+        require(self.files.root == userdata.DATA and self.files.directory == private_stage(userdata.DATA),
+                "Unexpected Ground Control staging path")
+        require(self.filesystem_id() == journal.filesystem_id, "Userdata changed during installation")
+        current = userdata.mounts_at_userdata()
+        require(self.mounts is None or current == self.mounts, "Userdata mount layout changed")
+        self.mounts = current
+        if self.layout is None:
+            self.layout = InactivePartitions(release.images, journal.target)
+        else:
+            self.layout.check()
+
+    def prepare_write(self, release, journal):
+        self.progress("Verifying files")
+        self.files.verify_staged(release)
+        self.files.install_handoff()
+        if self.marker:
+            atomic_file(self.marker, lambda target: target.write(b"prepare\n"))
+
+    def make_unbootable(self, target):
+        slots.make_unbootable(target)
+
+    def image_matches(self, slot, image):
+        self.progress(f"Verifying {image.name}")
+        return self.layout.image_matches(slot, image)
+
+    def write_image(self, slot, image):
+        self.progress(f"Writing {image.name}")
+        self.layout.write_image(slot, image, self.files.directory / image.name, verify_admission)
+
+    def clean(self):
+        self.progress("Removing old userdata")
+        verify_admission()
+        userdata.clean_userdata(self.mounts)
+
+    def install_checkout(self, release):
+        self.progress("Installing StarPilot")
+        comma = pwd.getpwnam("comma") if Path("/AGNOS").exists() else None
+        self.files.promote(release, comma.pw_uid if comma else 1000, comma.pw_gid if comma else 1000)
+
+    def select(self, target):
+        self.progress("Selecting trial boot")
+        if self.marker:
+            atomic_file(self.marker, lambda output: output.write(f"trial-{target}\n".encode()))
+        slots.select(target)
+
+    def verify_selection(self, target):
+        slots.verify_selection(target)
+
+    def launch_trial(self, release):
+        if self.trial is None:
+            self.trial = TrialBoot(self.files.checkout, release)
+            self.trial.start()
+        require(self.trial.process.poll() is None, "StarPilot exited during first boot")
+
+    def healthy(self, release):
+        return self.trial is not None and self.trial.healthy()
+
+    def mark_successful(self, target):
+        slots.mark_successful(target)
+
+    def finish(self):
+        if self.marker:
+            self.marker.unlink(missing_ok=True)
+            sync_directory(self.marker.parent)
