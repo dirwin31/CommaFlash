@@ -124,6 +124,8 @@ The provisioning tests use the assembled recovery runtime and isolated GPT disks
 
 The second test serves real signed fixture assets over HTTPS on the guest's loopback interface. It truncates a chunked response to prove the worker retries a signed mirror, then interrupts the next image to stop preparation. After a cold guest restart, the worker verifies the cached descriptor, reuses the already validated image, downloads the remaining images, and materializes the pinned checkout. Both tests compare the active system partition's SHA-256 across boots. CI generates separate test signing and TLS keys for the fixtures. [Python HTTP response handling](https://docs.python.org/3.12/library/http.client.html)
 
+A third test kills the worker after part of an HTTPS transfer reaches disk. It leaves too little available space to resume until staging reclaims that temporary file. The next guest boot takes an exclusive staging lock, removes incomplete transfer and decoder files before checking capacity, and reuses the verified image and filesystem UUID. The test verifies that the independent reservation file and active system partition survive.
+
 Run the same checks locally from the repository root.
 
 ```sh

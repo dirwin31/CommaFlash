@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import signal
 import ssl
 import subprocess
 import sys
@@ -15,8 +16,8 @@ from urllib.parse import urlsplit
 from ground_control.install import private_stage
 from ground_control.partitions import partition_named
 from ground_control.recovery.provision import Phase, PinnedRelease, RecoveryPreparation
-from ground_control.recovery.storage import RecoveryStorage, recoverable_cache
-from ground_control.release import atomic_file, file_matches, stage_release, verify_checkout
+from ground_control.recovery.storage import RUNTIME, RecoveryStorage, recoverable_cache
+from ground_control.release import CHUNK, atomic_file, check_space, file_matches, stage_release, verify_checkout
 
 ROOT = Path("/recovery")
 PHASES = {
@@ -24,7 +25,10 @@ PHASES = {
     "resume": ("interrupted-install", "provision-resumed"),
     "download-cut": ("userdata-unavailable", "provision-download-cut"),
     "download-resume": ("interrupted-install", "provision-download-resumed"),
+    "kill-cut": ("userdata-unavailable", "provision-kill-cut"),
+    "kill-resume": ("interrupted-install", "provision-kill-resumed"),
 }
+RESERVATION = "fixture-space-reservation"
 
 
 def fixture_phase():
@@ -174,6 +178,55 @@ def cut_during_download(cache, pinned, model):
     verify_active_hash(cache)
 
 
+def download_worker(pinned, model):
+    cache = RUNTIME / "cache" / "ground-control"
+    storage = RecoveryStorage(model, fixture_interlock, cache)
+
+    def kill_during_transfer(name, done, total):
+        if name == pinned.release.images[1].name and 0 < done < total:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    def prepare(mount, release):
+        stage_release(private_stage(mount), release, kill_during_transfer)
+
+    consent = (pinned.release.descriptor_sha256, model, storage.partition_identity(), "reformat-userdata")
+    RecoveryPreparation(cache, storage, prepare).run(pinned, consent=consent)
+    raise RuntimeError("Download worker did not reach the process cut")
+
+
+def kill_download(cache, pinned, model):
+    save_active_hash(cache)
+    release = pinned.release
+    with serve_assets(()) as requested:
+        result = subprocess.run([sys.executable, __file__, PHASES["kill-cut"][0], "--worker"], timeout=30)
+    if result.returncode != -signal.SIGKILL or len(requested) != 2:
+        raise RuntimeError("The worker did not stop while writing a download")
+    storage = RecoveryStorage(model, fixture_interlock, cache)
+    plan = RecoveryPreparation(cache, storage, stage_download).load()
+    stage = private_stage(storage.mount(plan.filesystem))
+    partials = list(stage.glob(".image.xz-*"))
+    if plan.phase != Phase.PREPARE or len(partials) != 1 or partials[0].stat().st_size != CHUNK:
+        raise RuntimeError("The worker did not leave a partial transfer on disk")
+
+    # Leave less room than the staging budget so the next boot requires cleanup.
+    images = sum(image.raw_size for image in release.images[1:])
+    scratch = max(image.artifact.size for image in release.images)
+    checkout = 2 * release.checkout.size + release.checkout_bytes + release.checkout_entries * 4096
+    stats = os.statvfs(stage)
+    reserve = stats.f_bavail * stats.f_frsize - (images + scratch + checkout + 128 * CHUNK) + CHUNK // 2
+    with (stage / RESERVATION).open("wb") as allocation:
+        os.posix_fallocate(allocation.fileno(), 0, reserve)
+        os.fsync(allocation.fileno())
+    try:
+        check_space(stage, release)
+    except ValueError as error:
+        if "Insufficient free storage" not in str(error):
+            raise
+    else:
+        raise RuntimeError("The process-cut fixture has enough room without cleanup")
+    verify_active_hash(cache)
+
+
 def resume_download(cache, pinned, model):
     release = pinned.release
     storage = ResumeStorage(model, fixture_interlock, cache)
@@ -181,6 +234,8 @@ def resume_download(cache, pinned, model):
     plan = transaction.load()
     if plan.phase != Phase.PREPARE or not storage.already_formatted(plan.filesystem):
         raise RuntimeError("The prepared filesystem did not survive the interrupted download")
+    reservation = private_stage(storage.mount(plan.filesystem)) / RESERVATION
+    reserved_bytes = reservation.stat().st_size if reservation.is_file() else None
     with serve_assets(()) as requested:
         stage = private_stage(transaction.run(pinned))
     remaining = [image.artifact for image in release.images[1:]] + [release.checkout]
@@ -192,26 +247,32 @@ def resume_download(cache, pinned, model):
     verify_checkout(stage / "checkout", release)
     if not all(file_matches(stage / image.name, image.raw_size, image.raw_sha256) for image in release.images):
         raise RuntimeError("The resumed download did not verify all images")
+    if list(stage.glob(".image.xz-*")) or (reserved_bytes is not None and reservation.stat().st_size != reserved_bytes):
+        raise RuntimeError("Staging cleanup did not reclaim only the abandoned transfer")
     verify_active_hash(cache)
 
 
 def main():
     phase = fixture_phase()
     expected, outcome = PHASES[phase]
-    if sys.argv[1:] != [expected]:
+    worker = phase == "kill-cut" and sys.argv[1:] == [expected, "--worker"]
+    if not worker and sys.argv[1:] != [expected]:
         raise RuntimeError(f"Expected early recovery reason {expected}, received {sys.argv[1:]}")
     model = "comma mici"
     metadata = (ROOT / "fixture-release.json").read_bytes()
     pinned = PinnedRelease.verify(metadata, (ROOT / "fixture-release.sig").read_bytes(), ROOT / "release.pub.pem",
                                   json.loads(metadata)["channel"], model)
+    if worker:
+        download_worker(pinned, model)
     with recoverable_cache() as cache:
-        if phase in ("resume", "download-resume"):
+        if phase in ("resume", "download-resume", "kill-resume"):
             cached = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", pinned.release.channel, model)
             if cached != pinned:
                 raise RuntimeError("The signed release in cache does not match the original release")
             pinned = cached
         step = {"cut": cut_after_format, "resume": resume_after_format,
-                "download-cut": cut_during_download, "download-resume": resume_download}[phase]
+                "download-cut": cut_during_download, "download-resume": resume_download,
+                "kill-cut": kill_download, "kill-resume": resume_download}[phase]
         step(cache, pinned, model)
     print(f"GROUND-CONTROL-BOOT recovery {outcome}", flush=True)
 

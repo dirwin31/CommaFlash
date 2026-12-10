@@ -1,9 +1,11 @@
 """Regression checks for signed staging and the offline checkout contract."""
 
+import fcntl
 import hashlib
 import io
 import json
 import lzma
+import os
 import struct
 import subprocess
 import tempfile
@@ -109,7 +111,26 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual((checkout / launcher.name).read_bytes(), launcher.read_bytes())
             for name in PARTITIONS:
                 (directory / name).write_bytes(f"c3/{name}".encode())
+            orphans = [directory / name for name in (".image.xz-o1rp1l9f", ".system-7654321_")]
+            preserved = directory / ".pinned-release-shd78k0_"
+            for path in (*orphans, preserved):
+                path.write_bytes(b"partial")
+                path.chmod(0o600)
+            symlink = directory / ".checkout.pack-junk_123"
+            symlink.symlink_to(launcher)
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    stage_release(directory, release)
+                self.assertTrue(all(path.exists() for path in orphans))
+            finally:
+                os.close(fd)
             stage_release(directory, release, progress=lambda *_: self.fail("Prepared artifacts should be reused"))
+            self.assertTrue(all(not path.exists() for path in orphans))
+            self.assertEqual(preserved.read_bytes(), b"partial")
+            self.assertTrue(symlink.is_symlink())
+            self.assertEqual(symlink.read_bytes(), (checkout / launcher.name).read_bytes())
             (checkout / launcher.name).write_text("modified")
             with self.assertRaisesRegex(ValueError, "unexpected files or changes"):
                 stage_release(directory, release)

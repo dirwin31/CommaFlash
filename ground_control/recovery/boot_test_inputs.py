@@ -3,11 +3,12 @@
 import argparse
 import json
 import lzma
+import random
 import subprocess
 import tempfile
 from pathlib import Path
 
-from ground_control.release import MODELS, PARTITIONS, git, tree_budget
+from ground_control.release import CHUNK, MODELS, PARTITIONS, git, tree_budget
 from ground_control.test_release import sha
 
 from .runtime import assemble
@@ -60,12 +61,14 @@ def build(output):
                         "-keyout", https / "server.key", "-out", https / "server.pem"],
                        check=True, capture_output=True)
         revision, checkout_artifact = checkout(Path(scratch) / "source", assets)
+        large_image = random.Random(0).randbytes(2 * CHUNK)
         descriptor = {
             "schema": 1, "minimum_installer": 2, "channel": "stable",
             "revision": revision, "agnos_version": "1.2", "recovery": True,
             "checkout": checkout_artifact,
             "images": {
-                family: {name: image(assets, f"{family}/{name}".encode(), mirror=name == "xbl")
+                family: {name: image(assets, (large_image if name == "xbl_config" else b"")
+                                     + f"{family}/{name}".encode(), mirror=name == "xbl")
                          for name in PARTITIONS}
                 for family in sorted(set(MODELS.values()))
             },

@@ -1,10 +1,12 @@
 """Validate and stage Ground Control releases on AGNOS and on build hosts."""
 
+import fcntl
 import hashlib
 import json
 import lzma
 import os
 import re
+import stat
 import struct
 import subprocess
 import tempfile
@@ -367,8 +369,35 @@ def materialize_checkout(pack, release, output):
             os.sync()
 
 
+def remove_partial_transfers(directory_fd):
+    # atomic_file writes these artifacts as a private file with an eight-character tempfile suffix.
+    names = "|".join(map(re.escape, ("image.xz", "checkout.pack", *PARTITIONS)))
+    pattern = re.compile(rf"\.(?:{names})-[a-z0-9_]{{8}}")
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if not pattern.fullmatch(entry.name):
+                continue
+            status = entry.stat(follow_symlinks=False)
+            if (stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid()
+                    and status.st_mode & 0o077 == 0 and status.st_nlink == 1):
+                os.unlink(entry.name, dir_fd=directory_fd)
+
+
 def stage_release(directory, release, progress=lambda *_: None):
     """Stage verified images and a checkout in an installer-private directory."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        status = os.fstat(fd)
+        require(status.st_uid == os.geteuid() and status.st_mode & 0o077 == 0,
+                "Staging directory must be private and owned by the installer")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        remove_partial_transfers(fd)
+        stage_locked_release(directory, release, progress)
+    finally:
+        os.close(fd)
+
+
+def stage_locked_release(directory, release, progress):
     output = directory / "checkout"
     prepared = os.path.lexists(output)
     if prepared:
