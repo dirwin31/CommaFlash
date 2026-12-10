@@ -196,10 +196,10 @@ def remaining_images(directory, release):
     return [image for image in release.images if not file_matches(directory / image.name, image.raw_size, image.raw_sha256)]
 
 
-def check_space(directory, release, pending=None, *, checkout_prepared=False, pack_verified=False):
+def check_space(directory, release, pending=None, *, checkout_prepared=False, pack_verified=False, cached_image=None):
     pending = remaining_images(directory, release) if pending is None else pending
     images = sum(image.raw_size for image in pending)
-    scratch = max((image.artifact.size for image in pending), default=0)
+    scratch = max((image.artifact.size for image in pending if image is not cached_image), default=0)
     checkout = 0
     if not checkout_prepared:
         pack_space = release.checkout.size if pack_verified else 2 * release.checkout.size
@@ -429,21 +429,41 @@ def stage_release(directory, release, progress=lambda *_: None):
         os.close(fd)
 
 
+def reusable_archive(archive, pending, lock_fd):
+    try:
+        status = os.stat(archive.name, dir_fd=lock_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid() and status.st_nlink == 1
+            and status.st_mode & 0o022 == 0, "Unsafe compressed image workspace")
+    for image in pending:
+        if file_matches(archive, image.artifact.size, image.artifact.sha256):
+            return image
+    os.unlink(archive.name, dir_fd=lock_fd)
+    return None
+
+
 def stage_locked_release(directory, release, progress, lock_fd):
     output = directory / "checkout"
     prepared = os.path.lexists(output)
     if prepared:
         verify_checkout(output, release)
     pending = remaining_images(directory, release)
+    archive = directory / "image.xz"
+    cached = reusable_archive(archive, pending, lock_fd)
     if prepared and not pending:
         return
+    if cached is not None:
+        # Expand the verified archive before downloads that would replace it.
+        pending.remove(cached)
+        pending.insert(0, cached)
     pack = directory / "checkout.pack"
     pack_verified = not prepared and file_matches(pack, release.checkout.size, release.checkout.sha256)
-    check_space(directory, release, pending, checkout_prepared=prepared, pack_verified=pack_verified)
+    check_space(directory, release, pending, checkout_prepared=prepared, pack_verified=pack_verified, cached_image=cached)
     for image in pending:
         raw = directory / image.name
-        archive = directory / "image.xz"
-        download(image.artifact, archive, lambda done, total: progress(image.name, done, total))
+        if image is not cached:
+            download(image.artifact, archive, lambda done, total: progress(image.name, done, total))
         expand_image(archive, image, raw)
         archive.unlink()
     if not prepared:

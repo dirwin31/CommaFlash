@@ -111,6 +111,8 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual((checkout / launcher.name).read_bytes(), launcher.read_bytes())
             for name in PARTITIONS:
                 (directory / name).write_bytes(f"c3/{name}".encode())
+            completed_archive = directory / "image.xz"
+            completed_archive.write_bytes(lzma.compress(b"c3/xbl"))
             orphans = [directory / name for name in (".image.xz-o1rp1l9f", ".system-7654321_")]
             preserved = directory / ".pinned-release-shd78k0_"
             for path in (*orphans, preserved):
@@ -129,15 +131,22 @@ class ReleaseTests(unittest.TestCase):
                     stage_release(directory, release)
                 self.assertTrue(all(path.exists() for path in orphans))
                 self.assertTrue(interrupted_checkout.is_dir())
+                self.assertTrue(completed_archive.is_file())
             finally:
                 os.close(fd)
             stage_release(directory, release, progress=lambda *_: self.fail("Prepared artifacts should be reused"))
             self.assertTrue(all(not path.exists() for path in orphans))
             self.assertFalse(interrupted_checkout.exists())
+            self.assertFalse(completed_archive.exists())
             self.assertTrue(source.is_dir())
             self.assertEqual(preserved.read_bytes(), b"partial")
             self.assertTrue(symlink.is_symlink())
             self.assertEqual(symlink.read_bytes(), (checkout / launcher.name).read_bytes())
+            completed_archive.symlink_to(launcher)
+            with self.assertRaisesRegex(ValueError, "Unsafe compressed image workspace"):
+                stage_release(directory, release)
+            self.assertTrue(completed_archive.is_symlink())
+            completed_archive.unlink()
             (checkout / launcher.name).write_text("modified")
             with self.assertRaisesRegex(ValueError, "unexpected files or changes"):
                 stage_release(directory, release)

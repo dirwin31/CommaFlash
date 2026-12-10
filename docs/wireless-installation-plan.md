@@ -128,6 +128,8 @@ A third test kills the worker after part of an HTTPS transfer reaches disk. It l
 
 A fourth test kills the worker after Git indexes the verified checkout pack. The next guest boot clears the abandoned checkout directory without following symlinks or crossing a mount boundary. It reuses the verified pack and charges only the space still needed to materialize the checkout. It finishes offline, retains the filesystem UUID, and verifies the active system partition again. If a worker dies while Git is still writing, Git retains the staging lock until it exits.
 
+Two more tests interrupt the worker immediately before and after expanding a downloaded image. If the raw image is still needed, recovery verifies the compressed archive against the signed descriptor and expands it before starting another download. If the raw image is already verified, recovery reclaims the archive before checking free space. Both tests resume from the pinned release under a tight storage budget and verify the active system partition.
+
 Run the same checks locally from the repository root.
 
 ```sh
