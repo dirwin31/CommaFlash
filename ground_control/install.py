@@ -1,11 +1,13 @@
 """Connect the durable installation transaction to AGNOS and recovery."""
 
+import fcntl
 import hashlib
 import os
 import pwd
 import re
 import stat
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import slots, userdata, wifi
@@ -21,6 +23,7 @@ cd /data/openpilot
 exec ./launch_openpilot.sh
 """
 ADMISSION = Path("/usr/libexec/ground-control-admission")
+STAGING_LOCK = ".stage.lock"
 
 
 def executable(path, data):
@@ -54,14 +57,34 @@ def blkid(path, field):
     return process.stdout.strip() if process.returncode == 0 else ""
 
 
-def verify_admission():
-    require(ADMISSION.is_file(), "This build lacks a qualified power and offroad provider")
-    status = ADMISSION.lstat()
+def verify_admission(provider=ADMISSION):
+    require(provider.is_file(), "This build lacks a qualified power and offroad provider")
+    status = provider.lstat()
     require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022,
             "The power and offroad provider is unsafe")
-    status = subprocess.run([ADMISSION], text=True, capture_output=True, timeout=5, check=False)
+    status = subprocess.run([provider], text=True, capture_output=True, timeout=5, check=False)
     require(status.returncode == 0 and status.stdout == "parked external-power writers-stopped\n",
             "Installation requires external power, a parked device and stopped userdata writers")
+
+
+@contextmanager
+def staging_lock(directory):
+    fd = os.open(directory / STAGING_LOCK, os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        status = os.fstat(lock.fileno())
+        require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o077,
+                "Unsafe staging lock")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def discard_uncommitted_stage(stage):
+    require(not os.path.lexists(stage / "transaction.json"), "Cannot discard a pending install")
+    fd = os.open(stage, userdata.DIRECTORY)
+    try:
+        userdata.empty_tree(fd, userdata.fd_mount(fd), (STAGING_LOCK,))
+    finally:
+        os.close(fd)
 
 
 def sync_directory(directory):
@@ -118,10 +141,11 @@ class InstallFiles:
 
 
 class NativePlatform:
-    def __init__(self, files, marker=None, progress=lambda *_: None):
+    def __init__(self, files, marker=None, progress=lambda *_: None, admission=None):
         self.files = files
         self.marker = marker
         self.progress = progress
+        self.admission = admission
         self.layout = None
         self.trial = None
         self.mounts = None
@@ -144,8 +168,14 @@ class NativePlatform:
     def boot_state(self):
         return slots.boot_state()
 
+    def check_admission(self):
+        if self.admission is None:
+            verify_admission()
+        else:
+            verify_admission(self.admission)
+
     def preflight(self, release, journal):
-        verify_admission()
+        self.check_admission()
         require(self.files.root == userdata.DATA and self.files.directory == private_stage(userdata.DATA),
                 "Unexpected Ground Control staging path")
         require(self.filesystem_id() == journal.filesystem_id, "Userdata changed during installation")
@@ -173,11 +203,11 @@ class NativePlatform:
 
     def write_image(self, slot, image):
         self.progress(f"Writing {image.name}")
-        self.layout.write_image(slot, image, self.files.directory / image.name, verify_admission)
+        self.layout.write_image(slot, image, self.files.directory / image.name, self.check_admission)
 
     def clean(self):
         self.progress("Removing old userdata")
-        verify_admission()
+        self.check_admission()
         userdata.clean_userdata(self.mounts)
 
     def install_checkout(self, release):
@@ -208,5 +238,7 @@ class NativePlatform:
 
     def finish(self):
         if self.marker:
+            (self.marker.parent / "recovery.json").unlink(missing_ok=True)
+            sync_directory(self.marker.parent)
             self.marker.unlink(missing_ok=True)
             sync_directory(self.marker.parent)

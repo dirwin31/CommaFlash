@@ -1,5 +1,7 @@
 """Mount recovery state and provision the separately verified userdata device."""
 
+import ctypes
+import errno
 import os
 import re
 import stat
@@ -13,6 +15,7 @@ from ground_control.release import atomic_file, require
 
 BUSYBOX = "/bin/busybox"
 RUNTIME = Path("/run/ground-control")
+RECORDINGS = Path("/dev/nvme0n1")
 MKFS = "/usr/sbin/mke2fs"
 FSCK = "/usr/sbin/e2fsck"
 
@@ -45,6 +48,44 @@ def recoverable_cache(readonly=False):
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_mode & 0o077 == 0,
                 "Unsafe recovery journal directory")
         yield directory
+
+
+def recording_identity():
+    if not os.path.lexists(RECORDINGS):
+        return ""
+    status = RECORDINGS.stat()
+    sysfs = Path("/sys/class/block", RECORDINGS.name)
+    require(stat.S_ISBLK(status.st_mode) and not RECORDINGS.is_symlink()
+            and not (sysfs / "partition").exists() and not any(sysfs.glob(f"{RECORDINGS.name}p*")),
+            "Unknown recording volume geometry. Use USB recovery.")
+    uuid = blkid(RECORDINGS, "UUID")
+    require(re.fullmatch(r"[a-fA-F0-9-]{36}", uuid) and blkid(RECORDINGS, "TYPE") == "ext4",
+            "Unknown recording filesystem. Use USB recovery.")
+    return uuid
+
+
+def verify_recording_mount(uuid):
+    if not uuid:
+        return
+    destination = Path("/data/media")
+    if destination.is_mount():
+        require(destination.stat().st_dev == RECORDINGS.stat().st_rdev, "Recording mount changed")
+        return
+    with mounted(RECORDINGS, RUNTIME / "recording-probe", "ro,noload,nosuid,nodev,noexec") as root:
+        require(root.stat().st_dev == RECORDINGS.stat().st_rdev, "Recording mount changed")
+
+
+def mount_recordings(root, expected):
+    require(recording_identity() == expected, "The reviewed recording volume changed")
+    if not expected:
+        return
+    destination = root / "media"
+    if not destination.is_mount():
+        destination.mkdir(exist_ok=True)
+        require(destination.resolve(strict=True) == destination, "Unsafe recording mount point")
+        subprocess.run([BUSYBOX, "mount", "-t", "ext4", "-o", "rw,nosuid,nodev,noexec", RECORDINGS, destination],
+                       check=True, timeout=15)
+    require(destination.stat().st_dev == RECORDINGS.stat().st_rdev, "Recovery mounted the wrong recording volume")
 
 
 def make_filesystem(path, filesystem):
@@ -84,11 +125,27 @@ class RecoveryStorage:
         return result.returncode == 0
 
     def cannot_mount_userdata(self):
-        try:
-            with mounted(self.partition.path, RUNTIME / "userdata-probe", "ro,noload,nosuid,nodev,noexec"):
-                return False
-        except subprocess.CalledProcessError:
+        if self.live_mount.is_mount():
+            require(self.live_mount.stat().st_dev == self.partition.device, "Unexpected userdata mount")
+            return False
+        target = RUNTIME / "userdata-probe"
+        target.mkdir(mode=0o700, exist_ok=True)
+        require(target.resolve(strict=True) == target and not target.is_mount(), "Unsafe userdata probe mount")
+        filesystem = blkid(self.partition.path, "TYPE")
+        require(filesystem in ("", "ext4"), "Unexpected userdata filesystem. Use USB recovery.")
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mount.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p)
+        # MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC. Skip journal replay.
+        if libc.mount(bytes(self.partition.path), bytes(target), b"ext4", 15, b"noload") != 0:
+            failure = ctypes.get_errno()
+            require(failure in (errno.EINVAL, errno.EUCLEAN),
+                    f"Could not inspect userdata safely: {os.strerror(failure)}")
             return True
+        try:
+            require(target.stat().st_dev == self.partition.device, "Userdata probe mounted the wrong device")
+            return False
+        finally:
+            subprocess.run([BUSYBOX, "umount", target], check=True, timeout=15)
 
     def format(self, filesystem):
         self.preflight()

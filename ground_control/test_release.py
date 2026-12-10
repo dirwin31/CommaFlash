@@ -35,6 +35,12 @@ class ReleaseTests(unittest.TestCase):
             launcher.chmod(0o755)
             git(source, "add", launcher.name)
             git(source, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "Fixture")
+            git(source, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "commit", "--allow-empty", "-qm", "Shallow boundary")
+            boundary = git(source, "rev-parse", "HEAD").strip().decode()
+            (source / ".git/shallow").write_text(boundary + "\n")
+            git(source, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "commit", "--allow-empty", "-qm", "Local integration")
             revision = git(source, "rev-parse", "HEAD").strip().decode()
             pack = directory / "checkout.pack"
             pack.write_bytes(subprocess.check_output(
@@ -45,9 +51,9 @@ class ReleaseTests(unittest.TestCase):
                 return {**artifact(lzma.compress(raw)), "sparse": False,
                         "raw_size": len(raw), "raw_sha256": sha(raw), "decoded_sha256": sha(raw)}
             descriptor = {
-                "schema": 1, "minimum_installer": 1, "channel": "stable", "revision": revision,
+                "schema": 1, "minimum_installer": 2, "channel": "stable", "revision": revision,
                 "agnos_version": "1.2",
-                "checkout": {**artifact(pack.read_bytes()), "expanded_size": size, "entries": entries},
+                "checkout": {**artifact(pack.read_bytes()), "expanded_size": size, "entries": entries, "shallow": [boundary]},
                 "images": {
                     family: {partition: image(f"{family}/{partition}".encode()) for partition in PARTITIONS}
                     for family in ("c3", "main")
@@ -74,6 +80,7 @@ class ReleaseTests(unittest.TestCase):
             materialize_checkout(pack, release, checkout)
             self.assertEqual(git(checkout, "rev-parse", "HEAD").strip().decode(), revision)
             self.assertEqual(git(checkout, "branch", "--show-current").strip(), b"stable")
+            self.assertEqual((checkout / ".git/shallow").read_text(), boundary + "\n")
             self.assertEqual((checkout / launcher.name).read_bytes(), launcher.read_bytes())
             for name in PARTITIONS:
                 (directory / name).write_bytes(f"c3/{name}".encode())

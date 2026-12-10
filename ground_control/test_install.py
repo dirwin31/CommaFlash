@@ -33,6 +33,15 @@ class FixturePartitions:
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root ownership and mount boundary checks")
 class InstallTests(unittest.TestCase):
+    def test_staging_lock_blocks_competing_preparation(self):
+        with tempfile.TemporaryDirectory() as work:
+            stage = Path(work)
+            with install.staging_lock(stage):
+                install.discard_uncommitted_stage(stage)
+                with self.assertRaises(BlockingIOError), install.staging_lock(stage):
+                    self.fail("Concurrent preparation was allowed")
+            with install.staging_lock(stage):
+                self.assertTrue((stage / install.STAGING_LOCK).is_file())
     def test_native_adapter_closes_a_resumable_file_backed_install(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work, "data")

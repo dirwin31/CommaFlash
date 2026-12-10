@@ -80,9 +80,9 @@ static int find_panel(drmModeModeInfo *mode) {
   return crtc ? 0 : -1;
 }
 
-int gc_open(const char *card_path, const char *input_path, const char *font_path) {
+int gc_open(const char *card_path, const char *input_path, const char *font_path, int borrowed_card) {
   drmModeModeInfo mode;
-  card = open(card_path, O_RDWR | O_CLOEXEC);
+  card = borrowed_card >= 0 ? fcntl(borrowed_card, F_DUPFD_CLOEXEC, 0) : open(card_path, O_RDWR | O_CLOEXEC);
   if (card < 0 || find_panel(&mode) < 0) return -1;
   if (FT_Init_FreeType(&freetype) || FT_New_Face(freetype, font_path, 0, &font)) return -2;
   touch = open(input_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);

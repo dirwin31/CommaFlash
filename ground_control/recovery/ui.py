@@ -1,6 +1,11 @@
 """The recovery touchscreen flow for Wi-Fi and release selection."""
 
+import array
 import ctypes
+import os
+import pwd
+import socket
+import struct
 import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -21,25 +26,53 @@ KEY_ROWS = (
 )
 
 
+def borrow_drm_card():
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    descriptors = array.array("i")
+    try:
+        connection.settimeout(3)
+        connection.connect("/tmp/drmfd.sock")
+        _, uid, _ = struct.unpack("=iii", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        require(uid in (0, pwd.getpwnam("comma").pw_uid), "Unexpected AGNOS display owner")
+        _, ancillary, flags, _ = connection.recvmsg(1, socket.CMSG_SPACE(descriptors.itemsize), socket.MSG_CMSG_CLOEXEC)
+        for level, kind, message in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                descriptors.frombytes(message[:len(message) - len(message) % descriptors.itemsize])
+        require(not flags & socket.MSG_CTRUNC and len(descriptors) == 1, "AGNOS did not provide its display")
+        return connection, descriptors.pop()
+    except BaseException:
+        connection.close()
+        for fd in descriptors:
+            os.close(fd)
+        raise
+
+
 class Display:
-    def __init__(self, root):
+    def __init__(self, root, use_agnos_display=False):
         self.lib = ctypes.CDLL(str(root / "screen.so"))
         self.lib.gc_touch.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
         self.lib.gc_rect.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
         self.lib.gc_text.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
-        self.lib.gc_open.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
+        self.lib.gc_open.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
         touchscreen = next((event for event in sorted(Path("/sys/class/input").glob("event*"))
                             if (event / "device/name").read_text().strip() == "fts_ts"), None)
         require(touchscreen is not None, "Recovery touchscreen was not detected")
-        result = self.lib.gc_open(b"/dev/dri/card0", f"/dev/input/{touchscreen.name}".encode(),
-                                  bytes(root / "sora.ttf"))
+        self.display_connection, card = borrow_drm_card() if use_agnos_display else (None, -1)
+        try:
+            result = self.lib.gc_open(b"/dev/dri/card0", f"/dev/input/{touchscreen.name}".encode(),
+                                      bytes(root / "sora.ttf"), card)
+        finally:
+            if card >= 0:
+                os.close(card)
         if result:
-            self.lib.gc_close()
+            self.close()
             raise ValueError(f"Recovery could not open the built-in display ({result})")
         self.width, self.height = self.lib.gc_width(), self.lib.gc_height()
 
     def close(self):
         self.lib.gc_close()
+        if self.display_connection is not None:
+            self.display_connection.close()
 
     def rect(self, x, y, width, height, color):
         self.lib.gc_rect(x, y, width, height, color)
@@ -85,6 +118,7 @@ class Screen:
         self.reason = reason
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.stage = "startup"
+        self.running = True
         self.networks = []
         self.network = None
         self.page = 0
@@ -141,7 +175,7 @@ class Screen:
         self.network = network
         self.password = ""
         self.keys = 0
-        if network.security == "Open":
+        if network.security in ("Open", "Saved"):
             self.connect()
         else:
             self.stage = "password"
@@ -255,8 +289,10 @@ class Screen:
                 self.title("recordings will be erased.", 242, 13, MUTED)
                 if plan.reformat:
                     self.title("Userdata will be reformatted.", 266, 13, MUTED)
-                self.title("Keep this Wi-Fi network:", 294, 13, MUTED)
-                self.title(self.network.name[:22], 316, 13)
+                if plan.media:
+                    self.title("Recording volume included.", 284, 13, MUTED)
+                self.title("Wi-Fi network to keep", 304, 13, MUTED)
+                self.title(self.network.name[:22], 326, 13)
                 x, y = 16 * self.scale, 344 * self.scale
                 self.track = (x, y, self.width - x, y + 42 * self.scale)
                 self.display.rect(x, y, self.width - 2 * x, 42 * self.scale, PRIMARY)
@@ -268,7 +304,12 @@ class Screen:
             self.title("Installation staged", 94, 16)
             self.title("StarPilot will check its first boot.", 124, 12, MUTED)
             self.line_button(150, "Reboot into StarPilot", self.recovery.reboot, primary=True)
+        if self.reason == "agnos" and self.stage in ("networks", "channel", "review", "error"):
+            self.line_button(494, "Exit Ground Control", self.stop)
         self.display.lib.gc_present()
+
+    def stop(self):
+        self.running = False
 
     def change_page(self, delta):
         self.page += delta
@@ -290,7 +331,7 @@ class Screen:
 
         self.submit("Starting Wi-Fi", start, self.show_networks, "Wi-Fi could not start.")
         try:
-            while True:
+            while self.running:
                 self.poll_job()
                 self.draw()
                 event, x, y = self.display.poll()

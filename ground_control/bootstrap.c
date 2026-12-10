@@ -10,6 +10,26 @@ extern const unsigned char _binary_payload_pyz_start[];
 extern const unsigned char _binary_payload_pyz_end[];
 
 int main(int argc, char **argv) {
+#ifdef GC_REQUIRE_ROOT
+  if (geteuid() != 0) {
+    char *installer = realpath("/proc/self/exe", NULL);
+    char **elevate = calloc((size_t) argc + 4, sizeof(char *));
+    if (!installer || !elevate) {
+      perror("Could not resolve the Ground Control installer");
+      return EXIT_FAILURE;
+    }
+    elevate[0] = "/usr/bin/sudo";
+    elevate[1] = "-n";
+    elevate[2] = "--";
+    elevate[3] = installer;
+    for (int i = 1; i < argc; ++i) {
+      elevate[i + 3] = argv[i];
+    }
+    execv(elevate[0], elevate);
+    perror("Could not start the Ground Control service");
+    return EXIT_FAILURE;
+  }
+#endif
   int payload = memfd_create("ground-control.pyz", 0);
   if (payload == -1) {
     perror("Could not load Ground Control");

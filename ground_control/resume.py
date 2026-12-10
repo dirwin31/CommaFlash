@@ -5,6 +5,7 @@ import importlib.resources
 import os
 import subprocess
 import time
+import tempfile
 from pathlib import Path
 
 from . import userdata
@@ -39,37 +40,48 @@ def main():
         pinned = trusted_file(directory / "pinned-release", MAX_DESCRIPTOR + 64)
         with importlib.resources.as_file(importlib.resources.files("ground_control") / "release.pub.pem") as key:
             release = verify_descriptor(pinned[64:], pinned[:64], key, channel, hardware_model())
-        platform = NativePlatform(files, trial_marker(release), print)
-        transaction = Transaction(directory, release, platform)
-        state = transaction.run()
-        if state == "reboot":
-            subprocess.run(["/usr/bin/systemctl", "reboot"], check=True, timeout=15)
-            return
-        deadline = time.monotonic() + 150
-        while state == "waiting-for-health":
-            require(time.monotonic() < deadline, "StarPilot first boot did not reach a healthy offroad UI")
-            time.sleep(0.5)
-            state = transaction.run()
-        require(state == "complete" and transaction.load().phase == Phase.DONE, "Unexpected installation result")
-        files.finish_handoff()
-        fd = os.open(directory, userdata.DIRECTORY)
-        try:
-            userdata.empty_tree(fd, userdata.fd_mount(fd))
-        finally:
-            os.close(fd)
-        directory.rmdir()
-        print("Ground Control installation complete.", flush=True)
-        if platform.trial is not None:
-            platform.trial.close()
-            platform.trial.process.wait()
-        else:
-            os.execv("/usr/sbin/runuser", ["runuser", "-u", "comma", "--", str(files.launcher)])
+        with tempfile.TemporaryDirectory(prefix="ground-control-resume-", dir="/run") as temp:
+            bundled = importlib.resources.files("ground_control") / "admission"
+            admission = None
+            if bundled.is_file():
+                admission = Path(temp, "admission")
+                admission.write_bytes(bundled.read_bytes())
+                admission.chmod(0o700)
+            resume_install(directory, release, files, admission)
     except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as error:
         print(f"Ground Control paused. {error}", flush=True)
         # Leave the AGNOS session and durable state available for recovery.
         import signal
         while True:
             signal.pause()
+
+
+def resume_install(directory, release, files, admission):
+    platform = NativePlatform(files, trial_marker(release), print, admission)
+    transaction = Transaction(directory, release, platform)
+    state = transaction.run()
+    if state == "reboot":
+        subprocess.run(["/usr/bin/systemctl", "reboot"], check=True, timeout=15)
+        return
+    deadline = time.monotonic() + 150
+    while state == "waiting-for-health":
+        require(time.monotonic() < deadline, "StarPilot first boot did not reach a healthy offroad UI")
+        time.sleep(0.5)
+        state = transaction.run()
+    require(state == "complete" and transaction.load().phase == Phase.DONE, "Unexpected installation result")
+    files.finish_handoff()
+    fd = os.open(directory, userdata.DIRECTORY)
+    try:
+        userdata.empty_tree(fd, userdata.fd_mount(fd))
+    finally:
+        os.close(fd)
+    directory.rmdir()
+    print("Ground Control installation complete.", flush=True)
+    if platform.trial is not None:
+        platform.trial.close()
+        platform.trial.process.wait()
+    else:
+        os.execv("/usr/sbin/runuser", ["runuser", "-u", "comma", "--", str(files.launcher)])
 
 
 if __name__ == "__main__":

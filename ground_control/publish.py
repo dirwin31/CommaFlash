@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .release import (
     CHUNK, MAX_ARTIFACT, PARTITIONS, HTTPSRedirect, Image, atomic_file,
-    download, expand_image, git, https, require, tree_budget, verify_descriptor,
+    download, expand_image, git, https, materialize_checkout, require, tree_budget, verify_descriptor,
 )
 
 from .recovery.boot_image import build as build_boot_image
@@ -95,6 +95,12 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             == "https://github.com/starpilothq/starpilot", "Use the official StarPilot release checkout")
     revision = git(repo, "rev-parse", "HEAD").strip().decode()
     revision_base = f"{artifact_base.rstrip('/')}/{revision}"
+    git_dir = Path(git(repo, "rev-parse", "--absolute-git-dir").strip().decode())
+    shallow = sorted((git_dir / "shallow").read_text().splitlines())
+    require(1 <= len(shallow) <= 64 and all(re.fullmatch(r"[a-f0-9]{40}", commit) for commit in shallow),
+            "Checkout has invalid shallow history")
+    for commit in shallow:
+        git(repo, "merge-base", "--is-ancestor", commit, revision)
     expanded_size, entries = tree_budget(repo, revision)
     launch = git(repo, "show", f"{revision}:launch_chffrplus.sh")
     ui = git(repo, "show", f"{revision}:openpilot/selfdrive/ui/ui.py")
@@ -115,7 +121,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             pack_hash = hashlib.file_digest(source, "sha256").hexdigest()
         descriptor = {
             "schema": 1,
-            "minimum_installer": 2 if recovery else 1,
+            "minimum_installer": 2 if recovery or shallow != [revision] else 1,
             "recovery": recovery,
             "trial_protocol": 1 if supports_trial else 0,
             "channel": channel,
@@ -127,6 +133,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
                 "size": pack.stat().st_size,
                 "expanded_size": expanded_size,
                 "entries": entries,
+                "shallow": shallow,
             },
             "images": {},
         }
@@ -157,6 +164,8 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             check=True,
         )
         release = verify_descriptor(data, signature_path.read_bytes(), public_key, channel, "comma tici")
+        with tempfile.TemporaryDirectory(dir=output.parent) as verified:
+            materialize_checkout(pack, release, Path(verified, "checkout"))
         pointer = {"revision": revision, "descriptor_sha256": release.descriptor_sha256}
         atomic_file(directory / "channel.json", lambda target: target.write(json.dumps(pointer).encode() + b"\n"))
         require(not output.exists(), "Release output directory already exists")

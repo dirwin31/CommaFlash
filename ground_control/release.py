@@ -91,6 +91,7 @@ class Release:
     images: tuple[Image, ...]
     recovery: bool = False
     trial_protocol: int = 0
+    checkout_shallow: tuple[str, ...] = ()
 
 
 def unique_object(pairs):
@@ -130,6 +131,12 @@ def parse_descriptor(descriptor, channel, model):
     require(type(recovery) is bool and (not recovery or value["minimum_installer"] >= 2),
             "Invalid recovery boot capability")
     checkout = Artifact.parse(value["checkout"])
+    shallow = value["checkout"].get("shallow", [value["revision"]])
+    require(type(shallow) is list and 1 <= len(shallow) <= 64 and all(
+        type(commit) is str and re.fullmatch(r"[a-f0-9]{40}", commit) for commit in shallow
+    ) and len(set(shallow)) == len(shallow), "Invalid offline checkout ancestry")
+    require(shallow == [value["revision"]] or value["minimum_installer"] >= 2,
+            "Offline checkout ancestry requires installer version 2")
     checkout_bytes = value["checkout"]["expanded_size"]
     checkout_entries = value["checkout"]["entries"]
     require(bounded_size(checkout_bytes) and type(checkout_entries) is int and 1 <= checkout_entries <= 1_000_000,
@@ -146,7 +153,7 @@ def parse_descriptor(descriptor, channel, model):
     c3_abl = parsed["c3"][2].raw_sha256
     require(c3_abl not in (C3_INCOMPATIBLE_ABL, parsed["main"][2].raw_sha256), "Incompatible comma 3 boot chain")
     return Release(hashlib.sha256(descriptor).hexdigest(), channel, value["revision"],
-                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]], recovery, trial_protocol)
+                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]], recovery, trial_protocol, tuple(shallow))
 
 
 class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
@@ -343,7 +350,8 @@ def materialize_checkout(pack, release, output):
         tree = Path(work, "tree")
         tree.mkdir()
         git(tree, "init", "--template=", "-q")
-        (tree / ".git/shallow").write_text(release.revision + "\n")
+        roots = release.checkout_shallow or (release.revision,)
+        (tree / ".git/shallow").write_text("\n".join(roots) + "\n")
         with pack.open("rb") as source:
             git(tree, "index-pack", "--strict", "--stdin", stdin=source)
         require(tree_budget(tree, release.revision) == (release.checkout_bytes, release.checkout_entries),

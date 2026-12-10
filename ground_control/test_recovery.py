@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ground_control.recovery.ui import Slide
+from ground_control.recovery.install import Cancellation, InstallCancelled
 from ground_control.recovery.network import parse_scan, psk_for
 from ground_control.recovery.provision import Phase, RecoveryPreparation, PinnedRelease
 from ground_control.test_transaction import fixture_release
@@ -46,6 +47,16 @@ class FixtureStorage:
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_cancellation_closes_at_the_commit_boundary(self):
+        aborted = Cancellation()
+        aborted.cancel()
+        with self.assertRaises(InstallCancelled):
+            aborted.commit()
+        committed = Cancellation()
+        committed.commit()
+        self.assertFalse(committed.available())
+        committed.cancel()
+        committed.check()
     def test_consent_requires_a_continuous_full_slide(self):
         track = (10, 100, 230, 140)
         slider = Slide()

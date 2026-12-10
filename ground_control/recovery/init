@@ -20,6 +20,18 @@ partition() {
   done
 }
 
+recovery_taps() {
+  for counter in /sys/class/input/input*/device/touch_count; do
+    [ -r "$counter" ] || continue
+    count="$(cat "$counter")"
+    case "$count" in
+      ""|*[!0-9]*) continue ;;
+    esac
+    if [ "$count" -ge 5 ]; then return 0; fi
+  done
+  return 1
+}
+
 root=
 slot=
 recovery=
@@ -39,9 +51,15 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
     system="$(partition "system_$slot")"
     userdata="$(partition userdata)"
     cache="$(partition cache)"
+    if recovery_taps; then
+      recovery=requested
+      break
+    fi
     if [ "$system" = "$root" ] && [ -b "$system" ] && [ -b "$userdata" ]; then break; fi
     sleep 1
   done
+
+  if recovery_taps; then recovery=requested; fi
 
   if [ -b "$cache" ] && mount -t ext4 -o ro,nosuid,nodev,noexec "$cache" /run/ground-control-cache; then
     if [ -f /run/ground-control-cache/ground-control/pending ]; then

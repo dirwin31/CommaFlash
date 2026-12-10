@@ -1,0 +1,82 @@
+--- a/openpilot/selfdrive/ui/layouts/settings/software.py
++++ b/openpilot/selfdrive/ui/layouts/settings/software.py
+@@ -7,6 +7,7 @@
+ from openpilot.selfdrive.ui.ui_state import ui_state, live_params
+ from openpilot.starpilot.software.preferences import AUTOMATIC_DOWNLOADS, automatic_downloads
+ from openpilot.starpilot.ui.brand import home_description
++from openpilot.starpilot.ground_control import available as ground_control_available, launch as ground_control_launch
+ from openpilot.system.ui.lib.application import gui_app
+ from openpilot.system.ui.lib.multilang import tr, trn
+ from openpilot.system.ui.widgets import Widget, DialogResult
+@@ -88,6 +89,9 @@
+     self._uninstall_btn = button_item(lambda: tr("Uninstall"), lambda: tr("UNINSTALL"),
+                                       callback=self._on_uninstall, enabled=ui_state.is_offroad)
+
++    ground_control = button_item(lambda: tr("Ground Control"), lambda: tr("OPEN"),
++                                 callback=ground_control_launch, enabled=ui_state.is_offroad)
++    ground_control.set_visible(ground_control_available)
+     self._scroller = self._child(Scroller([
+       self._onroad_label,
+       self._version_item,
+@@ -98,6 +102,7 @@
+       self._conflict_btn,
+       self._rollback_btn,
+       self._branch_btn,
++      ground_control,
+       self._uninstall_btn,
+       button_item(lambda: tr("Error Log"), lambda: tr("VIEW"), callback=self._on_error_log),
+     ], line_separator=True, spacing=0))
+--- a/openpilot/selfdrive/ui/mici/layouts/settings/software.py
++++ b/openpilot/selfdrive/ui/mici/layouts/settings/software.py
+@@ -12,6 +12,7 @@
+ from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
+ from openpilot.selfdrive.ui.ui_state import ui_state, live_params
+ from openpilot.starpilot.ui.brand import DISPLAY_VERSION
++from openpilot.starpilot.ground_control import available as ground_control_available, launch as ground_control_launch
+ from openpilot.system.ui.lib.application import gui_app, MousePos
+ from openpilot.system.ui.lib.multilang import tr
+ from openpilot.system.ui.widgets.scroller import NavScroller
+@@ -294,6 +295,10 @@
+     from openpilot.starpilot.ui.software_update import NativeSoftwareUpdate
+     direct_update = NativeSoftwareUpdate(ui_state.is_offroad)
+     check_update_btn = CheckUpdateButton()
++    ground_control = BigButton(tr("Ground Control"))
++    ground_control.set_visible(ground_control_available)
++    ground_control.set_enabled(ui_state.is_offroad)
++    ground_control.set_click_callback(ground_control_launch)
+     self._scroller.add_widgets([
+       SoftwareInfoLayoutMici(),
+       check_update_btn,
+@@ -302,5 +307,6 @@
+       DirectUpdateButton(direct_update, "rollback"),
+       InstallUpdateButton(),
+       TargetBranchButton(check_update_btn),
++      ground_control,
+       uninstall_openpilot_btn,
+     ])
+--- /dev/null
++++ b/openpilot/starpilot/ground_control.py
+@@ -0,0 +1,23 @@
++"""Hand the display and updater service to the signed Ground Control installer."""
++
++import os
++import subprocess
++from pathlib import Path
++
++from openpilot.selfdrive.ui.ui_state import ui_state
++
++INSTALLER = Path(__file__).resolve().with_name("ground-control-installer")
++
++
++def available() -> bool:
++  return Path("/AGNOS").exists() and INSTALLER.is_file() and not INSTALLER.is_symlink() and os.access(INSTALLER, os.X_OK)
++
++
++def launch() -> None:
++  if not available() or not ui_state.is_offroad() or not ui_state.sm.all_checks(["deviceState"]):
++    return
++  subprocess.Popen([
++    "/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--no-block", "--collect",
++    "--unit=ground-control-installer", "--property=Conflicts=comma.service",
++    "--property=After=comma.service", str(INSTALLER), "--from-settings",
++  ])

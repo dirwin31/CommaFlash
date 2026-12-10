@@ -104,7 +104,7 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
         shutil.copy2(PROJECT / "recovery" / filename, recovery / filename)
     for executable in ("start", "dhcp"):
         shutil.copy2(PROJECT / "recovery" / executable, payload / executable)
-    build_resume(payload / "resume.pyz", public_key)
+    build_resume(payload / "resume.pyz", public_key, admission)
     shutil.copy2(public_key, payload / "release.pub.pem")
     (payload / "release-url").write_text(release_base.rstrip("/") + "\n")
     (payload / "build-epoch").write_text(f"{build_epoch}\n")

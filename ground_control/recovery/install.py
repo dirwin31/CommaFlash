@@ -10,13 +10,17 @@ from threading import Lock
 from uuid import uuid4
 
 from ground_control import slots, userdata
-from ground_control.install import InstallFiles, NativePlatform, private_stage, trusted_file, verify_admission
+from ground_control.install import (
+    InstallFiles, NativePlatform, discard_uncommitted_stage, private_stage, staging_lock, trusted_file, verify_admission,
+)
 from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
 from ground_control.transaction import Transaction
 from ground_control.trial import verify_trial_support
 from ground_control.recovery.provision import PinnedRelease, RecoveryPreparation
-from ground_control.recovery.storage import RecoveryStorage, recoverable_cache
+from ground_control.recovery.storage import (
+    RecoveryStorage, mount_recordings, recording_identity, recoverable_cache, verify_recording_mount,
+)
 
 RECOVERY_ROOT = Path("/recovery")
 
@@ -30,6 +34,11 @@ class Review:
     target: str
     reformat: bool
     resumed: bool
+    media_id: str
+
+    @property
+    def media(self):
+        return bool(self.media_id)
 
 
 class InstallCancelled(Exception):
@@ -98,12 +107,17 @@ class RecoveryInstaller:
             return self.inspect(pinned, cache)
 
     def inspect(self, pinned, cache):
-        require(not Path("/dev/nvme0n1").exists(), "Recovery cannot verify the separate recording volume. Use USB recovery.")
+        media = recording_identity()
+        verify_recording_mount(media)
+        existing = cache / "recording-volume"
+        if os.path.lexists(cache / "pending"):
+            require(trusted_file(existing, 64).strip().decode() == media, "Reviewed recording scope changed")
         storage = RecoveryStorage(self.model, verify_admission, cache)
         recovery = RecoveryPreparation(cache, storage, None)
         boot = slots.boot_state()
+        expected = trusted_file(cache / "pending", 16).strip() if os.path.lexists(cache / "pending") else b""
+        require(expected != f"trial-{boot.running}".encode(), "The trial slot is running. Restart to continue first boot.")
         if boot.running != boot.selected:
-            expected = trusted_file(cache / "pending", 16).strip() if os.path.lexists(cache / "pending") else b""
             require(expected == f"trial-{boot.selected}".encode(),
                     "Current boot and selected slot disagree. Use USB recovery.")
         target = "b" if boot.running == "a" else "a"
@@ -115,28 +129,30 @@ class RecoveryInstaller:
         else:
             reformat = storage.cannot_mount_userdata()
         return Review(pinned.release, self.model, storage.partition_identity(), boot.running, target, reformat,
-                      os.path.lexists(cache / "pending"))
+                      os.path.lexists(cache / "pending"), media)
 
     def run(self, pinned, review, profile, progress, cancellation):
         require(pinned.release.trial_protocol == 1 and pinned.release.recovery, "Incompatible recovery release")
         cancellation.check()
         verify_admission()
-        with recoverable_cache() as cache:
+        with recoverable_cache() as cache, staging_lock(cache):
             require(self.inspect(pinned, cache) == review, "The reviewed install target changed")
             storage = RecoveryStorage(self.model, verify_admission, cache)
             persisted = cached_release(cache, self.boot_root / "release.pub.pem", self.model)
             require(persisted is None or persisted.release == pinned.release, "Recovery already has a different release")
             pinned.save(cache / "pinned-release")
             atomic_file(cache / "channel", lambda destination: destination.write((review.release.channel + "\n").encode()))
+            atomic_file(cache / "recording-volume", lambda destination: destination.write((review.media_id + "\n").encode()))
 
             def prepare(root, release):
                 stage = private_stage(root)
                 sealed = stage / "pinned-release"
                 if os.path.lexists(sealed):
                     existing = trusted_file(sealed, MAX_DESCRIPTOR + 64)
-                    require(existing == pinned.signature + pinned.descriptor, "Userdata has a different pending release")
-                else:
-                    pinned.save(sealed)
+                    if existing != pinned.signature + pinned.descriptor:
+                        require(not review.reformat and not review.resumed, "Userdata has a different pending release")
+                        discard_uncommitted_stage(stage)
+                pinned.save(sealed)
                 atomic_file(stage / "channel", lambda destination: destination.write((release.channel + "\n").encode()))
                 capsule = trusted_file(self.boot_root / "resume.pyz", 1024**2)
                 atomic_file(stage / "resume.pyz", lambda destination: destination.write(capsule))
@@ -157,8 +173,9 @@ class RecoveryInstaller:
             else:
                 root = storage.mount_existing()
 
+            mount_recordings(root, review.media_id)
             mounts = userdata.mounts_at_userdata()
-            require(userdata.MEDIA not in mounts, "Recovery mount layout changed")
+            require((userdata.MEDIA in mounts) == review.media, "Reviewed recording mount layout changed")
             stage = private_stage(root)
             marker = cache / "pending"
             worker = NativePlatform(InstallFiles(root, stage), marker, progress)

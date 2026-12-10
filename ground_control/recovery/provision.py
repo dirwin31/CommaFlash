@@ -122,6 +122,7 @@ class RecoveryPreparation:
                 self.storage.preflight()
                 self.storage.retain_in_recovery()
                 if not self.storage.already_formatted(plan.filesystem):
+                    require(self.storage.cannot_mount_userdata(), "Userdata can now mount. Review file-level installation.")
                     self.storage.format(plan.filesystem)
                 require(self.storage.already_formatted(plan.filesystem), "Could not verify newly formatted userdata")
                 plan = replace(plan, phase=Phase.PREPARE)
