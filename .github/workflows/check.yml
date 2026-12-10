@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t ground-control-builder -f ground_control/recovery/Dockerfile .
       - run: docker build -t ground-control-boot-test -f ground_control/recovery/Dockerfile.boot-test .
-      - name: Boot recovery and resume provisioning
+      - name: Test recovery and installed trial boot
         run: |
           fixtures="$(mktemp -d)"
           docker run --rm --network none -v "$PWD:/workspace:ro" -v "$fixtures:/out" \

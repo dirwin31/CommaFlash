@@ -130,6 +130,8 @@ A fourth test kills the worker after Git indexes the verified checkout pack. The
 
 Two more tests interrupt the worker immediately before and after expanding a downloaded image. If the raw image is still needed, recovery verifies the compressed archive against the signed descriptor and expands it before starting another download. If the raw image is already verified, recovery reclaims the archive before checking free space. Both tests resume from the pinned release under a tight storage budget and verify the active system partition.
 
+The full install scenario starts with corrupt userdata and seeded old files on a disposable virtio GPT disk. Recovery reformats it and writes and reads back all seven signed images in slot B. It restores one Wi-Fi profile and verifies that the original slot and the protected partition retain their hashes. The next guest boot switches to the written system filesystem. The resume worker confirms the trial after a credential-checked signal from a fixture checkout process, then returns to the normal launcher. The test simulates the hardware admission check and UFS slot controller. The bench run still qualifies the Qualcomm boot chain, live admission signals, and the actual StarPilot UI. [QEMU ARM virtual machine](https://www.qemu.org/docs/master/system/arm/virt.html) · [Linux Unix-domain socket credentials](https://man7.org/linux/man-pages/man7/unix.7.html)
+
 Run the same checks locally from the repository root.
 
 ```sh

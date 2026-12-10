@@ -9,6 +9,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from ground_control.release import PARTITIONS
+
 from .build import build
 
 BUSYBOX = Path("/usr/local/bin/ground-control-busybox")
@@ -25,12 +27,17 @@ printf 'GROUND-CONTROL-BOOT normal %s\\n' "$(/bin/busybox cat /etc/fixture-slot)
 exec /bin/busybox poweroff -f
 """
 RECOVERY = """#!/bin/busybox sh
-if /bin/busybox grep -q "ground_control.test_provision=" /proc/cmdline; then
+if /bin/busybox grep -q "ground_control.test_install=1" /proc/cmdline; then
+  cd /recovery
+  export PATH=/usr/bin:/usr/sbin:/bin
+  export TMPDIR=/run
+  /usr/bin/python3 /recovery/test_install.py "$1" || printf 'GROUND-CONTROL-BOOT install recovery-failed\\n'
+elif /bin/busybox grep -q "ground_control.test_provision=" /proc/cmdline; then
   cd /recovery
   export PATH=/usr/bin:/usr/sbin:/bin
   export TMPDIR=/run
   exec 0</dev/console 1>/dev/console 2>&1
-  /usr/bin/python3 /recovery/test-provision.py "$1" || printf 'GROUND-CONTROL-BOOT recovery provision-failed\\n'
+  /usr/bin/python3 /recovery/test_provision.py "$1" || printf 'GROUND-CONTROL-BOOT recovery provision-failed\\n'
 else
   printf 'GROUND-CONTROL-BOOT recovery %s\\n' "$1" >/dev/console
 fi
@@ -109,6 +116,7 @@ SCENARIOS = (
              userdata="corrupt", provision="archive"),
     Scenario("provision after completing an image download", "recovery provision-cache-resumed",
              userdata="corrupt", provision="cache"),
+    Scenario("install and confirm trial boot", "install trial-complete", userdata="corrupt", provision="install"),
 )
 
 
@@ -169,6 +177,9 @@ def fixture_disk(directory, scenario):
     labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata", "cache")
     large_userdata = scenario.provision in ("download", "kill", "checkout", "archive", "cache")
     sizes = (8, 8, 256 if large_userdata else 8, 8)
+    if scenario.provision == "install":
+        labels += tuple(f"{name}_{slot}" for slot in ("a", "b") for name in PARTITIONS if name != "system") + ("persist",)
+        sizes = (8, 96, 384, 8) + (8,) * (len(labels) - 4)
     with image.open("wb") as drive:
         drive.truncate((sum(sizes) + 16) * 1024**2)
     table = "label: gpt\n" + "".join(f'size={size}MiB, name="{name}"\n' for size, name in zip(sizes, labels))
@@ -190,7 +201,22 @@ def fixture_disk(directory, scenario):
         tree.mkdir()
         volumes["userdata"] = directory / "userdata.ext4"
         ext4(volumes["userdata"], tree)
+    elif scenario.provision == "install":
+        tree = directory / "userdata"
+        for name in ("media/old-recording", ".ssh/authorized_keys", "etc/NetworkManager/system-connections/old.nmconnection"):
+            old = tree / name
+            old.parent.mkdir(parents=True, exist_ok=True)
+            old.write_text("fixture old userdata\n")
+        volume = volumes["userdata"] = directory / "userdata.ext4"
+        ext4(volume, tree)
+        with volume.open("r+b") as userdata:
+            # Damage the primary ext4 superblock signature in this disposable image.
+            userdata.seek(1024 + 0x38)
+            userdata.write(bytes(2))
     with image.open("r+b") as drive:
+        if scenario.provision == "install":
+            drive.seek(partitions["persist"])
+            drive.write(b"fixture device identity\n")
         for label, volume in volumes.items():
             if volume.is_file():
                 drive.seek(partitions[label])
@@ -203,8 +229,9 @@ def run(scenario, kernel, ramdisk, workspace):
     directory = workspace / scenario.name.replace(" ", "-")
     directory.mkdir()
     disk = fixture_disk(directory, scenario)
+    common = "console=ttyAMA0 rdinit=/lab-init quiet panic=1"
     root = "/dev/vda1" if scenario.slot == "a" else "/dev/vda2"
-    arguments = f"console=ttyAMA0 rdinit=/lab-init root={root} androidboot.slot_suffix=_{scenario.slot} quiet panic=1"
+    arguments = f"{common} root={root} androidboot.slot_suffix=_{scenario.slot}"
     if scenario.explicit:
         arguments += " ground_control.recovery=1"
     if scenario.taps:
@@ -216,7 +243,11 @@ def run(scenario, kernel, ramdisk, workspace):
         "-no-reboot", "-kernel", str(kernel), "-initrd", str(ramdisk),
         "-drive", f"file={disk},format=raw,id=fixture,if=none,snapshot={snapshot}", "-device", "virtio-blk-device,drive=fixture",
     ]
-    if scenario.provision:
+    if scenario.provision == "install":
+        boot(command, arguments + " ground_control.test_install=1", directory / "install.log",
+             "install ready-for-trial", timeout=90)
+        arguments = f"{common} root=/dev/vda2 androidboot.slot_suffix=_b ground_control.test_install=1"
+    elif scenario.provision:
         cut, resume = {
             "format": ("cut", "resume"),
             "download": ("download-cut", "download-resume"),
@@ -227,15 +258,15 @@ def run(scenario, kernel, ramdisk, workspace):
         }[scenario.provision]
         boot(command, f"{arguments} ground_control.test_provision={cut}", directory / "cut.log", f"recovery provision-{cut}")
         arguments += f" ground_control.test_provision={resume}"
-    boot(command, arguments, directory / "boot.log", scenario.expected)
+    boot(command, arguments, directory / "boot.log", scenario.expected, timeout=90 if scenario.provision == "install" else 45)
     print(f"{scenario.name} passed", flush=True)
 
 
-def boot(command, arguments, log, expected):
+def boot(command, arguments, log, expected, timeout=45):
     try:
         with log.open("wb") as output:
             result = subprocess.run([*command, "-append", arguments], stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.STDOUT, timeout=45)
+                                    stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(f"{log.parent.name} timed out\n{log.read_text(errors='replace')[-4000:]}") from error
     transcript = log.read_text(errors="replace")
@@ -255,8 +286,9 @@ def main():
         parser.error("--runtime-bundle and --release-bundle are required together")
     https_fixture = args.release_bundle / "https-fixture" if args.release_bundle else None
     has_https = https_fixture is not None and https_fixture.is_dir()
+    has_install = has_https and (args.release_bundle / "install-release.json").is_file()
     available = {"": True, "format": args.runtime_bundle is not None, "download": has_https,
-                 "kill": has_https, "checkout": has_https, "archive": has_https, "cache": has_https}
+                 "kill": has_https, "checkout": has_https, "archive": has_https, "cache": has_https, "install": has_install}
     scenarios = []
     for scenario in SCENARIOS:
         if args.scenario is not None and scenario.name not in args.scenario:
@@ -273,8 +305,12 @@ def main():
         if args.runtime_bundle:
             shutil.copytree(args.runtime_bundle / "root", runtime, dirs_exist_ok=True, symlinks=True)
             shutil.copytree(args.runtime_bundle / "payload", payload, dirs_exist_ok=True, symlinks=True)
-            shutil.copyfile(Path(__file__).with_name("boot_test_provision.py"), payload / "test-provision.py")
+            shutil.copyfile(Path(__file__).with_name("boot_test_provision.py"), payload / "test_provision.py")
             for name in ("release.json", "release.sig"):
+                shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
+        if has_install:
+            shutil.copyfile(Path(__file__).with_name("boot_test_install.py"), payload / "test_install.py")
+            for name in ("install-release.json", "install-release.sig"):
                 shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
         if available["download"]:
             shutil.copytree(https_fixture, payload / "https-fixture")

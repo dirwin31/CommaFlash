@@ -4,14 +4,43 @@ import argparse
 import json
 import lzma
 import random
+import shutil
 import subprocess
 import tempfile
+import zipfile
 from pathlib import Path
 
 from ground_control.release import CHUNK, MODELS, PARTITIONS, git, tree_budget
 from ground_control.test_release import sha
 
 from .runtime import assemble
+
+TRIAL_INIT = """#!/bin/busybox sh
+set -eu
+export PATH=/bin:/usr/bin:/usr/sbin
+export TMPDIR=/run
+export PYTHONDONTWRITEBYTECODE=1
+test "$(/bin/busybox tr -d '\\000' </sys/firmware/devicetree/base/model)" = linux,dummy-virt
+/bin/busybox mount -t ext4 /dev/vda3 /data
+/bin/busybox mount -t ext4 /dev/vda4 /cache
+cd /recovery
+/usr/bin/python3 /recovery/test_install.py trial || printf 'GROUND-CONTROL-BOOT install trial-failed\\n'
+exec /bin/busybox poweroff -f
+"""
+TRIAL_UI = """import os
+import socket
+import time
+from pathlib import Path
+
+def after_trial_frame():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.sendto(bytes.fromhex(os.environ["GROUND_CONTROL_TRIAL_TOKEN"]), os.environ["GROUND_CONTROL_TRIAL_SOCKET"])
+
+after_trial_frame()
+deadline = time.monotonic() + 10
+while Path("/data/.ground-control").exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+"""
 
 
 def artifact(directory, data):
@@ -34,16 +63,46 @@ def checkout(source, assets):
     source.mkdir()
     git(source, "init", "-q", "--template=")
     launcher = source / "launch_openpilot.sh"
-    launcher.write_text("#!/bin/sh\n")
+    launcher.write_text("#!/bin/sh\nexec /usr/bin/python3 openpilot/selfdrive/ui/ui.py\n")
     launcher.chmod(0o755)
+    (source / "launch_chffrplus.sh").write_text("function ground_control_trial { :; }\n")
+    ui = source / "openpilot/selfdrive/ui/ui.py"
+    ui.parent.mkdir(parents=True)
+    ui.write_text(TRIAL_UI)
     (source / "fixture-data").write_bytes(random.Random(1).randbytes(2 * CHUNK))
-    git(source, "add", launcher.name, "fixture-data")
+    git(source, "add", ".")
     git(source, "-c", "user.name=Boot Test", "-c", "user.email=boot-test@example.org", "commit", "-qm", "Boot fixture")
     revision = git(source, "rev-parse", "HEAD").strip().decode()
     pack = subprocess.check_output(["git", "-C", source, "pack-objects", "--revs", "--stdout"],
                                    input=f"{revision}\n".encode())
     size, entries = tree_budget(source, revision)
     return revision, {**artifact(assets, pack), "expanded_size": size, "entries": entries}
+
+
+def trial_system(scratch, bundle, assets):
+    root = Path(scratch) / "trial-root"
+    shutil.copytree(bundle / "root", root, symlinks=True)
+    for name in ("bin", "data", "cache", "dev", "proc", "sys", "run", "sbin"):
+        (root / name).mkdir(exist_ok=True)
+    shutil.copy2("/usr/bin/busybox", root / "bin/busybox")
+    (root / "bin/sh").symlink_to("busybox")
+    (root / "AGNOS").touch()
+    (root / "VERSION").write_text("1.2\n")
+    (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\ncomma:x:1000:1000:comma:/data:/bin/sh\n")
+    init = root / "sbin/init"
+    init.write_text(TRIAL_INIT)
+    init.chmod(0o755)
+    payload = root / "recovery"
+    shutil.copytree(bundle / "payload", payload, symlinks=True)
+    with zipfile.ZipFile(payload / "resume.pyz") as capsule:
+        (payload / "ground_control/resume.py").write_bytes(capsule.read("ground_control/resume.py"))
+    for name in ("install", "provision"):
+        shutil.copyfile(Path(__file__).with_name(f"boot_test_{name}.py"), payload / f"test_{name}.py")
+    system = Path(scratch) / "trial.ext4"
+    with system.open("wb") as volume:
+        volume.truncate(96 * CHUNK)
+    subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", root, system], check=True)
+    return image(assets, system.read_bytes(), mirror=False)
 
 
 def build(output):
@@ -78,6 +137,12 @@ def build(output):
         manifest.write_text(json.dumps(descriptor))
         subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
                         "-in", manifest, "-out", release / "release.sig"], check=True)
+        descriptor["trial_protocol"] = 1
+        descriptor["images"]["main"]["system"] = trial_system(scratch, output / "bundle", assets)
+        install = release / "install-release.json"
+        install.write_text(json.dumps(descriptor))
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
+                        "-in", install, "-out", release / "install-release.sig"], check=True)
 
 
 if __name__ == "__main__":
