@@ -16,6 +16,7 @@ from .build import build
 BUSYBOX = Path("/usr/local/bin/ground-control-busybox")
 VM_KERNEL = Path("/boot/vmlinuz-virt")
 VOLUME_SIZE = 8 * 1024**2
+INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion"}
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -119,6 +120,8 @@ SCENARIOS = (
     Scenario("install and confirm trial boot", "install trial-complete", userdata="corrupt", provision="install"),
     Scenario("resume an interrupted inactive-slot write", "install trial-complete",
              userdata="corrupt", provision="install-write-cut"),
+    Scenario("resume after checkout promotion", "install trial-complete",
+             userdata="corrupt", provision="install-promotion-cut"),
 )
 
 
@@ -176,7 +179,7 @@ def system_volume(directory, slot, state):
 
 def fixture_disk(directory, scenario):
     image = directory / "disk.raw"
-    install_test = scenario.provision in ("install", "install-write-cut")
+    install_test = scenario.provision in INSTALL_CASES
     labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata", "cache")
     large_userdata = scenario.provision in ("download", "kill", "checkout", "archive", "cache")
     sizes = (8, 8, 256 if large_userdata else 8, 8)
@@ -246,14 +249,17 @@ def run(scenario, kernel, ramdisk, workspace):
         "-no-reboot", "-kernel", str(kernel), "-initrd", str(ramdisk),
         "-drive", f"file={disk},format=raw,id=fixture,if=none,snapshot={snapshot}", "-device", "virtio-blk-device,drive=fixture",
     ]
-    install_test = scenario.provision in ("install", "install-write-cut")
+    install_test = scenario.provision in INSTALL_CASES
     if install_test:
         arguments += " ground_control.test_install=1"
-        if scenario.provision == "install-write-cut":
-            boot(command, arguments + " ground_control.test_write_cut=1", directory / "write-cut.log",
-                 "install write-interrupted", timeout=90)
+        cut = INSTALL_CASES[scenario.provision]
+        if cut:
+            boot(command, f"{arguments} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",
+                 f"install {cut}-interrupted", timeout=90)
         boot(command, arguments, directory / "install.log", "install ready-for-trial", timeout=90)
         arguments = f"{common} root=/dev/vda2 androidboot.slot_suffix=_b ground_control.test_install=1"
+        if cut:
+            arguments += f" ground_control.test_install_cut={cut}"
     elif scenario.provision:
         cut, resume = {
             "format": ("cut", "resume"),
@@ -296,7 +302,7 @@ def main():
     has_install = has_https and (args.release_bundle / "install-release.json").is_file()
     available = {"": True, "format": args.runtime_bundle is not None, "download": has_https,
                  "kill": has_https, "checkout": has_https, "archive": has_https, "cache": has_https,
-                 "install": has_install, "install-write-cut": has_install}
+                 **dict.fromkeys(INSTALL_CASES, has_install)}
     scenarios = []
     for scenario in SCENARIOS:
         if args.scenario is not None and scenario.name not in args.scenario:

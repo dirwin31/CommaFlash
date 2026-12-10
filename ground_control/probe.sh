@@ -24,6 +24,10 @@ printf '\nMounts\n'
 for mount in /data /data/media /cache /persist; do
   findmnt --mountpoint "$mount" -n -o TARGET,SOURCE,FSTYPE,OPTIONS || true
 done
+if test -d /data/openpilot; then
+  printf '\nCheckout mount\n'
+  findmnt --target /data/openpilot -n -o TARGET,SOURCE,FSTYPE,OPTIONS || true
+fi
 printf '\nAvailable data space and inodes\n'
 df -k /data
 df -i /data

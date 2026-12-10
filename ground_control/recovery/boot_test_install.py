@@ -27,6 +27,13 @@ DATA = Path("/data")
 SLOT_LABELS = tuple(f"{image}_{slot}" for slot in ("a", "b") for image in PARTITIONS if image != "system")
 LABELS = ("system_a", "system_b", "userdata", "cache", *SLOT_LABELS, "persist")
 PROTECTED = tuple(f"{name}_a" for name in PARTITIONS) + ("persist",)
+PROMOTION_SENTINEL = DATA / "fixture-resume-sentinel"
+
+
+def fixture_cut():
+    prefix = "ground_control.test_install_cut="
+    arguments = Path("/proc/cmdline").read_text().split()
+    return next((arg.removeprefix(prefix) for arg in arguments if arg.startswith(prefix)), "")
 
 
 def fixture_slot():
@@ -160,7 +167,7 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     print("GROUND-CONTROL-BOOT install ready-for-trial", flush=True)
 
 
-def install_from_recovery(*, cut_during_write=False):
+def install_from_recovery(cut=""):
     if fixture_slot() != "a":
         raise RuntimeError("The recovery install must start in slot A")
     controller = configure_platform(RUNTIME / "cache")
@@ -168,10 +175,10 @@ def install_from_recovery(*, cut_during_write=False):
     before = protected_digests()
     worker, review = reviewed_install(pinned)
     profile = profile_for(b"Fixture Wi-Fi", None)
-    if cut_during_write:
-        install_write_cut()
+    if cut:
+        {"write": install_write_cut, "promotion": install_promotion_cut}[cut]()
         worker.run(pinned, review, profile, lambda *_: None, Cancellation())
-        raise RuntimeError("The fixture did not reach the interrupted write")
+        raise RuntimeError(f"The fixture did not reach the {cut} interruption")
     with serve_assets(()) as requested:
         outcome = worker.run(pinned, review, profile, lambda *_: None, Cancellation())
     if not requested:
@@ -206,18 +213,19 @@ def install_write_cut():
     partitions.os = InterruptedBlockWriter()
 
 
-def interrupt_and_check_install():
-    pinned = fixture_release()
-    before = protected_digests()
-    with serve_assets(()) as requested:
-        worker = subprocess.run([sys.executable, __file__, "userdata-unavailable", "--write-worker"], timeout=80)
-    if not requested or worker.returncode != -signal.SIGKILL or protected_digests() != before:
-        raise RuntimeError("The worker did not stop mid-write with the original partitions intact")
-    stage = private_stage(DATA)
-    transaction = Transaction(stage, pinned.release, None)
-    journal = transaction.load()
-    if journal.phase != Phase.WRITE or journal.original != "a" or journal.target != "b":
-        raise RuntimeError("The interrupted write did not retain its original install journal")
+def install_promotion_cut():
+    fixture_interlock()
+    sync = install.sync_directory
+
+    def sync_after_rename(path):
+        sync(path)
+        if path == DATA and (DATA / "openpilot").is_dir():
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    install.sync_directory = sync_after_rename
+
+
+def verify_partial_write(stage, pinned):
     first, partial = pinned.release.images[:2]
     verify_written((first,))
     partial_device = partitions.partition_named(f"{partial.name}_b").path
@@ -226,6 +234,34 @@ def interrupt_and_check_install():
         if (len(prefix) != CHUNK or actual.read(CHUNK) != prefix
                 or actual.read(partial.raw_size - CHUNK) != bytes(partial.raw_size - CHUNK)):
             raise RuntimeError("The virtual target did not retain exactly one written chunk")
+
+
+def verify_interrupted_promotion(stage, pinned):
+    verify_written(pinned.release.images)
+    files = InstallFiles(DATA, stage)
+    if files.staged_checkout.exists() or (DATA / "etc/NetworkManager/system-connections/ground-control.nmconnection").exists():
+        raise RuntimeError("The fixture did not stop between checkout promotion and profile restoration")
+    verify_trial_support(files.checkout, pinned.release)
+    atomic_file(PROMOTION_SENTINEL, lambda destination: destination.write(b"keep after restart\n"))
+
+
+def interrupt_and_check_install(cut):
+    pinned = fixture_release()
+    before = protected_digests()
+    with serve_assets(()) as requested:
+        worker = subprocess.run([sys.executable, __file__, "userdata-unavailable", "--cut-worker"], timeout=80)
+    if not requested or worker.returncode != -signal.SIGKILL or protected_digests() != before:
+        raise RuntimeError("The worker did not stop with the original partitions intact")
+    stage = private_stage(DATA)
+    transaction = Transaction(stage, pinned.release, None)
+    journal = transaction.load()
+    expected_phase = Phase.WRITE if cut == "write" else Phase.INSTALL
+    if journal.phase != expected_phase or journal.original != "a" or journal.target != "b":
+        raise RuntimeError("The interrupted install did not retain its original journal phase")
+    if cut == "write":
+        verify_partial_write(stage, pinned)
+    else:
+        verify_interrupted_promotion(stage, pinned)
     cache_root = RUNTIME / "cache"
     if not cache_root.is_mount() or cache_root.stat().st_dev != partitions.partition_named("cache").device:
         raise RuntimeError("The interrupted worker left an unexpected cache mount")
@@ -233,9 +269,9 @@ def interrupt_and_check_install():
     controller = FixtureSlotController(cache_root)
     if ((cache / "pending").read_bytes() != b"prepare\n" or controller.selected() != "a"
             or controller.read_flags()[0]["b"] != slots.UNBOOTABLE):
-        raise RuntimeError("The partially written slot became selectable")
+        raise RuntimeError("The target slot became selectable before the interrupted install finished")
     atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
-    print("GROUND-CONTROL-BOOT install write-interrupted", flush=True)
+    print(f"GROUND-CONTROL-BOOT install {cut}-interrupted", flush=True)
 
 
 def resume_interrupted_install():
@@ -250,11 +286,7 @@ def resume_interrupted_install():
     worker, review = reviewed_install(pinned)
     if not review.resumed:
         raise RuntimeError("Recovery did not recognize the interrupted install")
-    writes = []
-
-    def capture_progress(message, *_):
-        if message.startswith("Writing "):
-            writes.append(message.removeprefix("Writing "))
+    progress = []
 
     # Read the saved profile after mounting the proven formatted filesystem.
     with recoverable_cache(readonly=True) as cache:
@@ -263,9 +295,16 @@ def resume_interrupted_install():
     stage = private_stage(storage.mount(plan.filesystem))
     journal = Transaction(stage, pinned.release, None).load()
     profile = trusted_file(stage / "wifi.nmconnection", wifi.MAX_KEYFILE)
-    outcome = worker.run(pinned, review, profile, capture_progress, Cancellation())
-    if writes != [image.name for image in pinned.release.images[1:]]:
-        raise RuntimeError(f"Recovery did not preserve the verified first partition ({writes})")
+    checkout = DATA / "openpilot"
+    promoted_inode = checkout.stat().st_ino if journal.phase == Phase.INSTALL else None
+    outcome = worker.run(pinned, review, profile, lambda message, *_: progress.append(message), Cancellation())
+    writes = [message.removeprefix("Writing ") for message in progress if message.startswith("Writing ")]
+    if journal.phase == Phase.WRITE:
+        if writes != [image.name for image in pinned.release.images[1:]]:
+            raise RuntimeError(f"Recovery did not preserve the verified first partition ({writes})")
+    elif (journal.phase != Phase.INSTALL or writes or "Removing old userdata" in progress
+            or checkout.stat().st_ino != promoted_inode or PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n"):
+        raise RuntimeError("Recovery repeated a write, erase, or checkout promotion")
     if Transaction(stage, pinned.release, None).load().transaction_id != journal.transaction_id:
         raise RuntimeError("Recovery replaced the interrupted install")
     verify_ready_for_trial(controller, pinned, before, profile, outcome)
@@ -294,6 +333,8 @@ def finish_trial():
     resume.resume_install(stage, pinned.release, files, None)
     if (cache / "pending").exists() or stage.exists() or files.launcher.read_bytes() != install.NORMAL_LAUNCHER:
         raise RuntimeError("The successful trial did not finalize its handoff")
+    if fixture_cut() == "promotion" and PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
+        raise RuntimeError("The trial removed data written after the interrupted promotion")
     if not controller.read_flags()[0]["b"] & slots.SUCCESS or protected_digests() != before:
         raise RuntimeError("The trial did not confirm slot B with protected partitions intact")
     verify_trial_support(files.checkout, pinned.release)
@@ -303,11 +344,12 @@ def finish_trial():
 
 if __name__ == "__main__":
     fixture_interlock()
-    if sys.argv[1:] == ["userdata-unavailable", "--write-worker"]:
-        install_from_recovery(cut_during_write=True)
+    cut = fixture_cut()
+    if sys.argv[1:] == ["userdata-unavailable", "--cut-worker"] and cut in ("write", "promotion"):
+        install_from_recovery(cut)
     elif sys.argv[1:] == ["userdata-unavailable"]:
-        if "ground_control.test_write_cut=1" in Path("/proc/cmdline").read_text().split():
-            interrupt_and_check_install()
+        if cut in ("write", "promotion"):
+            interrupt_and_check_install(cut)
         else:
             install_from_recovery()
     elif sys.argv[1:] == ["interrupted-install"]:
