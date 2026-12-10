@@ -34,6 +34,37 @@ class FixturePartitions:
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root ownership and mount boundary checks")
 class InstallTests(unittest.TestCase):
+    def test_promotion_stops_on_lost_admission_and_resumes_from_the_same_stage(self):
+        for boundary in ("ownership walk", "rename", "profile restoration"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                stage = install.private_stage(root)
+                files = InstallFiles(root, stage)
+                files.staged_checkout.mkdir()
+                (files.staged_checkout / "fixture").write_text("checkout fixture")
+                files.profile.write_bytes(b"profile fixture")
+                worker = NativePlatform(files)
+                allowed_checks = 2 if boundary == "profile restoration" else 1
+                admission = [None] * allowed_checks + [ValueError("Power admission was lost")]
+                clock = [0, 3] if boundary == "ownership walk" else [0, 0]
+                with (
+                    patch.object(install, "verify_trial_support"),
+                    patch.object(install.time, "monotonic", side_effect=clock),
+                    patch.object(worker, "check_admission", side_effect=admission) as guard,
+                ):
+                    with self.assertRaisesRegex(ValueError, "Power admission was lost"):
+                        worker.install_checkout(None)
+                    self.assertEqual(guard.call_count, allowed_checks + 1)
+                self.assertEqual(files.checkout.exists(), boundary == "profile restoration")
+                self.assertEqual(files.staged_checkout.exists(), boundary != "profile restoration")
+                profile = root / "etc/NetworkManager/system-connections/ground-control.nmconnection"
+                self.assertFalse(profile.exists())
+                with patch.object(install, "verify_trial_support"), patch.object(worker, "check_admission"):
+                    worker.install_checkout(None)
+                self.assertFalse(files.staged_checkout.exists())
+                self.assertEqual((files.checkout / "fixture").read_text(), "checkout fixture")
+                self.assertEqual(profile.read_bytes(), b"profile fixture")
+
     def test_completed_install_can_resume_each_side_of_launcher_handoff(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

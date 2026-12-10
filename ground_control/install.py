@@ -7,6 +7,7 @@ import pwd
 import re
 import stat
 import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -117,13 +118,19 @@ class InstallFiles:
         trusted_file(self.profile, wifi.MAX_KEYFILE)
         trusted_file(self.directory / "resume.pyz", 1024**2)
 
-    def promote(self, release, uid, gid):
+    def promote(self, release, uid, gid, guard=lambda: None):
         if os.path.lexists(self.staged_checkout):
             require(not os.path.lexists(self.checkout), "Userdata cleanup left a checkout behind")
             verify_trial_support(self.staged_checkout, release)
+            guard()
+            next_check = time.monotonic() + 2
             for directory, subdirectories, files in os.walk(self.staged_checkout, followlinks=False):
                 for name in (*subdirectories, *files):
+                    if time.monotonic() >= next_check:
+                        guard()
+                        next_check = time.monotonic() + 2
                     os.lchown(Path(directory, name), uid, gid)
+            guard()
             os.chown(self.staged_checkout, uid, gid)
             self.staged_checkout.rename(self.checkout)
             sync_directory(self.directory)
@@ -131,10 +138,11 @@ class InstallFiles:
         verify_trial_support(self.checkout, release)
         require(self.checkout.stat().st_uid == uid and self.checkout.stat().st_gid == gid,
                 "Installed StarPilot checkout has unexpected ownership")
+        profile = trusted_file(self.profile, wifi.MAX_KEYFILE)
+        guard()
         profile_dir = self.root / "etc/NetworkManager/system-connections"
         profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         require(profile_dir.resolve(strict=True) == profile_dir, "Unsafe Wi-Fi restore directory")
-        profile = trusted_file(self.profile, wifi.MAX_KEYFILE)
         atomic_file(profile_dir / "ground-control.nmconnection", lambda target: target.write(profile))
         os.sync()
 
@@ -241,7 +249,8 @@ class NativePlatform:
     def install_checkout(self, release):
         self.progress("Installing StarPilot")
         comma = pwd.getpwnam("comma") if Path("/AGNOS").exists() else None
-        self.files.promote(release, comma.pw_uid if comma else 1000, comma.pw_gid if comma else 1000)
+        self.files.promote(release, comma.pw_uid if comma else 1000, comma.pw_gid if comma else 1000,
+                           self.check_admission)
 
     def select(self, target):
         self.progress("Selecting trial boot")

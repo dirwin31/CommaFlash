@@ -38,16 +38,39 @@ for file in /usr/comma/setup /usr/comma/comma.sh /data/continue.sh /data/openpil
   if test -f "$file"; then stat -c '%a %U %n' "$file"; fi
 done
 printf '\nPower and boot evidence\n'
+printf 'uptime_seconds=%s\n' "$(cut -d ' ' -f 1 /proc/uptime)"
 for supply in /sys/class/power_supply/*; do
   [ -d "$supply" ] || continue
   printf '%s' "${supply##*/}"
-  for attribute in type online present status usb_type voltage_now current_now; do
+  for attribute in type online present status usb_type real_type typec_mode typec_power_role input_suspend voltage_now current_now; do
     [ -r "$supply/$attribute" ] || continue
     value=$(cat "$supply/$attribute" 2>/dev/null) || continue
     printf ' %s=%s' "$attribute" "$value"
   done
   printf '\n'
 done
+for port in /sys/class/typec/port*; do
+  [ -d "$port" ] || continue
+  for attribute in power_role data_role power_operation_mode; do
+    [ -r "$port/$attribute" ] || continue
+    value=$(cat "$port/$attribute" 2>/dev/null) || continue
+    printf '%s %s=%s\n' "${port##*/}" "$attribute" "$value"
+  done
+done
+printf '\nAGNOS service state\n'
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl show --property=Id,LoadState,ActiveState,SubState,MainPID,ControlGroup comma.service power_monitor.service || true
+  for unit in comma.service power_monitor.service; do
+    group=$(systemctl show --property=ControlGroup --value "$unit") || continue
+    case "$group" in ""|/) continue ;; esac
+    for tree in /sys/fs/cgroup /sys/fs/cgroup/systemd; do
+      members="$tree$group/cgroup.procs"
+      [ -r "$members" ] || continue
+      awk -v unit="$unit" 'END { printf "%s direct cgroup members=%d\n", unit, NR }' "$members"
+      break
+    done
+  done
+fi
 printf 'display_socket='
 if [ -S /tmp/drmfd.sock ]; then printf 'present\n'; else printf 'absent\n'; fi
 printf 'qualified_admission_helper='
