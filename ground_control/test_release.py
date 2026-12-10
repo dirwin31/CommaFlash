@@ -1,14 +1,18 @@
 """Regression checks for signed staging and the offline checkout contract."""
 
 import hashlib
+import io
 import json
 import lzma
 import struct
 import subprocess
 import tempfile
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
+from unittest.mock import Mock, call, patch
 
+from .publish import image_descriptor
 from .recovery.provision import PinnedRelease
 from .release import (
     PARTITIONS, Image, expand_image, git, materialize_checkout, stage_release, tree_budget, verify_descriptor,
@@ -24,6 +28,27 @@ def artifact(data):
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_release_producer_tries_fallback_after_truncated_response(self):
+        class TruncatedReply(io.BytesIO):
+            def read(self, _size):
+                raise IncompleteRead(b"partial", 32)
+
+        raw = b"fixture boot image"
+        compressed = lzma.compress(raw)
+        primary = "https://primary.example.org/boot.xz"
+        fallback = "https://fallback.example.org/boot.xz"
+        entry = {
+            "url": primary, "fallback_urls": [fallback], "has_ab": True, "sparse": False,
+            "hash": sha(raw), "hash_raw": sha(raw), "size": len(raw),
+        }
+        opener = Mock()
+        opener.open.side_effect = [TruncatedReply(), io.BytesIO(compressed)]
+        with tempfile.TemporaryDirectory() as work, patch("ground_control.publish.urllib.request.build_opener",
+                                                          return_value=opener):
+            descriptor = image_descriptor("boot", entry, Path(work))
+        self.assertEqual(opener.open.call_args_list, [call(primary, timeout=30), call(fallback, timeout=30)])
+        self.assertEqual((descriptor["size"], descriptor["sha256"]), (len(compressed), sha(compressed)))
+
     def test_signed_descriptor_to_offline_checkout(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)

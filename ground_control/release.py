@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import urllib.request
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -243,7 +244,7 @@ def download(artifact, path, progress=lambda *_: None):
         try:
             atomic_file(path, transfer)
             return
-        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        except (urllib.error.URLError, TimeoutError, IncompleteRead, ValueError) as error:
             errors.append(f"{urlsplit(url).hostname}: {error}")
     raise ValueError("Could not stage artifact. " + " | ".join(errors))
 

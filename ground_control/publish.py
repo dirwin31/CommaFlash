@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
+from http.client import IncompleteRead
 from pathlib import Path
 
 from .build_installer import verify_installer
@@ -52,7 +53,7 @@ def image_descriptor(name, entry, directory):
             }
             expand_image(archive, Image.parse(name, value), raw)
             return value
-        except (OSError, EOFError, ValueError, lzma.LZMAError) as error:
+        except (OSError, EOFError, IncompleteRead, ValueError, lzma.LZMAError) as error:
             errors.append(str(error))
         finally:
             raw.unlink(missing_ok=True)

@@ -79,7 +79,7 @@ class Scenario:
     system: str = "valid"
     marker: str = ""
     explicit: bool = False
-    provision: bool = False
+    provision: str = ""
     taps: str = ""
 
 
@@ -98,7 +98,9 @@ SCENARIOS = (
     Scenario("explicit recovery", "recovery requested", explicit=True),
     Scenario("delayed fifth tap", "recovery requested", taps="fifth"),
     Scenario("four taps", "normal a", taps="four"),
-    Scenario("provision after a process cut", "recovery provision-resumed", userdata="corrupt", provision=True),
+    Scenario("provision after a process cut", "recovery provision-resumed", userdata="corrupt", provision="format"),
+    Scenario("provision after a truncated download", "recovery provision-download-resumed",
+             userdata="corrupt", provision="download"),
 )
 
 
@@ -157,9 +159,10 @@ def system_volume(directory, slot, state):
 def fixture_disk(directory, scenario):
     image = directory / "disk.raw"
     labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata", "cache")
+    sizes = (8, 8, 256 if scenario.provision == "download" else 8, 8)
     with image.open("wb") as drive:
-        drive.truncate(48 * 1024**2)
-    table = "label: gpt\n" + "".join(f'size=8MiB, name="{name}"\n' for name in labels)
+        drive.truncate((sum(sizes) + 16) * 1024**2)
+    table = "label: gpt\n" + "".join(f'size={size}MiB, name="{name}"\n' for size, name in zip(sizes, labels))
     subprocess.run(["sfdisk", "--quiet", image], text=True, input=table, check=True)
     partition_table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))["partitiontable"]
     partitions = {entry["name"]: entry["start"] * partition_table["sectorsize"]
@@ -205,8 +208,9 @@ def run(scenario, kernel, ramdisk, workspace):
         "-drive", f"file={disk},format=raw,id=fixture,if=none,snapshot={snapshot}", "-device", "virtio-blk-device,drive=fixture",
     ]
     if scenario.provision:
-        boot(command, arguments + " ground_control.test_provision=cut", directory / "cut.log", "recovery provision-cut")
-        arguments += " ground_control.test_provision=resume"
+        cut, resume = ("download-cut", "download-resume") if scenario.provision == "download" else ("cut", "resume")
+        boot(command, f"{arguments} ground_control.test_provision={cut}", directory / "cut.log", f"recovery provision-{cut}")
+        arguments += f" ground_control.test_provision={resume}"
     boot(command, arguments, directory / "boot.log", scenario.expected)
     print(f"{scenario.name} passed", flush=True)
 
@@ -233,8 +237,17 @@ def main():
     args = parser.parse_args()
     if bool(args.runtime_bundle) != bool(args.release_bundle):
         parser.error("--runtime-bundle and --release-bundle are required together")
-    if args.scenario and "provision after a process cut" in args.scenario and not args.runtime_bundle:
-        parser.error("the provisioning fixture requires an assembled runtime and signed release bundle")
+    https_fixture = args.release_bundle / "https-fixture" if args.release_bundle else None
+    available = {"": True, "format": args.runtime_bundle is not None,
+                 "download": https_fixture is not None and https_fixture.is_dir()}
+    scenarios = []
+    for scenario in SCENARIOS:
+        if args.scenario is not None and scenario.name not in args.scenario:
+            continue
+        if available[scenario.provision]:
+            scenarios.append(scenario)
+        elif args.scenario:
+            parser.error(f"{scenario.name} requires an assembled runtime and the matching signed boot test inputs")
     with tempfile.TemporaryDirectory(prefix="ground-control-boot-") as work:
         workspace = Path(work)
         payload, runtime = workspace / "payload", workspace / "runtime"
@@ -246,6 +259,8 @@ def main():
             shutil.copyfile(Path(__file__).with_name("boot_test_provision.py"), payload / "test-provision.py")
             for name in ("release.json", "release.sig"):
                 shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
+        if available["download"]:
+            shutil.copytree(https_fixture, payload / "https-fixture")
         executable(payload / "start", RECOVERY)
         executable(runtime / "lab-init", PREINIT)
         shutil.copytree("/lib/modules", runtime / "lib/modules", symlinks=True)
@@ -253,9 +268,8 @@ def main():
         build(BUSYBOX, payload, ramdisk, 128 * 1024**2, runtime)
         kernel = workspace / "Image"
         kernel_image(kernel)
-        for scenario in SCENARIOS:
-            if (args.scenario is None or scenario.name in args.scenario) and (not scenario.provision or args.runtime_bundle):
-                run(scenario, kernel, ramdisk, workspace)
+        for scenario in scenarios:
+            run(scenario, kernel, ramdisk, workspace)
 
 
 if __name__ == "__main__":

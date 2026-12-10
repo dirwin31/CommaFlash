@@ -3,22 +3,35 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+import ssl
+import subprocess
 import sys
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
 
+from ground_control.install import private_stage
 from ground_control.partitions import partition_named
 from ground_control.recovery.provision import Phase, PinnedRelease, RecoveryPreparation
 from ground_control.recovery.storage import RecoveryStorage, recoverable_cache
-from ground_control.release import atomic_file
+from ground_control.release import atomic_file, file_matches, stage_release, verify_checkout
 
 ROOT = Path("/recovery")
+PHASES = {
+    "cut": ("userdata-unavailable", "provision-cut"),
+    "resume": ("interrupted-install", "provision-resumed"),
+    "download-cut": ("userdata-unavailable", "provision-download-cut"),
+    "download-resume": ("interrupted-install", "provision-download-resumed"),
+}
 
 
 def fixture_phase():
     arguments = Path("/proc/cmdline").read_text().split()
     model = Path("/sys/firmware/devicetree/base/model").read_bytes().rstrip(b"\0")
     phase = next((arg.split("=", 1)[1] for arg in arguments if arg.startswith("ground_control.test_provision=")), "")
-    if phase not in ("cut", "resume") or model != b"linux,dummy-virt":
+    if phase not in PHASES or model != b"linux,dummy-virt":
         raise RuntimeError("Filesystem provisioning test requires the QEMU boot lab")
     for label, device in (("system_a", "/dev/vda1"), ("userdata", "/dev/vda3"), ("cache", "/dev/vda4")):
         if partition_named(label).path != Path(device):
@@ -29,6 +42,16 @@ def fixture_phase():
 def checksum(device):
     with Path(device).open("rb", buffering=0) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def save_active_hash(cache):
+    active_hash = checksum("/dev/vda1")
+    atomic_file(cache / "fixture-system-checksum", lambda target: target.write(active_hash.encode()))
+
+
+def verify_active_hash(cache):
+    if checksum("/dev/vda1") != (cache / "fixture-system-checksum").read_text():
+        raise RuntimeError("The fixture's active system partition changed")
 
 
 def fixture_interlock():
@@ -51,8 +74,7 @@ class ResumeStorage(RecoveryStorage):
 
 
 def cut_after_format(cache, pinned, model):
-    active_hash = checksum("/dev/vda1")
-    atomic_file(cache / "fixture-system-checksum", lambda target: target.write(active_hash.encode()))
+    save_active_hash(cache)
     process = os.fork()
     if process == 0:
         storage = InterruptedStorage(model, fixture_interlock, cache)
@@ -76,13 +98,106 @@ def resume_after_format(cache, pinned, model):
     if (complete.phase != Phase.READY or complete.filesystem != interrupted.filesystem
             or (mount / "fixture-release").read_text() != pinned.release.revision):
         raise RuntimeError("Filesystem provisioning did not resume the pinned release")
-    if checksum("/dev/vda1") != (cache / "fixture-system-checksum").read_text():
-        raise RuntimeError("The fixture's active system partition changed")
+    verify_active_hash(cache)
+
+
+@contextmanager
+def serve_assets(truncated):
+    root = ROOT / "https-fixture"
+    assets = {f"/{path.name}": path.read_bytes() for path in (root / "assets").iterdir()}
+    requested = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requested.append(self.path)
+            path = urlsplit(self.path).path
+            if path not in assets:
+                self.send_error(404)
+                return
+            data = assets[path]
+            self.send_response(200)
+            if self.path in truncated:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data[:len(data) // 2])
+            else:
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    subprocess.run(["/bin/busybox", "ip", "link", "set", "lo", "up"], check=True)
+    os.environ["SSL_CERT_FILE"] = str(root / "server.pem")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(root / "server.pem", root / "server.key")
+    with HTTPServer(("127.0.0.1", 18443), Handler) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield requested
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def stage_download(mount, release):
+    stage_release(private_stage(mount), release)
+
+
+def cut_during_download(cache, pinned, model):
+    save_active_hash(cache)
+    release = pinned.release
+    first, interrupted = release.images[:2]
+    prefix = "https://127.0.0.1:18443"
+    targets = [url.removeprefix(prefix) for image in (first, interrupted) for url in image.artifact.urls]
+    storage = RecoveryStorage(model, fixture_interlock, cache)
+    transaction = RecoveryPreparation(cache, storage, stage_download)
+    consent = (release.descriptor_sha256, model, storage.partition_identity(), "reformat-userdata")
+    with serve_assets({targets[0], targets[-1]}) as requested:
+        try:
+            transaction.run(pinned, consent=consent)
+        except ValueError as error:
+            if "Could not stage artifact" not in str(error) or "IncompleteRead(" not in str(error):
+                raise
+        else:
+            raise RuntimeError("Truncated HTTPS download was accepted")
+    plan = transaction.load()
+    stage = private_stage(storage.mount(plan.filesystem))
+    if requested != targets or plan.phase != Phase.PREPARE:
+        raise RuntimeError("The download failure did not leave a resumable preparation")
+    if set(path.name for path in stage.iterdir()) != {first.name} or not file_matches(
+            stage / first.name, first.raw_size, first.raw_sha256):
+        raise RuntimeError("Staging did not preserve the first image or remove the truncated transfer")
+    verify_active_hash(cache)
+
+
+def resume_download(cache, pinned, model):
+    release = pinned.release
+    storage = ResumeStorage(model, fixture_interlock, cache)
+    transaction = RecoveryPreparation(cache, storage, stage_download)
+    plan = transaction.load()
+    if plan.phase != Phase.PREPARE or not storage.already_formatted(plan.filesystem):
+        raise RuntimeError("The prepared filesystem did not survive the interrupted download")
+    with serve_assets(()) as requested:
+        stage = private_stage(transaction.run(pinned))
+    remaining = [image.artifact for image in release.images[1:]] + [release.checkout]
+    if requested != [urlsplit(artifact.urls[0]).path for artifact in remaining]:
+        raise RuntimeError("Resume did not request precisely the remaining artifacts")
+    complete = transaction.load()
+    if complete.phase != Phase.READY or complete.filesystem != plan.filesystem:
+        raise RuntimeError("The resumed download did not reach ready-to-install")
+    verify_checkout(stage / "checkout", release)
+    if not all(file_matches(stage / image.name, image.raw_size, image.raw_sha256) for image in release.images):
+        raise RuntimeError("The resumed download did not verify all images")
+    verify_active_hash(cache)
 
 
 def main():
     phase = fixture_phase()
-    expected = {"cut": "userdata-unavailable", "resume": "interrupted-install"}[phase]
+    expected, outcome = PHASES[phase]
     if sys.argv[1:] != [expected]:
         raise RuntimeError(f"Expected early recovery reason {expected}, received {sys.argv[1:]}")
     model = "comma mici"
@@ -90,11 +205,14 @@ def main():
     pinned = PinnedRelease.verify(metadata, (ROOT / "fixture-release.sig").read_bytes(), ROOT / "release.pub.pem",
                                   json.loads(metadata)["channel"], model)
     with recoverable_cache() as cache:
-        if phase == "cut":
-            cut_after_format(cache, pinned, model)
-        else:
-            resume_after_format(cache, pinned, model)
-    outcome = "provision-cut" if phase == "cut" else "provision-resumed"
+        if phase in ("resume", "download-resume"):
+            cached = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", pinned.release.channel, model)
+            if cached != pinned:
+                raise RuntimeError("The signed release in cache does not match the original release")
+            pinned = cached
+        step = {"cut": cut_after_format, "resume": resume_after_format,
+                "download-cut": cut_during_download, "download-resume": resume_download}[phase]
+        step(cache, pinned, model)
     print(f"GROUND-CONTROL-BOOT recovery {outcome}", flush=True)
 
 
