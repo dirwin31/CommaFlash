@@ -72,6 +72,9 @@ class FixturePlatform:
         self.boot = replace(self.boot, selected=target)
         self.interrupt("selection")
 
+    def verify_selection(self, target):
+        assert self.boot.selected == target
+
     def launch_trial(self, release):
         self.launches += 1
         self.interrupt("launch")

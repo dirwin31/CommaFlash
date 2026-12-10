@@ -62,6 +62,7 @@ class Platform(Protocol):
         """Promote the checkout and restore Wi-Fi. Repeat safely after interruption."""
 
     def select(self, target: str) -> None: ...
+    def verify_selection(self, target: str) -> None: ...
     def launch_trial(self, release: Release) -> None:
         """Start StarPilot without its normal early slot success marking."""
 
@@ -158,7 +159,7 @@ class Transaction:
                     require(boot.boot_id == journal.boot_id, "Original slot rebooted during activation. Recovery required")
                     platform.preflight(release, journal)
                     platform.select(journal.target)
-                require(platform.boot_state().selected == journal.target, "Target slot selection was not verified")
+                platform.verify_selection(journal.target)
                 self.save(journal, phase=Phase.TRIAL)
                 return "reboot"
             journal = self.save(journal, phase=Phase.TRIAL)

@@ -1,0 +1,142 @@
+"""Resolve and verify the inactive AGNOS partitions through Linux block devices."""
+
+import fcntl
+import hashlib
+import os
+import stat
+import struct
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from .release import CHUNK, MODELS, PARTITIONS, file_matches, require
+
+LABELS = Path("/dev/disk/by-partlabel")
+SYS_BLOCK = Path("/sys/dev/block")
+BLKGETSIZE64 = 0x80081272
+
+
+@dataclass(frozen=True)
+class Partition:
+    path: Path
+    device: int
+    parent: Path
+    label: str
+    start: int
+    size: int
+
+    @classmethod
+    def from_device(cls, path):
+        status = path.stat()
+        require(stat.S_ISBLK(status.st_mode), "Expected a partition block device")
+        sysfs = SYS_BLOCK / f"{os.major(status.st_rdev)}:{os.minor(status.st_rdev)}"
+        entry = sysfs.resolve(strict=True)
+        require((entry / "partition").is_file(), "Expected a partition, not a whole disk")
+        # The sysfs start and size attributes are in 512-byte sectors.
+        start = int((entry / "start").read_text()) * 512
+        size = int((entry / "size").read_text()) * 512
+        require(start > 0 and size > 0, "Invalid Linux partition geometry")
+        attrs = dict(line.split("=", 1) for line in (entry / "uevent").read_text().splitlines())
+        return cls(path, status.st_rdev, entry.parent, attrs.get("PARTNAME", ""), start, size)
+
+    def open(self, flags):
+        fd = os.open(self.path, flags | os.O_CLOEXEC)
+        try:
+            current = os.fstat(fd)
+            require(stat.S_ISBLK(current.st_mode) and current.st_rdev == self.device,
+                    "Partition device changed during open")
+            size, = struct.unpack("=Q", fcntl.ioctl(fd, BLKGETSIZE64, bytes(8)))
+            require(size == self.size, "Partition capacity changed during open")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+
+def running_slot():
+    model = Path("/sys/firmware/devicetree/base/model").read_text().rstrip("\0\n")
+    require(model in MODELS and Path("/AGNOS").exists(), "Unsupported AGNOS hardware")
+    slot = subprocess.check_output(["/usr/sbin/abctl", "--boot_slot"], text=True, timeout=10).strip()
+    require(slot in ("_a", "_b"), "Could not identify the running slot")
+    return slot[-1]
+
+
+def mount_devices():
+    return {fields[2] for line in Path("/proc/self/mountinfo").read_text().splitlines() if (fields := line.split())}
+
+
+def partition_table():
+    return [Partition.from_device(Path("/dev", entry.name)) for entry in Path("/sys/class/block").iterdir()
+            if (entry / "partition").is_file()]
+
+
+def validate_target(target, image, table, mounts):
+    require(target.size >= image.raw_size, f"Insufficient partition capacity for {image.name}")
+    require(f"{os.major(target.device)}:{os.minor(target.device)}" not in mounts,
+            f"The target partition for {image.name} is mounted")
+    matches = [entry for entry in table if entry.device == target.device]
+    require(len(matches) == 1 and matches[0].parent == target.parent and
+            matches[0].start == target.start and matches[0].size == target.size and matches[0].label == target.label, "Target geometry changed")
+    for entry in table:
+        require(entry.device == target.device or entry.parent != target.parent
+                or entry.start + entry.size <= target.start or target.start + target.size <= entry.start,
+                f"Target partition for {image.name} overlaps another volume")
+
+
+class InactivePartitions:
+    def __init__(self, images, target):
+        original = running_slot()
+        require(target in ("a", "b") and target != original, "Selected slot is running")
+        require(tuple(image.name for image in images) == PARTITIONS, "Unexpected image set")
+        self.original = original
+        self.target = target
+        self.entries = {image.name: (image, Partition.from_device(LABELS / f"{image.name}_{target}"))
+                        for image in images}
+        self.check()
+
+    def check(self):
+        require(running_slot() == self.original, "Running AGNOS slot changed")
+        table = partition_table()
+        mounts = mount_devices()
+        devices = set()
+        active = [Partition.from_device(LABELS / f"{name}_{self.original}") for name in PARTITIONS]
+        require(all(partition.label == partition.path.name for partition in active), "Invalid running slot mapping")
+        active_devices = {partition.device for partition in active}
+        require(len(active_devices) == len(PARTITIONS), "Aliased running slot mapping")
+        for name, (image, target) in self.entries.items():
+            current = Partition.from_device(target.path)
+            require(target == current and target.label == target.path.name
+                    and target.device not in devices and target.device not in active_devices,
+                    f"Invalid A/B mapping for {name}")
+            devices.add(target.device)
+            validate_target(target, image, table, mounts)
+
+    def image_matches(self, slot, image):
+        require(slot == self.target and self.entries[image.name][0] == image, "Unexpected read-back request")
+        partition = self.entries[image.name][1]
+        hasher = hashlib.sha256()
+        count = 0
+        with os.fdopen(partition.open(os.O_RDONLY | os.O_EXCL), "rb") as source:
+            while count < image.raw_size:
+                block = source.read(min(CHUNK, image.raw_size - count))
+                if not block:
+                    return False
+                hasher.update(block)
+                count += len(block)
+        return hasher.hexdigest() == image.raw_sha256
+
+    def write_image(self, slot, image, raw):
+        require(slot == self.target and self.entries[image.name][0] == image, "Unexpected image write request")
+        require(file_matches(raw, image.raw_size, image.raw_sha256), "Staged raw image changed")
+        self.check()
+        partition = self.entries[image.name][1]
+        with raw.open("rb") as source, os.fdopen(partition.open(os.O_WRONLY | os.O_EXCL), "wb") as output:
+            count = 0
+            while count < image.raw_size:
+                block = source.read(min(CHUNK, image.raw_size - count))
+                require(block, "Truncated staged image")
+                output.write(block)
+                count += len(block)
+            output.flush()
+            os.fsync(output.fileno())
+            os.posix_fadvise(output.fileno(), 0, image.raw_size, os.POSIX_FADV_DONTNEED)
