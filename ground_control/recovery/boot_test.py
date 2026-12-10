@@ -44,7 +44,28 @@ mount -t proc proc /proc
 modprobe virtio_mmio
 modprobe virtio_blk
 modprobe ext4
+taps=
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    ground_control.test_taps=*) taps="${arg#*=}" ;;
+  esac
+done
 umount /proc
+if [ -n "$taps" ]; then
+  mount() {
+    /bin/busybox mount "$@" || return
+    if [ "$*" = "-t sysfs sysfs /sys" ]; then
+      /bin/busybox mount -t tmpfs tmpfs /sys/class/input
+      counter=/sys/class/input/input0/device/touch_count
+      mkdir -p "${counter%/*}"
+      printf '4\\n' >"$counter"
+      if [ "$taps" = fifth ]; then
+        (sleep 2; printf '5\\n' >"$counter.next"; mv "$counter.next" "$counter") &
+      fi
+    fi
+  }
+  . /init
+fi
 exec /init
 """
 
@@ -59,6 +80,7 @@ class Scenario:
     marker: str = ""
     explicit: bool = False
     provision: bool = False
+    taps: str = ""
 
 
 SCENARIOS = (
@@ -74,6 +96,8 @@ SCENARIOS = (
     Scenario("trial target", "normal b", slot="b", marker="trial-b"),
     Scenario("failed trial fallback", "recovery interrupted-install", marker="trial-b"),
     Scenario("explicit recovery", "recovery requested", explicit=True),
+    Scenario("delayed fifth tap", "recovery requested", taps="fifth"),
+    Scenario("four taps", "normal a", taps="four"),
     Scenario("provision after a process cut", "recovery provision-resumed", userdata="corrupt", provision=True),
 )
 
@@ -171,6 +195,8 @@ def run(scenario, kernel, ramdisk, workspace):
     arguments = f"console=ttyAMA0 rdinit=/lab-init root={root} androidboot.slot_suffix=_{scenario.slot} quiet panic=1"
     if scenario.explicit:
         arguments += " ground_control.recovery=1"
+    if scenario.taps:
+        arguments += f" ground_control.test_taps={scenario.taps}"
     snapshot = "off" if scenario.provision else "on"
     command = [
         "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72", "-m", "512",

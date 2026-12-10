@@ -24,15 +24,22 @@ partition() {
 }
 
 recovery_taps() {
-  for counter in /sys/class/input/input*/device/touch_count; do
-    [ -r "$counter" ] || continue
-    count="$(cat "$counter")"
-    case "$count" in
-      ""|*[!0-9]*) continue ;;
-    esac
-    if [ "$count" -ge 5 ]; then return 0; fi
+  seconds_left="$1"
+  while :; do
+    counter_available=
+    for counter in /sys/class/input/input*/device/touch_count; do
+      [ -r "$counter" ] || continue
+      count="$(cat "$counter" 2>/dev/null)" || continue
+      case "$count" in
+        ""|*[!0-9]*) continue ;;
+      esac
+      if [ "$count" -ge 5 ]; then return 0; fi
+      counter_available=1
+    done
+    [ -n "$counter_available" ] && [ "$seconds_left" -gt 0 ] || return 1
+    sleep 1
+    seconds_left=$((seconds_left - 1))
   done
-  return 1
 }
 
 normal_root_ready() {
@@ -78,7 +85,7 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
     system="$(partition "system_$slot")"
     userdata="$(partition userdata)"
     cache="$(partition cache)"
-    if recovery_taps; then
+    if recovery_taps 0; then
       recovery=requested
       break
     fi
@@ -86,7 +93,7 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
     sleep 1
   done
 
-  if recovery_taps; then recovery=requested; fi
+  if recovery_taps 0; then recovery=requested; fi
 
   if [ -b "$cache" ] && mount -t ext4 -o ro,nosuid,nodev,noexec "$cache" /run/ground-control-cache; then
     if [ -f /run/ground-control-cache/ground-control/pending ]; then
@@ -109,7 +116,12 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
 
   if [ -z "$recovery" ] && [ "$system" = "$root" ] && mount -t ext4 -o ro "$system" /newroot; then
     if normal_root_ready; then
-      handoff || true
+      # Fast storage discovery can finish before the user has time to tap.
+      if recovery_taps 4; then
+        recovery=requested
+      else
+        handoff || true
+      fi
     fi
     if ! umount /newroot; then
       printf 'Ground Control could not unmount the failed system root\n'
