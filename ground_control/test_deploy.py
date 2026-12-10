@@ -2,12 +2,14 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
-from .deploy import COMMON_CHECKS, RECOVERY_CHECKS, Github, collect, qualify
+from .deploy import COMMON_CHECKS, INSTALL_CHECKS, POWER_CUTS, RECOVERY_CHECKS, Github, collect, qualify
 from .release import MODELS, PARTITIONS
 
 BASE = "https://flash.example.org/ground-control"
@@ -67,15 +69,52 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(len(publication.releases), 5)
             with self.assertRaisesRegex(ValueError, "qualification must match"):
                 qualify(publication, {})
-            evidence = {**pointer, "models": {
+            legacy = {**pointer, "models": {
                 model: {"slots": ["a", "b"], "entry_points": ["factory", "settings"],
                         "checks": {check: True for check in COMMON_CHECKS | RECOVERY_CHECKS}}
                 for model in MODELS
             }}
+            qualify(replace(publication, recovery=False), legacy)
+            with self.assertRaisesRegex(ValueError, "both entry points for comma tici"):
+                qualify(publication, legacy)
+            evidence = {**pointer, "models": {
+                model: {
+                    "installs": {
+                        entry: {slot: dict.fromkeys(INSTALL_CHECKS, True) for slot in ("a", "b")}
+                        for entry in ("factory", "settings")
+                    },
+                    "power_cuts": dict.fromkeys(POWER_CUTS, True),
+                    "checks": dict.fromkeys(RECOVERY_CHECKS, True),
+                }
+                for model in MODELS
+            }}
             qualify(publication, evidence)
-            evidence["models"]["comma mici"]["checks"]["userdata_reformat"] = False
-            with self.assertRaisesRegex(ValueError, "incomplete for comma mici"):
+            four = evidence["models"]["comma mici"]
+            factory = four["installs"]["factory"]
+            result = factory.pop("b")
+            with self.assertRaisesRegex(ValueError, "both target slots for comma mici from factory"):
                 qualify(publication, evidence)
+            factory["b"] = result
+            result["inactive_slot_readback"] = False
+            with self.assertRaisesRegex(ValueError, "comma mici from factory to slot b .*inactive_slot_readback"):
+                qualify(publication, evidence)
+            result["inactive_slot_readback"] = True
+            four["power_cuts"].pop("after_format")
+            with self.assertRaisesRegex(ValueError, "comma mici during interrupted installation .*after_format"):
+                qualify(publication, evidence)
+            four["power_cuts"]["after_format"] = True
+
+            report = directory / "qualification.json"
+            command = [sys.executable, "-m", "ground_control.deploy", directory, "--channel", "stable",
+                       "--base", BASE, "--public-key", public, "--qualification", report]
+            report.write_text(json.dumps(evidence))
+            validated = subprocess.run(command, text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(validated.stdout), pointer)
+            four["checks"]["userdata_reformat"] = False
+            report.write_text(json.dumps(evidence))
+            rejected = subprocess.run(command, text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 1)
+            self.assertIn("comma mici in recovery (userdata_reformat)", rejected.stderr)
             (directory / "checkout.pack").write_bytes(b"different")
             with self.assertRaisesRegex(ValueError, "signed declaration"):
                 collect(directory, public, "stable", BASE)

@@ -20,11 +20,18 @@ from .release import (
 
 CHANNEL_BRANCH = "ground-control-channels"
 STAR_PILOT = "https://github.com/StarPilotHQ/StarPilot.git"
-COMMON_CHECKS = {
-    "power_and_offroad", "inactive_slot_readback", "userdata_and_recordings", "wifi_reconnected",
-    "power_loss_resume", "trial_boot", "usb_fallback",
+INSTALL_CHECKS = {
+    "power_and_offroad", "inactive_slot_readback", "userdata_and_recordings", "wifi_reconnected", "trial_boot",
 }
-RECOVERY_CHECKS = {"startup_gesture", "display_and_touch", "broken_system", "userdata_reformat", "recovery_network"}
+COMMON_CHECKS = INSTALL_CHECKS | {"power_loss_resume", "usb_fallback"}
+RECOVERY_CHECKS = {
+    "bootloader_and_memory", "startup_gesture", "display_and_touch", "broken_system", "missing_userdata",
+    "corrupt_userdata", "userdata_reformat", "recovery_network", "download_resume", "recovery_update_resume",
+    "cold_boot_and_normal_handoff", "usb_fallback",
+}
+POWER_CUTS = {"partition_write", "userdata_cleanup", "checkout_promotion", "activation", "first_boot", "after_format"}
+ENTRY_POINTS = ("factory", "settings")
+TARGET_SLOTS = ("a", "b")
 
 
 @dataclass(frozen=True)
@@ -99,16 +106,38 @@ def collect(directory, public_key, channel, base):
 
 def qualify(publication, evidence):
     installer = publication.pointer.get("installer_sha256")
-    require(digest(installer) and evidence.get("descriptor_sha256") == publication.descriptor
+    require(type(evidence) is dict and digest(installer) and evidence.get("descriptor_sha256") == publication.descriptor
             and evidence.get("installer_sha256") == installer,
             "Hardware qualification must match the exact release and installer")
     models = evidence.get("models")
     require(type(models) is dict and set(models) == set(MODELS), "Hardware qualification must cover all supported models")
-    checks = COMMON_CHECKS | (RECOVERY_CHECKS if publication.recovery else set())
     for model, result in models.items():
-        require(result.get("slots") == ["a", "b"] and result.get("entry_points") == ["factory", "settings"]
-                and all(result.get("checks", {}).get(check) is True for check in checks),
-                f"Hardware qualification is incomplete for {model}")
+        require(type(result) is dict, f"Hardware qualification is missing for {model}")
+        if publication.recovery:
+            qualify_recovery(model, result)
+        else:
+            require(result.get("slots") == list(TARGET_SLOTS) and result.get("entry_points") == list(ENTRY_POINTS),
+                    f"Hardware qualification is incomplete for {model}")
+            require_passed(result.get("checks"), COMMON_CHECKS, model)
+
+
+def require_passed(results, checks, context):
+    require(type(results) is dict, f"Hardware qualification is missing for {context}")
+    failed = sorted(check for check in checks if results.get(check) is not True)
+    require(not failed, f"Hardware qualification is incomplete for {context} ({', '.join(failed)})")
+
+
+def qualify_recovery(model, result):
+    installs = result.get("installs")
+    require(type(installs) is dict and set(installs) == set(ENTRY_POINTS),
+            f"Hardware qualification must cover both entry points for {model}")
+    for entry_point, targets in installs.items():
+        require(type(targets) is dict and set(targets) == set(TARGET_SLOTS),
+                f"Hardware qualification must cover both target slots for {model} from {entry_point}")
+        for target, checks in targets.items():
+            require_passed(checks, INSTALL_CHECKS, f"{model} from {entry_point} to slot {target}")
+    require_passed(result.get("power_cuts"), POWER_CUTS, f"{model} during interrupted installation")
+    require_passed(result.get("checks"), RECOVERY_CHECKS, f"{model} in recovery")
 
 
 class Github:
@@ -223,14 +252,15 @@ def main():
     parser.add_argument("--target", default="main")
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--activate", action="store_true")
-    parser.add_argument("--qualification", type=Path)
+    parser.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
     args = parser.parse_args()
     try:
         bundle = collect(args.directory, args.public_key, args.channel, args.base)
         require(not args.activate or args.upload and args.qualification is not None,
                 "Channel activation requires upload and hardware qualification")
-        if args.activate:
+        if args.qualification is not None:
             qualify(bundle, read_json(args.qualification, MAX_DESCRIPTOR))
+        if args.activate:
             verify_current_revision(args.channel, bundle.revision)
         if args.upload:
             require(args.repo is not None, "Choose a GitHub release repository")
