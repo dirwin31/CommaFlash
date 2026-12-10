@@ -17,7 +17,7 @@ from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_
 from .recovery.network import Network
 from .recovery.provision import PinnedRelease
 from .recovery.ui import Display, Screen
-from .transaction import Transaction
+from .transaction import JOURNAL_FILE, Transaction
 from .trial import verify_trial_support
 
 
@@ -80,9 +80,14 @@ class MountedInstaller:
         key = self.assets / "release.pub.pem"
         root = userdata.DATA
         existing = root / userdata.WORKER
-        if os.path.lexists(existing / "transaction.json"):
-            pinned = trusted_file(private_stage(root) / "pinned-release", MAX_DESCRIPTOR + 64)
-            channel = trusted_file(existing / "channel", 16).strip().decode()
+        pinned = None
+        if os.path.lexists(existing / JOURNAL_FILE):
+            stage = private_stage(root)
+            with staging_lock(stage):
+                if os.path.lexists(stage / JOURNAL_FILE) and not InstallFiles(root, stage).completed_handoff():
+                    pinned = trusted_file(stage / "pinned-release", MAX_DESCRIPTOR + 64)
+                    channel = trusted_file(stage / "channel", 16).strip().decode()
+        if pinned is not None:
             release = verify_descriptor(pinned[64:], pinned[:64], key, channel, self.model)
             self.pinned = PinnedRelease(release, pinned[64:], pinned[:64])
         else:
@@ -105,10 +110,13 @@ class MountedInstaller:
             return self.run_install(root, stage, review, progress, cancellation)
 
     def run_install(self, root, stage, review, progress, cancellation):
-        worker = NativePlatform(InstallFiles(root, stage), progress=progress, admission=self.admission)
+        files = InstallFiles(root, stage)
+        worker = NativePlatform(files, progress=progress, admission=self.admission)
         require(review == self.inspect(worker), "The reviewed install target changed")
         release = self.pinned.release
         transaction = Transaction(stage, release, worker)
+        if files.completed_handoff():
+            files.cleanup_completed()
         if os.path.lexists(transaction.path):
             cancellation.commit()
             return transaction.run()

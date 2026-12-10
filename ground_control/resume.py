@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from . import userdata
-from .install import InstallFiles, NativePlatform, private_stage, trusted_file
+from .install import InstallFiles, NativePlatform, private_stage, staging_lock, trusted_file
 from .partitions import hardware_model, partition_named
 from .release import MAX_DESCRIPTOR, require, verify_descriptor
 from .transaction import Phase, Transaction
@@ -59,23 +59,18 @@ def main():
 def resume_install(directory, release, files, admission):
     platform = NativePlatform(files, trial_marker(release), print, admission)
     transaction = Transaction(directory, release, platform)
-    state = transaction.run()
-    if state == "reboot":
-        subprocess.run(["/usr/bin/systemctl", "reboot"], check=True, timeout=15)
-        return
-    deadline = time.monotonic() + 150
-    while state == "waiting-for-health":
-        require(time.monotonic() < deadline, "StarPilot first boot did not reach a healthy offroad UI")
-        time.sleep(0.5)
+    with staging_lock(directory):
         state = transaction.run()
-    require(state == "complete" and transaction.load().phase == Phase.DONE, "Unexpected installation result")
-    files.finish_handoff()
-    fd = os.open(directory, userdata.DIRECTORY)
-    try:
-        userdata.empty_tree(fd, userdata.fd_mount(fd))
-    finally:
-        os.close(fd)
-    directory.rmdir()
+        if state == "reboot":
+            subprocess.run(["/usr/bin/systemctl", "reboot"], check=True, timeout=15)
+            return
+        deadline = time.monotonic() + 150
+        while state == "waiting-for-health":
+            require(time.monotonic() < deadline, "StarPilot first boot did not reach a healthy offroad UI")
+            time.sleep(0.5)
+            state = transaction.run()
+        require(state == "complete" and transaction.load().phase == Phase.DONE, "Unexpected installation result")
+        files.finalize()
     print("Ground Control installation complete.", flush=True)
     if platform.trial is not None:
         platform.trial.close()

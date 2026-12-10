@@ -310,7 +310,7 @@ def resume_interrupted_install():
     verify_ready_for_trial(controller, pinned, before, profile, outcome)
 
 
-def finish_trial():
+def finish_trial(*, interrupt=False):
     from ground_control import resume
 
     if fixture_slot() != "b":
@@ -330,8 +330,17 @@ def finish_trial():
 
     trial.subprocess = SimpleNamespace(Popen=fixture_launcher)
     files = InstallFiles(DATA, stage)
+    if interrupt:
+        handoff = files.finish_handoff
+
+        def interrupt_after_handoff():
+            handoff()
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        files.finish_handoff = interrupt_after_handoff
     resume.resume_install(stage, pinned.release, files, None)
-    if (cache / "pending").exists() or stage.exists() or files.launcher.read_bytes() != install.NORMAL_LAUNCHER:
+    if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
+            or files.launcher.read_bytes() != install.NORMAL_LAUNCHER):
         raise RuntimeError("The successful trial did not finalize its handoff")
     if fixture_cut() == "promotion" and PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
         raise RuntimeError("The trial removed data written after the interrupted promotion")
@@ -340,6 +349,42 @@ def finish_trial():
     verify_trial_support(files.checkout, pinned.release)
     verify_written(pinned.release.images, system_mounted=True)
     print("GROUND-CONTROL-BOOT install trial-complete", flush=True)
+
+
+def interrupt_handoff():
+    worker = subprocess.run([sys.executable, __file__, "trial", "--finish-worker"], timeout=30)
+    if worker.returncode != -signal.SIGKILL:
+        raise RuntimeError("The worker did not stop immediately after restoring the normal launcher")
+    stage = private_stage(DATA)
+    files = InstallFiles(DATA, stage)
+    if files.launcher.read_bytes() != install.NORMAL_LAUNCHER:
+        raise RuntimeError("The normal launcher did not survive the completion interruption")
+    entries = {path.name for path in stage.iterdir()}
+    if "transaction.json" not in entries or entries - {
+        "transaction.json", "channel", "pinned-release", "resume.pyz", "transaction.lock", install.STAGING_LOCK,
+    }:
+        raise RuntimeError(f"Completion left credentials or raw images after handoff ({sorted(entries)})")
+    # Simulate a second interruption after reclaiming some of the remaining metadata.
+    (stage / "pinned-release").unlink()
+    install.sync_directory(stage)
+    print("GROUND-CONTROL-BOOT install handoff-interrupted", flush=True)
+
+
+def reclaim_handoff():
+    controller = configure_platform(Path("/cache"))
+    before = json.loads(Path("/cache/ground-control/fixture-protected").read_bytes())
+    stage = private_stage(DATA)
+    files = InstallFiles(DATA, stage)
+    with install.staging_lock(stage):
+        if not files.completed_handoff():
+            raise RuntimeError("The completed journal is still treated as an interrupted install")
+        files.cleanup_completed()
+    if (set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
+            or files.launcher.read_bytes() != install.NORMAL_LAUNCHER):
+        raise RuntimeError("Reclaiming the completed journal changed the installed launcher")
+    if fixture_slot() != "b" or not controller.read_flags()[0]["b"] & slots.SUCCESS or protected_digests() != before:
+        raise RuntimeError("Reclaiming the completed journal changed the confirmed slot or protected partitions")
+    print("GROUND-CONTROL-BOOT install handoff-reclaimed", flush=True)
 
 
 if __name__ == "__main__":
@@ -354,7 +399,14 @@ if __name__ == "__main__":
             install_from_recovery()
     elif sys.argv[1:] == ["interrupted-install"]:
         resume_interrupted_install()
+    elif sys.argv[1:] == ["trial", "--finish-worker"] and cut == "finish":
+        finish_trial(interrupt=True)
     elif sys.argv[1:] == ["trial"]:
-        finish_trial()
+        if cut != "finish":
+            finish_trial()
+        elif "ground_control.test_handoff_restart=1" in Path("/proc/cmdline").read_text().split():
+            reclaim_handoff()
+        else:
+            interrupt_handoff()
     else:
         raise RuntimeError(f"Unexpected install fixture entry {sys.argv[1:]}")

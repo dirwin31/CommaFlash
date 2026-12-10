@@ -178,15 +178,19 @@ class RecoveryInstaller:
             require((userdata.MEDIA in mounts) == review.media, "Reviewed recording mount layout changed")
             stage = private_stage(root)
             marker = cache / "pending"
-            worker = NativePlatform(InstallFiles(root, stage), marker, progress)
-            transaction = Transaction(stage, review.release, worker)
-            if not os.path.lexists(transaction.path):
-                if not review.reformat:
-                    progress("Preparing release")
-                    prepare(root, review.release)
+            with staging_lock(stage):
+                files = InstallFiles(root, stage)
+                worker = NativePlatform(files, marker, progress)
+                transaction = Transaction(stage, review.release, worker)
+                if files.completed_handoff():
+                    files.cleanup_completed()
+                if not os.path.lexists(transaction.path):
+                    if not review.reformat:
+                        progress("Preparing release")
+                        prepare(root, review.release)
+                    cancellation.commit()
+                    storage.retain_in_recovery()
+                    consent = (review.release.descriptor_sha256, review.model, worker.filesystem_id())
+                    return transaction.run(consent=consent)
                 cancellation.commit()
-                storage.retain_in_recovery()
-                consent = (review.release.descriptor_sha256, review.model, worker.filesystem_id())
-                return transaction.run(consent=consent)
-            cancellation.commit()
-            return transaction.run()
+                return transaction.run()

@@ -13,6 +13,7 @@ from pathlib import Path
 from . import slots, userdata, wifi
 from .partitions import InactivePartitions, hardware_model, partition_named
 from .release import atomic_file, file_matches, require
+from .transaction import JOURNAL_FILE, Journal, Phase
 from .trial import TrialBoot, verify_trial_support
 
 STAGE_LAUNCHER = b"""#!/bin/bash
@@ -79,10 +80,14 @@ def staging_lock(directory):
 
 
 def discard_uncommitted_stage(stage):
-    require(not os.path.lexists(stage / "transaction.json"), "Cannot discard a pending install")
+    require(not os.path.lexists(stage / JOURNAL_FILE), "Cannot discard a pending install")
+    clear_stage(stage, (STAGING_LOCK,))
+
+
+def clear_stage(stage, preserve):
     fd = os.open(stage, userdata.DIRECTORY)
     try:
-        userdata.empty_tree(fd, userdata.fd_mount(fd), (STAGING_LOCK,))
+        userdata.empty_tree(fd, userdata.fd_mount(fd), preserve)
     finally:
         os.close(fd)
 
@@ -138,6 +143,30 @@ class InstallFiles:
 
     def finish_handoff(self):
         executable(self.launcher, NORMAL_LAUNCHER)
+
+    def completed_handoff(self):
+        journal = self.directory / JOURNAL_FILE
+        if not os.path.lexists(journal):
+            return False
+        try:
+            launcher = trusted_file(self.launcher, len(NORMAL_LAUNCHER))
+        except (OSError, ValueError):
+            return False
+        return launcher == NORMAL_LAUNCHER and Journal.read(journal).phase == Phase.DONE
+
+    def cleanup_completed(self):
+        """Reclaim retired metadata while holding the staging lock."""
+        require(self.completed_handoff(), "Cannot reclaim an unfinished install")
+        clear_stage(self.directory, (JOURNAL_FILE, STAGING_LOCK))
+        (self.directory / JOURNAL_FILE).unlink()
+        sync_directory(self.directory)
+
+    def finalize(self):
+        """Restore normal boot while preserving enough state to retry every step."""
+        require(Journal.read(self.directory / JOURNAL_FILE).phase == Phase.DONE, "Cannot finalize an unfinished install")
+        clear_stage(self.directory, ("resume.pyz", "channel", "pinned-release", JOURNAL_FILE, "transaction.lock", STAGING_LOCK))
+        self.finish_handoff()
+        self.cleanup_completed()
 
 
 class NativePlatform:

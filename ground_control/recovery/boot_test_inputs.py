@@ -38,7 +38,7 @@ def after_trial_frame():
 
 after_trial_frame()
 deadline = time.monotonic() + 10
-while Path("/data/.ground-control").exists() and time.monotonic() < deadline:
+while b"/data/.ground-control/resume.pyz" in Path("/data/continue.sh").read_bytes() and time.monotonic() < deadline:
     time.sleep(0.05)
 """
 

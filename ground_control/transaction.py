@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from .release import MODELS, digest, require, unique_object, atomic_file, Release, Image
 
+JOURNAL_FILE = "transaction.json"
+
 
 class Phase(str, Enum):
     WRITE = "writing"
@@ -44,6 +46,23 @@ class Journal:
     phase: Phase
     trial_boot_id: str = ""
     attempts: int = 0
+
+    @classmethod
+    def read(cls, path):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+            data = source.read(8193)
+        require(len(data) <= 8192, "Transaction journal exceeds size limit")
+        value = json.loads(data, object_pairs_hook=unique_object)
+        journal = cls(**{**value, "phase": Phase(value["phase"])})
+        require(
+            journal.model in MODELS and digest(journal.descriptor_sha256)
+            and journal.original in ("a", "b") and journal.target in ("a", "b")
+            and journal.original != journal.target and journal.transaction_id
+            and journal.boot_id and journal.filesystem_id and type(journal.attempts) is int
+            and 0 <= journal.attempts <= 3,
+            "Invalid transaction journal",
+        )
+        return journal
 
 
 class Platform(Protocol):
@@ -79,7 +98,7 @@ class Transaction:
         self.directory = directory
         self.release = release
         self.platform = platform
-        self.path = directory / "transaction.json"
+        self.path = directory / JOURNAL_FILE
 
     def save(self, journal, **changes):
         journal = replace(journal, **changes)
@@ -87,20 +106,7 @@ class Transaction:
         return journal
 
     def load(self):
-        with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
-            data = source.read(8193)
-        require(len(data) <= 8192, "Transaction journal exceeds size limit")
-        value = json.loads(data, object_pairs_hook=unique_object)
-        journal = Journal(**{**value, "phase": Phase(value["phase"])})
-        require(
-            journal.model in MODELS and digest(journal.descriptor_sha256)
-            and journal.original in ("a", "b") and journal.target in ("a", "b")
-            and journal.original != journal.target and journal.transaction_id
-            and journal.boot_id and journal.filesystem_id and type(journal.attempts) is int
-            and 0 <= journal.attempts <= 3,
-            "Invalid transaction journal",
-        )
-        return journal
+        return Journal.read(self.path)
 
     def run(self, *, consent=None):
         """Start with consent for the pinned release, or resume an existing journal."""

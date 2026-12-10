@@ -7,10 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from . import install, userdata
+from . import install, mounted, userdata
 from .install import InstallFiles, NativePlatform
+from .recovery.install import Cancellation
 from .release import PARTITIONS, Image, Release, git
-from .transaction import BootState, Phase, Transaction
+from .transaction import BootState, Journal, Phase, Transaction
 
 
 class FixturePartitions:
@@ -33,6 +34,56 @@ class FixturePartitions:
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root ownership and mount boundary checks")
 class InstallTests(unittest.TestCase):
+    def test_completed_install_can_resume_each_side_of_launcher_handoff(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            stage = install.private_stage(root)
+            files = InstallFiles(root, stage)
+            transaction = Transaction(stage, None, None)
+            transaction.save(Journal("completed", "b" * 64, "comma mici", "fixture-fs", "a", "b", "fixture-boot",
+                                     Phase.DONE))
+            for name in ("resume.pyz", "pinned-release", "channel", "wifi.nmconnection", "system"):
+                (stage / name).write_bytes(b"fixture")
+            files.install_handoff()
+            with install.staging_lock(stage), patch.object(files, "finish_handoff", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    files.finalize()
+            self.assertEqual(files.launcher.read_bytes(), install.STAGE_LAUNCHER)
+            self.assertTrue((stage / "resume.pyz").is_file())
+            self.assertTrue((stage / "pinned-release").is_file())
+            self.assertFalse((stage / "wifi.nmconnection").exists())
+            self.assertFalse((stage / "system").exists())
+
+            with install.staging_lock(stage), patch.object(files, "cleanup_completed", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    files.finalize()
+            self.assertTrue(files.completed_handoff())
+            (stage / "channel").unlink()
+            (stage / "pinned-release").unlink()
+
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "release-url").write_text("https://example.org/ground-control\n")
+            (assets / "resume.pyz").write_bytes(b"new resume capsule")
+            selected = SimpleNamespace(trial_protocol=1, channel="testing")
+            with (
+                patch.object(userdata, "DATA", root),
+                patch.object(mounted, "hardware_model", return_value="comma mici"),
+                patch.object(mounted, "fetch_release", return_value=(selected, b"new release", b"signature")) as fetch,
+                patch.object(mounted.MountedInstaller, "inspect", return_value="review"),
+                patch.object(mounted, "stage_release", side_effect=InterruptedError),
+            ):
+                worker = mounted.MountedInstaller(assets)
+                self.assertEqual(worker.select("testing"), (selected, "review", ""))
+                self.assertEqual(fetch.call_args.args[2:], ("testing", "comma mici"))
+                worker.profile = b"new profile"
+                with install.staging_lock(stage), self.assertRaises(InterruptedError):
+                    worker.run_install(root, stage, "review", lambda *_: None, Cancellation())
+            self.assertFalse(transaction.path.exists())
+            self.assertEqual((stage / "pinned-release").read_bytes(), b"signaturenew release")
+            self.assertEqual((stage / "channel").read_text(), "testing\n")
+            self.assertEqual(files.launcher.read_bytes(), install.NORMAL_LAUNCHER)
+
     def test_staging_lock_blocks_competing_preparation(self):
         with tempfile.TemporaryDirectory() as work:
             stage = Path(work)
