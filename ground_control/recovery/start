@@ -1,0 +1,11 @@
+#!/bin/busybox sh
+set -eu
+cd /recovery
+export PATH=/usr/bin:/usr/sbin:/bin
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+export PYTHONDONTWRITEBYTECODE=1
+export TMPDIR=/run/ground-control
+mkdir -p "$TMPDIR"
+chmod 700 "$TMPDIR"
+umask 077
+exec /usr/bin/python3 -m ground_control.recovery.service "${1:-requested}"

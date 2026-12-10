@@ -19,7 +19,7 @@ C3_INCOMPATIBLE_ABL = "29fd7ed1c012e599420764840f9f11286d34dbff4adaf102a447f06d8
 CHUNK = 1024 * 1024
 MAX_DESCRIPTOR = 64 * 1024
 MAX_ARTIFACT = 16 * 1024**3
-VERSION = 1
+VERSION = 2
 
 
 def require(condition, message):
@@ -89,6 +89,7 @@ class Release:
     checkout_bytes: int
     checkout_entries: int
     images: tuple[Image, ...]
+    recovery: bool = False
 
 
 def unique_object(pairs):
@@ -122,6 +123,9 @@ def parse_descriptor(descriptor, channel, model):
     require(channel in ("stable", "testing") and value["channel"] == channel, "Release channel mismatch")
     require(re.fullmatch(r"[a-f0-9]{40}", value["revision"]), "Invalid StarPilot revision")
     require(re.fullmatch(r"[0-9]+(\.[0-9]+)+", value["agnos_version"]), "Invalid AGNOS version")
+    recovery = value.get("recovery", False)
+    require(type(recovery) is bool and (not recovery or value["minimum_installer"] >= 2),
+            "Invalid recovery boot capability")
     checkout = Artifact.parse(value["checkout"])
     checkout_bytes = value["checkout"]["expanded_size"]
     checkout_entries = value["checkout"]["entries"]
@@ -133,10 +137,13 @@ def parse_descriptor(descriptor, channel, model):
     for family, entries in families.items():
         require(set(entries) == set(PARTITIONS), f"Incomplete {family} AGNOS manifest")
         parsed[family] = tuple(Image.parse(name, entries[name]) for name in PARTITIONS)
+        if recovery:
+            require(not entries["boot"]["sparse"] and entries["boot"]["raw_size"] <= 64 * 1024**2,
+                    "Invalid recovery boot image")
     c3_abl = parsed["c3"][2].raw_sha256
     require(c3_abl not in (C3_INCOMPATIBLE_ABL, parsed["main"][2].raw_sha256), "Incompatible comma 3 boot chain")
     return Release(hashlib.sha256(descriptor).hexdigest(), channel, value["revision"],
-                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]])
+                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]], recovery)
 
 
 class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
@@ -314,6 +321,16 @@ def tree_budget(directory, revision):
     return size, len(paths)
 
 
+def verify_checkout(checkout, release):
+    require(checkout.is_dir() and not checkout.is_symlink(), "Prepared checkout is not a directory")
+    require(git(checkout, "rev-parse", "HEAD").strip().decode() == release.revision, "Unexpected checkout HEAD")
+    require(git(checkout, "branch", "--show-current").strip().decode() == release.channel, "Unexpected checkout branch")
+    require(not git(checkout, "status", "--porcelain", "--untracked-files=all"), "Prepared checkout has unexpected files or changes")
+    launcher = checkout / "launch_openpilot.sh"
+    require(launcher.is_file() and not launcher.is_symlink() and os.access(launcher, os.X_OK),
+            "Checkout is missing its executable launcher")
+
+
 def materialize_checkout(pack, release, output):
     """Build the selected branch in a fresh sibling directory, entirely offline."""
     require(not os.path.lexists(output), "Checkout destination already exists")
@@ -331,17 +348,20 @@ def materialize_checkout(pack, release, output):
         git(tree, "remote", "add", "origin", remote)
         git(tree, "update-ref", f"refs/remotes/origin/{release.channel}", release.revision)
         git(tree, "checkout", "--no-recurse-submodules", "-b", release.channel, "--track", f"origin/{release.channel}")
-        require(git(tree, "rev-parse", "HEAD").strip().decode() == release.revision, "Unexpected checkout HEAD")
-        launcher = tree / "launch_openpilot.sh"
-        require(launcher.is_file() and not launcher.is_symlink() and os.access(launcher, os.X_OK),
-                "Checkout is missing its executable launcher")
+        verify_checkout(tree, release)
         tree.rename(output)
+        if hasattr(os, "sync"):
+            os.sync()
 
 
 def stage_release(directory, release, progress=lambda *_: None):
     """Stage verified images and a checkout in an installer-private directory."""
     output = directory / "checkout"
-    require(not os.path.lexists(output), "A prepared checkout already exists")
+    prepared = os.path.lexists(output)
+    if prepared:
+        verify_checkout(output, release)
+        if all(file_matches(directory / image.name, image.raw_size, image.raw_sha256) for image in release.images):
+            return
     check_space(directory, release)
     for image in release.images:
         raw = directory / image.name
@@ -351,6 +371,7 @@ def stage_release(directory, release, progress=lambda *_: None):
         download(image.artifact, archive, lambda done, total: progress(image.name, done, total))
         expand_image(archive, image, raw)
         archive.unlink()
-    pack = directory / "checkout.pack"
-    download(release.checkout, pack, lambda done, total: progress("checkout", done, total))
-    materialize_checkout(pack, release, output)
+    if not prepared:
+        pack = directory / "checkout.pack"
+        download(release.checkout, pack, lambda done, total: progress("checkout", done, total))
+        materialize_checkout(pack, release, output)

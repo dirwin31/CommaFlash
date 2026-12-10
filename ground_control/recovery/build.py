@@ -55,13 +55,17 @@ class Newc:
                 self.file(f"{name}/{child.name}", child)
 
 
-def build(busybox, payload, output, max_bytes):
+def build(busybox, payload, output, max_bytes, runtime=None):
     check_busybox(busybox)
     require(payload.is_dir() and not payload.is_symlink(), "Recovery payload must be a directory")
     start = payload / "start"
     require(start.is_file() and not start.is_symlink() and os.access(start, os.X_OK),
             "Recovery payload requires an executable start entry point")
     require(max_bytes > 0, "Ramdisk byte limit must be positive")
+    reserved = {"init", "bin", "dev", "proc", "sys", "run", "newroot", "recovery"}
+    if runtime is not None:
+        require(runtime.is_dir() and not runtime.is_symlink(), "Recovery runtime must be a directory")
+        require(not any(entry.name in reserved for entry in runtime.iterdir()), "Recovery runtime overlaps the init layout")
 
     def write(target):
         with gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as image:
@@ -71,6 +75,9 @@ def build(busybox, payload, output, max_bytes):
             cpio.file("bin/busybox", busybox)
             cpio.file("init", INIT)
             cpio.file("recovery", payload)
+            if runtime is not None:
+                for entry in sorted(runtime.iterdir()):
+                    cpio.file(entry.name, entry)
             cpio.entry("TRAILER!!!")
         require(target.tell() <= max_bytes, "Recovery ramdisk exceeds its boot image budget")
 
@@ -83,5 +90,6 @@ if __name__ == "__main__":
     parser.add_argument("payload", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--max-bytes", type=int, required=True)
+    parser.add_argument("--runtime", type=Path)
     arguments = parser.parse_args()
-    build(arguments.busybox, arguments.payload, arguments.output, arguments.max_bytes)
+    build(arguments.busybox, arguments.payload, arguments.output, arguments.max_bytes, arguments.runtime)

@@ -9,7 +9,7 @@ mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs -o mode=0755 tmpfs /run
-mkdir /run/ground-control-data
+mkdir /run/ground-control-data /run/ground-control-cache
 
 partition() {
   for metadata in /sys/class/block/*/uevent; do
@@ -34,12 +34,24 @@ done
 if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
   system=
   userdata=
+  cache=
   for attempt in $(seq 1 15); do
     system="$(partition "system_$slot")"
     userdata="$(partition userdata)"
+    cache="$(partition cache)"
     if [ "$system" = "$root" ] && [ -b "$system" ] && [ -b "$userdata" ]; then break; fi
     sleep 1
   done
+
+  if [ -b "$cache" ] && mount -t ext4 -o ro,nosuid,nodev,noexec "$cache" /run/ground-control-cache; then
+    if [ -f /run/ground-control-cache/ground-control/pending ]; then
+      marker="$(sed -n '1p' /run/ground-control-cache/ground-control/pending)"
+      if [ "$marker" != "trial-$slot" ]; then
+        recovery=interrupted-install
+      fi
+    fi
+    umount /run/ground-control-cache
+  fi
 
   if [ -b "$userdata" ] && mount -t ext4 -o ro,noload "$userdata" /run/ground-control-data; then
     if [ -f /run/ground-control-data/.ground-control-recovery/pending ]; then

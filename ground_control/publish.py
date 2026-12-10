@@ -5,6 +5,7 @@ import hashlib
 import json
 import lzma
 import re
+import shutil
 import subprocess
 import tempfile
 import urllib.request
@@ -12,8 +13,10 @@ from pathlib import Path
 
 from .release import (
     CHUNK, MAX_ARTIFACT, PARTITIONS, HTTPSRedirect, Image, atomic_file,
-    expand_image, git, https, require, tree_budget, verify_descriptor,
+    download, expand_image, git, https, require, tree_budget, verify_descriptor,
 )
+
+from .recovery.boot_image import build as build_boot_image
 
 HARDWARE = "openpilot/common/hardware/comma"
 
@@ -56,13 +59,42 @@ def image_descriptor(name, entry, directory):
     raise ValueError(f"No verified source for {name}: " + " | ".join(errors))
 
 
-def publish(repo, output, channel, artifact_base, signing_key, public_key):
+def recovery_boot(stock, directory, ramdisk, address, boot_key, revision_base):
+    raw = directory / "stock-boot.img"
+    archive = directory / "stock-boot.xz"
+    candidate = directory / "recovery-boot.img"
+    image = Image.parse("boot", stock)
+    download(image.artifact, archive)
+    expand_image(archive, image, raw)
+    build_boot_image(raw, image.raw_sha256, ramdisk, address, boot_key, candidate, 64 * 1024**2)
+    with candidate.open("rb") as source:
+        raw_hash = hashlib.file_digest(source, "sha256").hexdigest()
+    name = f"boot-recovery-{raw_hash}.xz"
+    compressed = directory / name
+    with candidate.open("rb") as source, lzma.open(compressed, "wb") as target:
+        shutil.copyfileobj(source, target)
+    with compressed.open("rb") as source:
+        transport = hashlib.file_digest(source, "sha256").hexdigest()
+    result = {"urls": [f"{revision_base}/{name}"], "size": compressed.stat().st_size, "sha256": transport,
+              "sparse": False, "decoded_sha256": raw_hash, "raw_size": candidate.stat().st_size, "raw_sha256": raw_hash}
+    raw.unlink()
+    archive.unlink()
+    candidate.unlink()
+    return result
+
+
+def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ramdisk=None,
+            boot_signing_key=None, ramdisk_address=None):
+    recovery = ramdisk is not None
+    require(recovery == (boot_signing_key is not None) == (ramdisk_address is not None),
+            "Recovery publication requires a ramdisk, boot signing key and load address")
     require(https(artifact_base) and "?" not in artifact_base, "Artifact base must be an HTTPS directory")
     require(git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true", "Use a fresh shallow clone")
     require(git(repo, "branch", "--show-current").strip().decode() == channel, "Checkout branch differs from channel")
     require(git(repo, "remote", "get-url", "origin").strip().decode().removesuffix(".git").lower()
             == "https://github.com/starpilothq/starpilot", "Use the official StarPilot release checkout")
     revision = git(repo, "rev-parse", "HEAD").strip().decode()
+    revision_base = f"{artifact_base.rstrip('/')}/{revision}"
     expanded_size, entries = tree_budget(repo, revision)
     env = git(repo, "show", f"{revision}:launch_env.sh").decode()
     match = re.search(r"^\s*export AGNOS_VERSION=[\"']?(\d+(?:\.\d+)+)[\"']?\s*$", env, re.M)
@@ -80,12 +112,13 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key):
             pack_hash = hashlib.file_digest(source, "sha256").hexdigest()
         descriptor = {
             "schema": 1,
-            "minimum_installer": 1,
+            "minimum_installer": 2 if recovery else 1,
+            "recovery": recovery,
             "channel": channel,
             "revision": revision,
             "agnos_version": match[1],
             "checkout": {
-                "urls": [f"{artifact_base.rstrip('/')}/{revision}/checkout.pack"],
+                "urls": [f"{revision_base}/checkout.pack"],
                 "sha256": pack_hash,
                 "size": pack.stat().st_size,
                 "expanded_size": expanded_size,
@@ -94,6 +127,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key):
             "images": {},
         }
         image_cache = {}
+        boots = {}
         for family, filename in (("main", "agnos.json"), ("c3", "agnos-c3.json")):
             manifest = json.loads(git(repo, "show", f"{revision}:{HARDWARE}/{filename}"))
             require(len(manifest) == len(PARTITIONS) and {entry["name"] for entry in manifest} == set(PARTITIONS),
@@ -103,7 +137,13 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key):
                 key = json.dumps(entry, sort_keys=True)
                 if key not in image_cache:
                     image_cache[key] = image_descriptor(entry["name"], entry, directory)
-                images[entry["name"]] = image_cache[key]
+                if recovery and entry["name"] == "boot":
+                    if key not in boots:
+                        boots[key] = recovery_boot(image_cache[key], directory, ramdisk, ramdisk_address,
+                                                   boot_signing_key, revision_base)
+                    images["boot"] = boots[key]
+                else:
+                    images[entry["name"]] = image_cache[key]
         data = json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode() + b"\n"
         json_path = directory / "release.json"
         signature_path = directory / "release.sig"
@@ -127,6 +167,10 @@ if __name__ == "__main__":
     parser.add_argument("--artifact-base", required=True)
     parser.add_argument("--signing-key", required=True, type=Path)
     parser.add_argument("--public-key", required=True, type=Path)
+    parser.add_argument("--ramdisk", type=Path)
+    parser.add_argument("--ramdisk-address", type=lambda value: int(value, 0))
+    parser.add_argument("--boot-signing-key", type=Path)
     arguments = parser.parse_args()
     publish(arguments.repo, arguments.output, arguments.channel, arguments.artifact_base,
-            arguments.signing_key, arguments.public_key)
+            arguments.signing_key, arguments.public_key, ramdisk=arguments.ramdisk,
+            boot_signing_key=arguments.boot_signing_key, ramdisk_address=arguments.ramdisk_address)

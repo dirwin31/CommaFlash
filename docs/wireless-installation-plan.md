@@ -81,11 +81,30 @@ The [transaction coordinator](../ground_control/transaction.py) persists the act
 
 ## Second release — preinstalled recovery
 
-The [early init and packaging tools](../ground_control/recovery/build.py) produce a reproducible ARM64 initramfs from a static BusyBox and a recovery payload. Early init matches the kernel slot and normal root to the partition labels. It calls the recovery entry point on a failed normal root or userdata mount, a pending recovery marker, or an explicit boot argument. The selector needs to be qualified against all supported models. The test entry point is a console smoke test. Touch, Wi-Fi and unattended boot detection still need recovery userspace and hardware validation.
+The [early init](../ground_control/recovery/init) matches the kernel slot and normal root to the partition labels. It opens recovery on a failed system or userdata mount, a pending cache marker, or an explicit boot argument. For the normal route it passes the mounted system root to AGNOS init.
 
-The [boot-image packager](../ground_control/recovery/boot_image.py) puts that ramdisk in a digest-verified stock v0 AGNOS image and applies the AGNOS boot signature. Stable 20.8.3 produced a 46,704,640-byte candidate with its original kernel intact and a locally verified RSA signature. The trial address `0x86000000` still needs validation by the actual bootloader. The stock header used the kernel address for its empty ramdisk.
+The ARM64 [recovery runtime](../ground_control/recovery/runtime.py) includes OpenSSL, Git, a KMS/evdev screen, WPA2 Personal and open Wi-Fi, IPv4 DHCP, ext4 tools, and the bundled release key. On the comma four, read-only probes reported the 240×536 DSI panel, `fts_ts` touchscreen, `modem_a` and `dsp_a` firmware volumes and an RTC set to 1970. Recovery starts Wi-Fi using read-only firmware mounts. It establishes a date within the build's time window before TLS and independently verifies signatures with the pinned release key. Networks lacking IPv4 DHCP, usable time, or internet access require a different network or USB recovery. [Linux DRM KMS](https://www.kernel.org/doc/html/latest/gpu/drm-kms.html) · [WPA supplicant control interface](https://www.w1.fi/wpa_supplicant/devel/ctrl_iface_page.html) · [Cloudflare time service](https://developers.cloudflare.com/time-services/ntp/usage/) · [NIST time servers](https://tf.nist.gov/tf-cgi/servers.cgi)
 
-The AGNOS kernel build currently supplies an empty ramdisk. Building recovery requires a boot-image change, a delivery path to already working devices and validation of the resulting image on each model. [AGNOS boot-image build](https://github.com/commaai/agnos-builder/blob/master/build_kernel.sh)
+On the storage path, keep a root-owned journal and exact signed release descriptor on the existing cache filesystem. Store the intended new ext4 UUID before formatting. If power fails after format, check the UUID and filesystem before resuming. If power fails during downloads, recheck staged files and fetch missing artifacts into the fresh userdata filesystem. Re-enter Wi-Fi credentials after a cold boot. A device with valid userdata uses file-level cleanup. Cache is required for the reformat path because it keeps consent and release identity across the destructive step. The [provisioning coordinator](../ground_control/recovery/provision.py) exercises the reformat and download boundaries in a simulated run. The [storage adapter](../ground_control/recovery/storage.py) provides the native filesystem operations. The touchscreen flow currently ends at release verification. Admission, activation and first-boot health still need to be connected to it.
+
+To build a local candidate, use the ARM64 Ubuntu builder with the public release key and an explicit build timestamp. This example expects those two build inputs in the local workspace. The boot signing key is supplied to the producer separately.
+
+```sh
+docker build --platform linux/arm64 -t ground-control-builder -f ground_control/recovery/Dockerfile .
+mkdir -p .work/recovery-build
+docker run --rm --platform linux/arm64 -v "$PWD:/workspace:ro" \
+  -v "$PWD/.work/recovery-build:/out" ground-control-builder sh -ec '
+    python3 -m ground_control.recovery.runtime /out/bundle \
+      --public-key .work/signing/local.pub.pem --release-base https://example.org/releases \
+      --build-epoch "$(date +%s)"
+    python3 -m ground_control.recovery.build /usr/bin/busybox /out/bundle/payload /out/ramdisk.cpio.gz \
+      --runtime /out/bundle/root --max-bytes 21407744
+  '
+```
+
+Pass the ramdisk, boot signing key and qualified load address to `ground_control.publish` with `--ramdisk`, `--boot-signing-key` and `--ramdisk-address`. The producer derives the boot image for each family from its pinned stock kernel and signs the recovery capability into the descriptor. Publish any `boot-recovery-<sha256>.xz` at its revision-addressed URL with the checkout before updating the channel pointer. The recovery client requires this capability before taking an installation target so the new slot retains recovery.
+
+The local Stable candidate with display and networking is 65,542,144 bytes. It leaves 1,566,720 bytes on the observed 64 MiB comma four boot partition. The ramdisk libraries loaded inside an ARM64 chroot, where a disposable file was also formatted and checked with the intended ext4 UUID. The produced descriptor and decompressed boot hash verified for all three model selections. The candidate's RSA boot signature also verified locally. The trial load address `0x86000000`, decompression memory use and display/network bring-up still need validation on actual bootloaders. [AGNOS boot-image build](https://github.com/commaai/agnos-builder/blob/master/build_kernel.sh)
 
 - Boot a minimal recovery UI and worker with display, touch, Wi-Fi drivers, firmware and release trust keys available before mounting the normal root or userdata. Provide a visible startup gesture and enter recovery on a failed normal mount or an interrupted install. Automatic entry opens the UI. Formatting still requires explicit slider consent.
 - First demonstrate cold boot, Wi-Fi selection and signed release verification with userdata unavailable. Measure boot-image size against the actual partition and peak RAM during decompression. Identify where payloads and progress can survive a reformat and power loss. Gate reformat support on a demonstrated storage layout or recoverable re-download sequence independent of the volume being erased.

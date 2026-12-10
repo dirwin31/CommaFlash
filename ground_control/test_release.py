@@ -9,7 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from .release import PARTITIONS, Image, expand_image, git, materialize_checkout, tree_budget, verify_descriptor
+from .recovery.provision import PinnedRelease
+from .release import (
+    PARTITIONS, Image, expand_image, git, materialize_checkout, stage_release, tree_budget, verify_descriptor,
+)
 
 
 def sha(data):
@@ -72,6 +75,25 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(git(checkout, "rev-parse", "HEAD").strip().decode(), revision)
             self.assertEqual(git(checkout, "branch", "--show-current").strip(), b"stable")
             self.assertEqual((checkout / launcher.name).read_bytes(), launcher.read_bytes())
+            for name in PARTITIONS:
+                (directory / name).write_bytes(f"c3/{name}".encode())
+            stage_release(directory, release, progress=lambda *_: self.fail("Prepared artifacts should be reused"))
+            (checkout / launcher.name).write_text("modified")
+            with self.assertRaisesRegex(ValueError, "unexpected files or changes"):
+                stage_release(directory, release)
+
+            with self.assertRaisesRegex(ValueError, "does not contain"):
+                PinnedRelease.verify(signed, sig, public, "stable", "comma tici")
+            descriptor.update(recovery=True, minimum_installer=2)
+            manifest.write_text(json.dumps(descriptor))
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
+                            "-in", manifest, "-out", signature], check=True)
+            pinned = PinnedRelease.verify(manifest.read_bytes(), signature.read_bytes(), public, "stable", "comma tici")
+            pin_path = directory / "pinned"
+            pinned.save(pin_path)
+            self.assertEqual(PinnedRelease.read(pin_path, public, "stable", "comma tici"), pinned)
+            with self.assertRaisesRegex(ValueError, "channel mismatch"):
+                PinnedRelease.read(pin_path, public, "testing", "comma tici")
 
     def test_sparse_hashes_and_extent_boundaries(self):
         raw = b"\0" * 4096 + b"abcd" * 1024
