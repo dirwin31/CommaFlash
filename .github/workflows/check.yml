@@ -19,3 +19,20 @@ jobs:
       - run: bun test
       - run: bun run build
       - run: python3 -m unittest discover -s ground_control -t .
+
+  recovery-boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ground-control-builder -f ground_control/recovery/Dockerfile .
+      - run: docker build -t ground-control-boot-test -f ground_control/recovery/Dockerfile.boot-test .
+      - name: Boot recovery and resume provisioning
+        run: |
+          fixtures="$(mktemp -d)"
+          docker run --rm --network none -v "$PWD:/workspace:ro" -v "$fixtures:/out" \
+            ground-control-builder python3 -m ground_control.recovery.boot_test_inputs /out
+          docker run --rm --network none -v "$PWD:/workspace:ro" -v "$fixtures:/fixtures:ro" \
+            ground-control-boot-test --runtime-bundle /fixtures/bundle --release-bundle /fixtures/release

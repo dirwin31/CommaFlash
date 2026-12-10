@@ -6,6 +6,9 @@ export PATH
 
 /bin/busybox --install -s /bin
 mount -t devtmpfs devtmpfs /dev
+if [ -c /dev/console ]; then
+  exec 0</dev/console 1>/dev/console 2>&1
+fi
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs -o mode=0755 tmpfs /run
@@ -30,6 +33,30 @@ recovery_taps() {
     if [ "$count" -ge 5 ]; then return 0; fi
   done
   return 1
+}
+
+normal_root_ready() {
+  for mountpoint in dev proc sys run; do
+    [ -d "/newroot/$mountpoint" ] && [ ! -L "/newroot/$mountpoint" ] || return 1
+  done
+  chroot /newroot /bin/sh -c 'test -x /sbin/init'
+}
+
+handoff() {
+  moved=
+  for mountpoint in dev proc sys run; do
+    if ! mount --move "/$mountpoint" "/newroot/$mountpoint"; then
+      for previous in $moved; do
+        if ! mount --move "/newroot/$previous" "/$previous"; then
+          printf 'Ground Control could not restore /%s after a failed root handoff\n' "$previous"
+          return 1
+        fi
+      done
+      return 1
+    fi
+    moved="$mountpoint $moved"
+  done
+  exec switch_root /newroot /sbin/init
 }
 
 root=
@@ -81,16 +108,12 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
   fi
 
   if [ -z "$recovery" ] && [ "$system" = "$root" ] && mount -t ext4 -o ro "$system" /newroot; then
-    if chroot /newroot /bin/sh -c 'test -x /sbin/init'; then
-      for mountpoint in dev proc sys run; do
-        test -d "/newroot/$mountpoint"
-      done
-      for mountpoint in dev proc sys run; do
-        mount --move "/$mountpoint" "/newroot/$mountpoint"
-      done
-      exec switch_root /newroot /sbin/init
+    if normal_root_ready; then
+      handoff || true
     fi
-    umount /newroot
+    if ! umount /newroot; then
+      printf 'Ground Control could not unmount the failed system root\n'
+    fi
   fi
 fi
 

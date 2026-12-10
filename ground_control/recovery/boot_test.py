@@ -1,0 +1,236 @@
+"""Boot the production early-init script in isolated ARM64 QEMU guests."""
+
+import argparse
+import json
+import shutil
+import subprocess
+import tempfile
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+
+from .build import build
+
+BUSYBOX = Path("/usr/local/bin/ground-control-busybox")
+VM_KERNEL = Path("/boot/vmlinuz-virt")
+VOLUME_SIZE = 8 * 1024**2
+
+NORMAL = """#!/bin/busybox sh
+set -eu
+test -b /dev/vda
+test -r /proc/cmdline
+test -d /sys/class/block
+test -d /run/ground-control-cache
+printf 'GROUND-CONTROL-BOOT normal %s\\n' "$(/bin/busybox cat /etc/fixture-slot)" >/dev/console
+exec /bin/busybox poweroff -f
+"""
+RECOVERY = """#!/bin/busybox sh
+if /bin/busybox grep -q "ground_control.test_provision=" /proc/cmdline; then
+  cd /recovery
+  export PATH=/usr/bin:/usr/sbin:/bin
+  export TMPDIR=/run
+  exec 0</dev/console 1>/dev/console 2>&1
+  /usr/bin/python3 /recovery/test-provision.py "$1" || printf 'GROUND-CONTROL-BOOT recovery provision-failed\\n'
+else
+  printf 'GROUND-CONTROL-BOOT recovery %s\\n' "$1" >/dev/console
+fi
+exec /bin/busybox poweroff -f
+"""
+PREINIT = """#!/bin/busybox sh
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+modprobe virtio_mmio
+modprobe virtio_blk
+modprobe ext4
+umount /proc
+exec /init
+"""
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    expected: str
+    slot: str = "a"
+    userdata: str = "valid"
+    system: str = "valid"
+    marker: str = ""
+    explicit: bool = False
+    provision: bool = False
+
+
+SCENARIOS = (
+    Scenario("healthy slot A", "normal a"),
+    Scenario("healthy slot B", "normal b", slot="b"),
+    Scenario("missing userdata", "recovery userdata-unavailable", userdata="missing"),
+    Scenario("corrupt userdata", "recovery userdata-unavailable", userdata="corrupt"),
+    Scenario("corrupt system", "recovery normal-root-unavailable", system="corrupt"),
+    Scenario("incomplete system root", "recovery normal-root-unavailable", system="incomplete"),
+    Scenario("missing mountpoint", "recovery normal-root-unavailable", system="no-run"),
+    Scenario("symlinked mountpoint", "recovery normal-root-unavailable", system="linked-run"),
+    Scenario("pending format", "recovery interrupted-install", marker="prepare"),
+    Scenario("trial target", "normal b", slot="b", marker="trial-b"),
+    Scenario("failed trial fallback", "recovery interrupted-install", marker="trial-b"),
+    Scenario("explicit recovery", "recovery requested", explicit=True),
+    Scenario("provision after a process cut", "recovery provision-resumed", userdata="corrupt", provision=True),
+)
+
+
+def executable(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def kernel_image(output):
+    """Unpack Alpine's EFI zboot payload for direct QEMU boot."""
+    zboot = VM_KERNEL.read_bytes()
+    if zboot[56:60] == b"ARMd":
+        output.write_bytes(zboot)
+        return
+    marker = b"\x1f\x8b\x08"
+    start = zboot.find(marker)
+    while start != -1:
+        try:
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            header = decoder.decompress(zboot[start:], max_length=64)
+            if header[56:60] == b"ARMd":
+                output.write_bytes(zlib.decompress(zboot[start:], 16 + zlib.MAX_WBITS))
+                return
+        except zlib.error:
+            pass
+        start = zboot.find(marker, start + 1)
+    raise ValueError("Could not extract the ARM64 test kernel Image")
+
+
+def ext4(path, tree):
+    with path.open("wb") as volume:
+        volume.truncate(VOLUME_SIZE)
+    subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", tree, path], check=True)
+
+
+def system_volume(directory, slot, state):
+    tree = directory / f"root-{slot}"
+    for name in ("bin", "sbin", "dev", "etc", "proc", "sys"):
+        (tree / name).mkdir(parents=True)
+    if state == "linked-run":
+        (tree / "run").symlink_to("etc")
+    elif state != "no-run":
+        (tree / "run").mkdir()
+    shutil.copyfile(BUSYBOX, tree / "bin/busybox")
+    (tree / "bin/busybox").chmod(0o755)
+    (tree / "bin/sh").symlink_to("busybox")
+    (tree / "etc/fixture-slot").write_text(slot + "\n")
+    if state != "incomplete":
+        executable(tree / "sbin/init", NORMAL)
+    image = directory / f"system_{slot}.ext4"
+    if state != "corrupt":
+        ext4(image, tree)
+    return image
+
+
+def fixture_disk(directory, scenario):
+    image = directory / "disk.raw"
+    labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata", "cache")
+    with image.open("wb") as drive:
+        drive.truncate(48 * 1024**2)
+    table = "label: gpt\n" + "".join(f'size=8MiB, name="{name}"\n' for name in labels)
+    subprocess.run(["sfdisk", "--quiet", image], text=True, input=table, check=True)
+    partition_table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))["partitiontable"]
+    partitions = {entry["name"]: entry["start"] * partition_table["sectorsize"]
+                  for entry in partition_table["partitions"]}
+    volumes = {f"system_{slot}": system_volume(directory, slot, scenario.system if slot == scenario.slot else "valid")
+               for slot in ("a", "b")}
+    cache = directory / "cache"
+    cache.mkdir()
+    if scenario.marker:
+        (cache / "ground-control").mkdir()
+        (cache / "ground-control/pending").write_text(scenario.marker + "\n")
+    volumes["cache"] = directory / "cache.ext4"
+    ext4(volumes["cache"], cache)
+    if scenario.userdata == "valid":
+        tree = directory / "userdata"
+        tree.mkdir()
+        volumes["userdata"] = directory / "userdata.ext4"
+        ext4(volumes["userdata"], tree)
+    with image.open("r+b") as drive:
+        for label, volume in volumes.items():
+            if volume.is_file():
+                drive.seek(partitions[label])
+                with volume.open("rb") as source:
+                    shutil.copyfileobj(source, drive)
+    return image
+
+
+def run(scenario, kernel, ramdisk, workspace):
+    directory = workspace / scenario.name.replace(" ", "-")
+    directory.mkdir()
+    disk = fixture_disk(directory, scenario)
+    root = "/dev/vda1" if scenario.slot == "a" else "/dev/vda2"
+    arguments = f"console=ttyAMA0 rdinit=/lab-init root={root} androidboot.slot_suffix=_{scenario.slot} quiet panic=1"
+    if scenario.explicit:
+        arguments += " ground_control.recovery=1"
+    snapshot = "off" if scenario.provision else "on"
+    command = [
+        "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72", "-m", "512",
+        "-nodefaults", "-nic", "none", "-display", "none", "-serial", "stdio", "-monitor", "none",
+        "-no-reboot", "-kernel", str(kernel), "-initrd", str(ramdisk),
+        "-drive", f"file={disk},format=raw,id=fixture,if=none,snapshot={snapshot}", "-device", "virtio-blk-device,drive=fixture",
+    ]
+    if scenario.provision:
+        boot(command, arguments + " ground_control.test_provision=cut", directory / "cut.log", "recovery provision-cut")
+        arguments += " ground_control.test_provision=resume"
+    boot(command, arguments, directory / "boot.log", scenario.expected)
+    print(f"{scenario.name} passed", flush=True)
+
+
+def boot(command, arguments, log, expected):
+    try:
+        with log.open("wb") as output:
+            result = subprocess.run([*command, "-append", arguments], stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, timeout=45)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{log.parent.name} timed out\n{log.read_text(errors='replace')[-4000:]}") from error
+    transcript = log.read_text(errors="replace")
+    outcomes = [line.removeprefix("GROUND-CONTROL-BOOT ") for line in transcript.splitlines()
+                if line.startswith("GROUND-CONTROL-BOOT ")]
+    if result.returncode != 0 or outcomes != [expected]:
+        raise RuntimeError(f"{log.parent.name} expected {expected!r}, got {outcomes!r}\n{transcript[-4000:]}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenario", action="append", choices=[scenario.name for scenario in SCENARIOS])
+    parser.add_argument("--runtime-bundle", type=Path, help="assembled Ground Control recovery userspace")
+    parser.add_argument("--release-bundle", type=Path, help="signed recovery release metadata for the provisioning fixture")
+    args = parser.parse_args()
+    if bool(args.runtime_bundle) != bool(args.release_bundle):
+        parser.error("--runtime-bundle and --release-bundle are required together")
+    if args.scenario and "provision after a process cut" in args.scenario and not args.runtime_bundle:
+        parser.error("the provisioning fixture requires an assembled runtime and signed release bundle")
+    with tempfile.TemporaryDirectory(prefix="ground-control-boot-") as work:
+        workspace = Path(work)
+        payload, runtime = workspace / "payload", workspace / "runtime"
+        payload.mkdir()
+        runtime.mkdir()
+        if args.runtime_bundle:
+            shutil.copytree(args.runtime_bundle / "root", runtime, dirs_exist_ok=True, symlinks=True)
+            shutil.copytree(args.runtime_bundle / "payload", payload, dirs_exist_ok=True, symlinks=True)
+            shutil.copyfile(Path(__file__).with_name("boot_test_provision.py"), payload / "test-provision.py")
+            for name in ("release.json", "release.sig"):
+                shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
+        executable(payload / "start", RECOVERY)
+        executable(runtime / "lab-init", PREINIT)
+        shutil.copytree("/lib/modules", runtime / "lib/modules", symlinks=True)
+        ramdisk = workspace / "test.cpio.gz"
+        build(BUSYBOX, payload, ramdisk, 128 * 1024**2, runtime)
+        kernel = workspace / "Image"
+        kernel_image(kernel)
+        for scenario in SCENARIOS:
+            if (args.scenario is None or scenario.name in args.scenario) and (not scenario.provision or args.runtime_bundle):
+                run(scenario, kernel, ramdisk, workspace)
+
+
+if __name__ == "__main__":
+    main()

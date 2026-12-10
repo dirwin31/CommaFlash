@@ -116,6 +116,29 @@ Pass the ramdisk, boot signing key and qualified load address to `ground_control
 
 Local Stable candidates with display and networking fit the observed 64 MiB comma four boot partition with roughly 1.5 MiB of space left. The ramdisk libraries loaded inside an ARM64 chroot, where a disposable file was also formatted and checked with the intended ext4 UUID. The produced descriptor and decompressed boot hash verified for all three model selections. The candidate's RSA boot signature also verified locally. The trial load address `0x86000000`, decompression memory use and display/network bring-up still need validation on actual bootloaders. [AGNOS boot-image build](https://github.com/commaai/agnos-builder/blob/master/build_kernel.sh)
 
+### ARM64 boot verification
+
+The [recovery boot check](../.github/workflows/check.yml) runs the production early init under QEMU on an ARM64 runner. It checks normal handoff from both slots, missing or corrupt userdata, a corrupt or incomplete system root, missing or symlinked mountpoints, explicit recovery, a pending format, trial boot and fallback. Early init verifies the normal root's mountpoints before moving the initramfs mounts. A system missing `/run` now opens recovery.
+
+The provisioning test uses the assembled recovery runtime and an isolated GPT disk. It terminates the worker immediately after the production ext4 formatter returns, then starts a fresh guest with the same disk. Early init enters recovery using the cache marker. The worker resumes with the recorded filesystem UUID and signed release without formatting again. The test also verifies the active system partition's SHA-256 across both boots. CI generates a temporary test key and descriptor. The guest uses synthetic partitions and a stub for release downloads. [QEMU direct Linux boot](https://www.qemu.org/docs/master/system/linuxboot.html)
+
+Run the same checks locally from the repository root.
+
+```sh
+docker build --platform linux/arm64 -t ground-control-builder -f ground_control/recovery/Dockerfile .
+docker build --platform linux/arm64 -t ground-control-boot-test -f ground_control/recovery/Dockerfile.boot-test .
+fixtures="$(mktemp -d)"
+docker run --rm --platform linux/arm64 --network none -v "$PWD:/workspace:ro" \
+  -v "$fixtures:/out" ground-control-builder python3 -m ground_control.recovery.boot_test_inputs /out
+docker run --rm --platform linux/arm64 --network none -v "$PWD:/workspace:ro" \
+  -v "$fixtures:/fixtures:ro" ground-control-boot-test \
+  --runtime-bundle /fixtures/bundle --release-bundle /fixtures/release
+```
+
+The VM uses a generic Linux kernel and shuts down cleanly after terminating the worker.
+
+### Device qualification
+
 - Boot a minimal recovery UI and worker with display, touch, Wi-Fi drivers, firmware and release trust keys available before mounting the normal root or userdata. Provide a visible startup gesture and enter recovery on a failed normal mount or an interrupted install. Automatic entry opens the UI. Formatting still requires explicit slider consent.
 - First demonstrate cold boot, Wi-Fi selection and signed release verification with userdata unavailable. Measure boot-image size against the actual partition and peak RAM during decompression. Identify where payloads and progress can survive a reformat and power loss. Gate reformat support on a demonstrated storage layout or recoverable re-download sequence independent of the volume being erased.
 - Show a distinct **Slide to reformat and install** confirmation for an unusable filesystem and allow fresh Wi-Fi entry. Reuse model checks, image verification and first-boot acceptance. Install recovery to the inactive slot, verify and boot it before updating the other slot. Preserve a bootable fallback throughout and retain the existing partition layout.
