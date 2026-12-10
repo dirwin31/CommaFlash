@@ -90,8 +90,8 @@ def collect(directory, public_key, channel, base):
     if "installer" in record:
         installer = Artifact.parse(record["installer"])
         require(installer.size <= 32 * 1024 * 1024, "Factory installer exceeds the size limit")
-        verify_installer((directory / "installer").read_bytes(), public_key, base)
         include("installer", "installer", installer)
+        verify_installer((directory / "installer").read_bytes(), public_key, base)
         pointer["installer_sha256"] = installer.sha256
     require(read_json(directory / "channel.json") == pointer, "Channel pointer differs from signed metadata")
     return Publication(release.revision, release.descriptor_sha256, releases, pointer, release.recovery)
@@ -200,9 +200,17 @@ def verify_serving(base, publication):
                     require(response.read(asset.size + 1) == asset.path.read_bytes(),
                             f"Public release metadata does not match: {asset.name}")
             else:
+                if asset.name == "installer":
+                    url = f"{base}/{publication.revision}/{publication.descriptor}/installer"
                 with opener.open(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
                     require(response.headers.get("Content-Length") == str(asset.size),
                             f"Public asset is unavailable or has the wrong size: {asset.name}")
+
+
+def verify_current_revision(channel, revision):
+    live = subprocess.check_output(["git", "ls-remote", "--exit-code", STAR_PILOT,
+                                    f"refs/heads/{channel}"], text=True, timeout=30)
+    require(live.split()[0] == revision, "Channel moved or the revision is absent upstream")
 
 
 def main():
@@ -223,9 +231,7 @@ def main():
                 "Channel activation requires upload and hardware qualification")
         if args.activate:
             qualify(bundle, read_json(args.qualification, MAX_DESCRIPTOR))
-            live = subprocess.check_output(["git", "ls-remote", "--exit-code", STAR_PILOT,
-                                            f"refs/heads/{args.channel}"], text=True, timeout=30)
-            require(live.split()[0] == bundle.revision, "Channel moved or the revision is absent upstream")
+            verify_current_revision(args.channel, bundle.revision)
         if args.upload:
             require(args.repo is not None, "Choose a GitHub release repository")
             github = Github(args.repo, args.target)
@@ -233,6 +239,7 @@ def main():
                 github.asset_release(tag, files)
             verify_serving(args.base, bundle)
             if args.activate:
+                verify_current_revision(args.channel, bundle.revision)
                 github.activate(args.channel, bundle.pointer)
         print(json.dumps(bundle.pointer, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
