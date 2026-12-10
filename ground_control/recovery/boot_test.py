@@ -117,6 +117,8 @@ SCENARIOS = (
     Scenario("provision after completing an image download", "recovery provision-cache-resumed",
              userdata="corrupt", provision="cache"),
     Scenario("install and confirm trial boot", "install trial-complete", userdata="corrupt", provision="install"),
+    Scenario("resume an interrupted inactive-slot write", "install trial-complete",
+             userdata="corrupt", provision="install-write-cut"),
 )
 
 
@@ -174,10 +176,11 @@ def system_volume(directory, slot, state):
 
 def fixture_disk(directory, scenario):
     image = directory / "disk.raw"
+    install_test = scenario.provision in ("install", "install-write-cut")
     labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata", "cache")
     large_userdata = scenario.provision in ("download", "kill", "checkout", "archive", "cache")
     sizes = (8, 8, 256 if large_userdata else 8, 8)
-    if scenario.provision == "install":
+    if install_test:
         labels += tuple(f"{name}_{slot}" for slot in ("a", "b") for name in PARTITIONS if name != "system") + ("persist",)
         sizes = (8, 96, 384, 8) + (8,) * (len(labels) - 4)
     with image.open("wb") as drive:
@@ -201,7 +204,7 @@ def fixture_disk(directory, scenario):
         tree.mkdir()
         volumes["userdata"] = directory / "userdata.ext4"
         ext4(volumes["userdata"], tree)
-    elif scenario.provision == "install":
+    elif install_test:
         tree = directory / "userdata"
         for name in ("media/old-recording", ".ssh/authorized_keys", "etc/NetworkManager/system-connections/old.nmconnection"):
             old = tree / name
@@ -214,7 +217,7 @@ def fixture_disk(directory, scenario):
             userdata.seek(1024 + 0x38)
             userdata.write(bytes(2))
     with image.open("r+b") as drive:
-        if scenario.provision == "install":
+        if install_test:
             drive.seek(partitions["persist"])
             drive.write(b"fixture device identity\n")
         for label, volume in volumes.items():
@@ -243,9 +246,13 @@ def run(scenario, kernel, ramdisk, workspace):
         "-no-reboot", "-kernel", str(kernel), "-initrd", str(ramdisk),
         "-drive", f"file={disk},format=raw,id=fixture,if=none,snapshot={snapshot}", "-device", "virtio-blk-device,drive=fixture",
     ]
-    if scenario.provision == "install":
-        boot(command, arguments + " ground_control.test_install=1", directory / "install.log",
-             "install ready-for-trial", timeout=90)
+    install_test = scenario.provision in ("install", "install-write-cut")
+    if install_test:
+        arguments += " ground_control.test_install=1"
+        if scenario.provision == "install-write-cut":
+            boot(command, arguments + " ground_control.test_write_cut=1", directory / "write-cut.log",
+                 "install write-interrupted", timeout=90)
+        boot(command, arguments, directory / "install.log", "install ready-for-trial", timeout=90)
         arguments = f"{common} root=/dev/vda2 androidboot.slot_suffix=_b ground_control.test_install=1"
     elif scenario.provision:
         cut, resume = {
@@ -258,7 +265,7 @@ def run(scenario, kernel, ramdisk, workspace):
         }[scenario.provision]
         boot(command, f"{arguments} ground_control.test_provision={cut}", directory / "cut.log", f"recovery provision-{cut}")
         arguments += f" ground_control.test_provision={resume}"
-    boot(command, arguments, directory / "boot.log", scenario.expected, timeout=90 if scenario.provision == "install" else 45)
+    boot(command, arguments, directory / "boot.log", scenario.expected, timeout=90 if install_test else 45)
     print(f"{scenario.name} passed", flush=True)
 
 
@@ -288,7 +295,8 @@ def main():
     has_https = https_fixture is not None and https_fixture.is_dir()
     has_install = has_https and (args.release_bundle / "install-release.json").is_file()
     available = {"": True, "format": args.runtime_bundle is not None, "download": has_https,
-                 "kill": has_https, "checkout": has_https, "archive": has_https, "cache": has_https, "install": has_install}
+                 "kill": has_https, "checkout": has_https, "archive": has_https, "cache": has_https,
+                 "install": has_install, "install-write-cut": has_install}
     scenarios = []
     for scenario in SCENARIOS:
         if args.scenario is not None and scenario.name not in args.scenario:

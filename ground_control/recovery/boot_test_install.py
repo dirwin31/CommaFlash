@@ -2,18 +2,20 @@
 
 import hashlib
 import json
+import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from ground_control import install, partitions, slots, trial
+from ground_control import install, partitions, slots, trial, wifi
 from ground_control.install import InstallFiles, private_stage, trusted_file
 from ground_control.recovery import install as recovery_install
 from ground_control.recovery.install import Cancellation, RecoveryInstaller, profile_for
 from ground_control.recovery.provision import PinnedRelease
 from ground_control.recovery.storage import RUNTIME, recoverable_cache
-from ground_control.release import MAX_DESCRIPTOR, PARTITIONS, atomic_file
+from ground_control.release import CHUNK, MAX_DESCRIPTOR, PARTITIONS, atomic_file
 from ground_control.transaction import Phase, Transaction
 from ground_control.trial import verify_trial_support
 
@@ -102,8 +104,8 @@ def protected_digests():
     return digests
 
 
-def verify_written(release, *, system_mounted=False):
-    for image in release.images:
+def verify_written(images, *, system_mounted=False):
+    for image in images:
         target = partitions.partition_named(f"{image.name}_b")
         if system_mounted and image.name == "system":
             if Path("/").stat().st_dev != target.device:
@@ -123,25 +125,24 @@ def verify_written(release, *, system_mounted=False):
             raise RuntimeError(f"Virtual target {image.name} has the wrong contents")
 
 
-def install_from_recovery():
-    if fixture_slot() != "a":
-        raise RuntimeError("The recovery install must start in slot A")
-    cache_root = RUNTIME / "cache"
-    controller = configure_platform(cache_root)
-    pinned = PinnedRelease.verify((ROOT / "fixture-install-release.json").read_bytes(),
-                                  (ROOT / "fixture-install-release.sig").read_bytes(), ROOT / "release.pub.pem",
-                                  "stable", MODEL)
-    before = protected_digests()
+def fixture_release():
+    return PinnedRelease.verify((ROOT / "fixture-install-release.json").read_bytes(),
+                                (ROOT / "fixture-install-release.sig").read_bytes(), ROOT / "release.pub.pem",
+                                "stable", MODEL)
+
+
+def reviewed_install(pinned):
     worker = RecoveryInstaller(MODEL)
     review = worker.review(pinned)
     if not review.reformat or review.target != "b":
         raise RuntimeError("The virtual recovery install did not require reformat into slot B")
-    profile = profile_for(b"Fixture Wi-Fi", None)
-    with serve_assets(()) as requested:
-        outcome = worker.run(pinned, review, profile, lambda *_: None, Cancellation())
-    if not requested or outcome != "reboot" or protected_digests() != before:
+    return worker, review
+
+
+def verify_ready_for_trial(controller, pinned, before, profile, outcome):
+    if outcome != "reboot" or protected_digests() != before:
         raise RuntimeError("Recovery did not reach its trial boundary with the active slot intact")
-    verify_written(pinned.release)
+    verify_written(pinned.release.images)
     stage = private_stage(DATA)
     journal = Transaction(stage, pinned.release, None).load()
     if journal.phase != Phase.TRIAL or journal.target != "b":
@@ -157,6 +158,117 @@ def install_from_recovery():
             raise RuntimeError("Recovery did not schedule the verified slot")
         atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
     print("GROUND-CONTROL-BOOT install ready-for-trial", flush=True)
+
+
+def install_from_recovery(*, cut_during_write=False):
+    if fixture_slot() != "a":
+        raise RuntimeError("The recovery install must start in slot A")
+    controller = configure_platform(RUNTIME / "cache")
+    pinned = fixture_release()
+    before = protected_digests()
+    worker, review = reviewed_install(pinned)
+    profile = profile_for(b"Fixture Wi-Fi", None)
+    if cut_during_write:
+        install_write_cut()
+        worker.run(pinned, review, profile, lambda *_: None, Cancellation())
+        raise RuntimeError("The fixture did not reach the interrupted write")
+    with serve_assets(()) as requested:
+        outcome = worker.run(pinned, review, profile, lambda *_: None, Cancellation())
+    if not requested:
+        raise RuntimeError("The first boot did not download its signed release")
+    verify_ready_for_trial(controller, pinned, before, profile, outcome)
+
+
+def install_write_cut():
+    fixture_interlock()
+    target = partitions.partition_named("xbl_config_b")
+
+    class InterruptedBlockWriter:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def fdopen(self, descriptor, mode, *args, **kwargs):
+            stream = os.fdopen(descriptor, mode, *args, **kwargs)
+            if mode != "wb" or os.fstat(descriptor).st_rdev != target.device:
+                return stream
+            write = stream.write
+
+            def interrupt(block):
+                if len(block) != CHUNK or write(block) != CHUNK:
+                    raise RuntimeError("The virtual interrupted write did not transfer its first chunk")
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            stream.write = interrupt
+            return stream
+
+    partitions.os = InterruptedBlockWriter()
+
+
+def interrupt_and_check_install():
+    pinned = fixture_release()
+    before = protected_digests()
+    with serve_assets(()) as requested:
+        worker = subprocess.run([sys.executable, __file__, "userdata-unavailable", "--write-worker"], timeout=80)
+    if not requested or worker.returncode != -signal.SIGKILL or protected_digests() != before:
+        raise RuntimeError("The worker did not stop mid-write with the original partitions intact")
+    stage = private_stage(DATA)
+    transaction = Transaction(stage, pinned.release, None)
+    journal = transaction.load()
+    if journal.phase != Phase.WRITE or journal.original != "a" or journal.target != "b":
+        raise RuntimeError("The interrupted write did not retain its original install journal")
+    first, partial = pinned.release.images[:2]
+    verify_written((first,))
+    partial_device = partitions.partition_named(f"{partial.name}_b").path
+    with (stage / partial.name).open("rb") as verified, partial_device.open("rb") as actual:
+        prefix = verified.read(CHUNK)
+        if (len(prefix) != CHUNK or actual.read(CHUNK) != prefix
+                or actual.read(partial.raw_size - CHUNK) != bytes(partial.raw_size - CHUNK)):
+            raise RuntimeError("The virtual target did not retain exactly one written chunk")
+    cache_root = RUNTIME / "cache"
+    if not cache_root.is_mount() or cache_root.stat().st_dev != partitions.partition_named("cache").device:
+        raise RuntimeError("The interrupted worker left an unexpected cache mount")
+    cache = cache_root / "ground-control"
+    controller = FixtureSlotController(cache_root)
+    if ((cache / "pending").read_bytes() != b"prepare\n" or controller.selected() != "a"
+            or controller.read_flags()[0]["b"] != slots.UNBOOTABLE):
+        raise RuntimeError("The partially written slot became selectable")
+    atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
+    print("GROUND-CONTROL-BOOT install write-interrupted", flush=True)
+
+
+def resume_interrupted_install():
+    if fixture_slot() != "a":
+        raise RuntimeError("The original slot must resume an interrupted write")
+    controller = configure_platform(RUNTIME / "cache")
+    with recoverable_cache(readonly=True) as cache:
+        pinned = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", "stable", MODEL)
+        before = json.loads((cache / "fixture-protected").read_bytes())
+    if pinned != fixture_release() or protected_digests() != before:
+        raise RuntimeError("The original partitions or signed release changed before recovery")
+    worker, review = reviewed_install(pinned)
+    if not review.resumed:
+        raise RuntimeError("Recovery did not recognize the interrupted install")
+    writes = []
+
+    def capture_progress(message, *_):
+        if message.startswith("Writing "):
+            writes.append(message.removeprefix("Writing "))
+
+    # Read the saved profile after mounting the proven formatted filesystem.
+    with recoverable_cache(readonly=True) as cache:
+        storage = recovery_install.RecoveryStorage(MODEL, fixture_interlock, cache)
+        plan = recovery_install.RecoveryPreparation(cache, storage, None).load()
+    stage = private_stage(storage.mount(plan.filesystem))
+    journal = Transaction(stage, pinned.release, None).load()
+    profile = trusted_file(stage / "wifi.nmconnection", wifi.MAX_KEYFILE)
+    outcome = worker.run(pinned, review, profile, capture_progress, Cancellation())
+    if writes != [image.name for image in pinned.release.images[1:]]:
+        raise RuntimeError(f"Recovery did not preserve the verified first partition ({writes})")
+    if Transaction(stage, pinned.release, None).load().transaction_id != journal.transaction_id:
+        raise RuntimeError("Recovery replaced the interrupted install")
+    verify_ready_for_trial(controller, pinned, before, profile, outcome)
 
 
 def finish_trial():
@@ -185,14 +297,21 @@ def finish_trial():
     if not controller.read_flags()[0]["b"] & slots.SUCCESS or protected_digests() != before:
         raise RuntimeError("The trial did not confirm slot B with protected partitions intact")
     verify_trial_support(files.checkout, pinned.release)
-    verify_written(pinned.release, system_mounted=True)
+    verify_written(pinned.release.images, system_mounted=True)
     print("GROUND-CONTROL-BOOT install trial-complete", flush=True)
 
 
 if __name__ == "__main__":
     fixture_interlock()
-    if sys.argv[1:] == ["userdata-unavailable"]:
-        install_from_recovery()
+    if sys.argv[1:] == ["userdata-unavailable", "--write-worker"]:
+        install_from_recovery(cut_during_write=True)
+    elif sys.argv[1:] == ["userdata-unavailable"]:
+        if "ground_control.test_write_cut=1" in Path("/proc/cmdline").read_text().split():
+            interrupt_and_check_install()
+        else:
+            install_from_recovery()
+    elif sys.argv[1:] == ["interrupted-install"]:
+        resume_interrupted_install()
     elif sys.argv[1:] == ["trial"]:
         finish_trial()
     else:

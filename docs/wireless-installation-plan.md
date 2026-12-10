@@ -132,6 +132,8 @@ Two more tests interrupt the worker immediately before and after expanding a dow
 
 The full install scenario starts with corrupt userdata and seeded old files on a disposable virtio GPT disk. Recovery reformats it and writes and reads back all seven signed images in slot B. It restores one Wi-Fi profile and verifies that the original slot and the protected partition retain their hashes. The next guest boot switches to the written system filesystem. The resume worker confirms the trial after a credential-checked signal from a fixture checkout process, then returns to the normal launcher. The test simulates the hardware admission check and UFS slot controller. The bench run still qualifies the Qualcomm boot chain, live admission signals, and the actual StarPilot UI. [QEMU ARM virtual machine](https://www.qemu.org/docs/master/system/arm/virt.html) · [Linux Unix-domain socket credentials](https://man7.org/linux/man-pages/man7/unix.7.html)
 
+The interrupted-write variant kills the worker after it syncs the first chunk of the second partition. It checks that slot A remains selected, slot B stays disabled, and the original journal survives. A fresh guest resumes the same signed install with its staged files and no HTTPS server. It skips the already verified first partition, rewrites the partial partition from the beginning, and then boots slot B and confirms the trial.
+
 Run the same checks locally from the repository root.
 
 ```sh
