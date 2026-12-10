@@ -1,0 +1,40 @@
+#!/bin/busybox sh
+# Early entry before the normal root or userdata is required.
+set -eu
+PATH=/bin
+export PATH
+
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=0755 tmpfs /run
+
+root=
+recovery=
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    root=/dev/sda6|root=/dev/sda7) root="${arg#root=}" ;;
+    ground_control.recovery=1) recovery=requested ;;
+  esac
+done
+
+if [ -z "$recovery" ] && [ -n "$root" ]; then
+  for attempt in $(seq 1 15); do
+    if [ -b "$root" ]; then break; fi
+    sleep 1
+  done
+  if mount -t ext4 -o ro "$root" /newroot; then
+    # Require a normal root capable of running init. Leave filesystem recovery
+    # and the reformat decision to the recovery userspace.
+    if chroot /newroot /bin/sh -c 'test -x /sbin/init'; then
+      for mountpoint in dev proc sys run; do
+        mount --move "/$mountpoint" "/newroot/$mountpoint"
+      done
+      exec switch_root /newroot /sbin/init
+    fi
+    umount /newroot
+  fi
+fi
+
+exec /recovery/start "${recovery:-normal-root-unavailable}"

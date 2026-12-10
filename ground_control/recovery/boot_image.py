@@ -1,0 +1,73 @@
+"""Build a local recovery candidate from an AGNOS boot image v0."""
+
+import argparse
+import hashlib
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+from ground_control.release import atomic_file, require
+
+HEADER = struct.Struct("<8s10I")
+ID_OFFSET = 576
+SIGNATURE_BYTES = 2048
+
+
+def align(size, page_size):
+    return (size + page_size - 1) // page_size * page_size
+
+
+def build(base, expected_sha256, ramdisk, address, signing_key, output, partition_bytes):
+    require(0 < partition_bytes <= 128 * 1024**2, "Invalid boot partition budget")
+    require(base.stat().st_size <= partition_bytes and 0 < ramdisk.stat().st_size <= partition_bytes,
+            "Inputs exceed boot partition budget")
+    original = base.read_bytes()
+    require(hashlib.sha256(original).hexdigest() == expected_sha256, "Unexpected base boot image digest")
+    (magic, kernel_size, kernel_addr, ramdisk_size, _, second_size, _, tags_addr,
+     page_size, version, _) = HEADER.unpack_from(original)
+    require(magic == b"ANDROID!" and version == 0 and page_size == 4096 and kernel_size > 0
+            and ramdisk_size == second_size == 0, "Expected AGNOS boot v0 with an empty ramdisk")
+    kernel_end = page_size + align(kernel_size, page_size)
+    require(len(original) == kernel_end + SIGNATURE_BYTES, "Unexpected AGNOS boot image length")
+    payload = ramdisk.read_bytes()
+    require(payload.startswith(b"\x1f\x8b"), "Expected a gzip compressed initramfs")
+    require(address % page_size == 0 and kernel_addr + kernel_size <= address
+            and tags_addr < address and address + len(payload) <= 2**32, "Invalid ramdisk load address")
+    require(kernel_end + align(len(payload), page_size) + SIGNATURE_BYTES <= partition_bytes,
+            "Recovery image exceeds boot partition size")
+
+    header = bytearray(original[:page_size])
+    struct.pack_into("<II", header, 16, len(payload), address)
+    kernel = original[page_size:page_size + kernel_size]
+    image_id = hashlib.sha1()
+    for component in (kernel, payload, b""):
+        image_id.update(component)
+        image_id.update(struct.pack("<I", len(component)))
+    header[ID_OFFSET:ID_OFFSET + 32] = image_id.digest().ljust(32, b"\0")
+    padding = b"\0" * (align(len(payload), page_size) - len(payload))
+    unsigned = bytes(header) + original[page_size:kernel_end] + payload + padding
+
+    with tempfile.TemporaryDirectory() as work:
+        digest_path = Path(work, "boot.sha256")
+        digest_path.write_bytes(hashlib.sha256(unsigned).digest())
+        signature = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-in", digest_path, "-inkey", signing_key,
+             "-pkeyopt", "digest:sha256", "-pkeyopt", "rsa_padding_mode:pkcs1"],
+        )
+        require(0 < len(signature) <= SIGNATURE_BYTES, "Invalid AGNOS boot signature size")
+    atomic_file(output, lambda target: target.write(unsigned + signature.ljust(SIGNATURE_BYTES, b"\0")))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("base", type=Path)
+    parser.add_argument("ramdisk", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--base-sha256", required=True)
+    parser.add_argument("--ramdisk-address", type=lambda value: int(value, 0), required=True)
+    parser.add_argument("--boot-signing-key", required=True, type=Path)
+    parser.add_argument("--partition-bytes", type=int, required=True)
+    arguments = parser.parse_args()
+    build(arguments.base, arguments.base_sha256, arguments.ramdisk, arguments.ramdisk_address,
+          arguments.boot_signing_key, arguments.output, arguments.partition_bytes)

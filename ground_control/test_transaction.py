@@ -1,0 +1,150 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from .release import PARTITIONS, Image, Release
+from .transaction import BootState, Phase, Transaction
+
+
+class PowerCut(Exception):
+    pass
+
+
+class FixturePlatform:
+    def __init__(self, root, cut=None):
+        self.root = root
+        self.cut = cut
+        self.boot = BootState("a", "a", "boot-1")
+        self.ready = False
+        self.launches = 0
+        self.cleanups = 0
+        self.userdata = root / "userdata"
+        self.userdata.mkdir()
+        (self.userdata / "old").write_bytes(b"old")
+        for name in PARTITIONS:
+            (root / f"{name}_a").write_bytes(b"original OS")
+
+    def interrupt(self, point):
+        if self.cut == point:
+            self.cut = None
+            raise PowerCut(point)
+
+    def model(self):
+        return "comma mici"
+
+    def filesystem_id(self):
+        return "disk-id"
+
+    def boot_state(self):
+        return self.boot
+
+    def preflight(self, release, journal):
+        assert journal.target == "b"
+
+    def make_unbootable(self, target):
+        assert target == "b"
+        self.interrupt("disable")
+
+    def image_matches(self, slot, image):
+        path = self.root / f"{image.name}_{slot}"
+        return path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == image.raw_sha256
+
+    def write_image(self, slot, image):
+        path = self.root / f"{image.name}_{slot}"
+        path.write_bytes(image.name.encode()[:1])
+        self.interrupt("partial-write")
+        path.write_bytes(image.name.encode())
+        self.interrupt("full-write")
+
+    def clean(self):
+        self.cleanups += 1
+        (self.userdata / "old").unlink(missing_ok=True)
+        self.interrupt("cleanup")
+
+    def install_checkout(self, release):
+        (self.userdata / "openpilot").write_text(release.revision)
+        self.interrupt("promotion")
+
+    def select(self, target):
+        self.boot = replace(self.boot, selected=target)
+        self.interrupt("selection")
+
+    def launch_trial(self, release):
+        self.launches += 1
+        self.interrupt("launch")
+
+    def healthy(self, release):
+        return self.ready
+
+    def mark_successful(self, target):
+        assert self.ready and target == "b"
+        (self.root / "success").touch()
+        self.interrupt("success")
+
+    def finish(self):
+        self.interrupt("finish")
+
+
+def fixture_release():
+    images = tuple(Image(name, None, False, "", len(name), hashlib.sha256(name.encode()).hexdigest())
+                   for name in PARTITIONS)
+    return Release("a" * 64, "stable", "b" * 40, "1.2", None, 0, 0, images)
+
+
+class TransactionTests(unittest.TestCase):
+    def test_power_cuts_and_resume(self):
+        for cut in ("disable", "partial-write", "full-write", "cleanup", "promotion", "selection", "launch",
+                    "success", "finish"):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                platform = FixturePlatform(root, cut)
+                release = fixture_release()
+                worker = Transaction(root, release, platform)
+                calls = [0]
+
+                def run(**kwargs):
+                    try:
+                        return worker.run(**kwargs)
+                    except PowerCut:
+                        calls[0] += 1
+                        return worker.run()
+
+                consent = (release.descriptor_sha256, platform.model(), platform.filesystem_id())
+                self.assertEqual(run(consent=consent), "reboot")
+                self.assertEqual(platform.boot_state().selected, "b")
+                self.assertEqual(run(), "reboot")
+                platform.boot = BootState("b", "b", "boot-2")
+                self.assertEqual(run(), "waiting-for-health")
+                self.assertFalse((root / "success").exists())
+                platform.ready = True
+                self.assertEqual(run(), "complete")
+                self.assertEqual(run(), "complete")
+                self.assertEqual(calls[0], 1)
+                self.assertTrue((root / "success").exists())
+                self.assertEqual(worker.load().phase, Phase.DONE)
+                self.assertEqual((platform.userdata / "openpilot").read_text(), release.revision)
+                self.assertFalse((platform.userdata / "old").exists())
+                for name in PARTITIONS:
+                    self.assertEqual((root / f"{name}_a").read_bytes(), b"original OS")
+
+    def test_fallback_and_invalid_journal_hold_for_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            platform = FixturePlatform(root)
+            release = fixture_release()
+            worker = Transaction(root, release, platform)
+            with self.assertRaisesRegex(ValueError, "Consent"):
+                worker.run(consent=("wrong", platform.model(), platform.filesystem_id()))
+            self.assertFalse(worker.path.exists())
+            worker.run(consent=(release.descriptor_sha256, platform.model(), platform.filesystem_id()))
+            platform.boot = BootState("a", "a", "boot-2")
+            with self.assertRaisesRegex(ValueError, "Recovery required"):
+                worker.run()
+            self.assertEqual(worker.load().phase, Phase.TRIAL)
+            worker.path.write_text(json.dumps({"phase": "unrecognized"}))
+            with self.assertRaises(ValueError):
+                worker.run()
+            self.assertEqual(platform.launches, 0)
