@@ -2,7 +2,7 @@
 
 ## Where work stands
 
-The work is on `ground-control-wireless` in the main CommaFlash checkout at `/Volumes/Apps_and_Things/Github Projects/CommaFlash`. The latest fixes and test additions are local commits. The owner's public companion branches carry earlier trial and Settings patches without the installer binary, so the Settings button stays hidden. The current companion checkouts and both signed candidates are in `.work/full-branch-audit/`. The CommaFlash fork lists zero GitHub Actions workflows. The verification below ran locally in Docker.
+The work is on `ground-control-wireless` in the main CommaFlash checkout at `/Volumes/Apps_and_Things/Github Projects/CommaFlash`. The latest fixes and test additions are local commits. The owner's public companion branches carry earlier trial and Settings patches without the installer binary, so the Settings button stays hidden. The signed candidates are in `.work/full-branch-audit/resume-screen-final/`. Their local companion checkouts are in `.work/full-branch-audit/resume-screen/`. The CommaFlash fork lists zero GitHub Actions workflows. The verification below ran locally in Docker.
 
 The software that can be finished without hardware or StarPilot maintainers has moved forward. **Ground Control cannot install anything yet**: no release is published where a device can find it, the companion patches are not in StarPilot's official branches, and no hardware test has run. What can be tried on a device today is the screen preview.
 
@@ -91,27 +91,27 @@ Also unverified on hardware: UFS slot changes from recovery, a clean checkout on
 
 | Area | Evidence |
 | --- | --- |
-| Automated tests | 33 Bun tests, both web builds, and 81 Python tests pass with the ARM64 builder's display headers. |
-| AGNOS 20.8.3 | From the complete AGNOS Docker image, the installer, preview and resume worker load their screen library and fonts. The factory ELF runs from `/tmp/installer` as `comma`, elevates through stock `sudo`, and reaches argument parsing. The copied Wi-Fi stack runs `wifi.sh` and starts all four daemons. Stock NetworkManager accepts profiles for open and WPA2 Personal networks. |
-| Recovery size | The rebuilt ramdisk is 20,749,042 bytes. The signed boot image is 66,447,360 bytes and fits within the comma four's 67,108,864-byte boot partitions. The ramdisk fits the bootloader's 22,020,096-byte ceiling. |
+| Automated tests | 33 Bun tests, both web builds, and 82 Python tests pass with the ARM64 builder's display headers. |
+| AGNOS 20.8.3 | From the complete AGNOS Docker image, the installer, preview and both resume workers load their screen library and fonts. The factory ELF runs from `/tmp/installer` as `comma`, elevates through stock `sudo`, and reaches argument parsing. The copied Wi-Fi stack runs `wifi.sh` and starts all four daemons. Stock NetworkManager accepts profiles for open and WPA2 Personal networks. |
+| Recovery size | The rebuilt ramdisk is 20,762,230 bytes. The signed boot image is 66,459,648 bytes and fits within the comma four's 67,108,864-byte boot partitions. The ramdisk fits the bootloader's 22,020,096-byte ceiling. |
 | Settings lifecycle | All 20 checks pass with the Ubuntu lab and with the complete AGNOS 20.8.3 image using its stock systemd, sudo policy, and service definitions. |
-| Recovery and trial boot | All 40 QEMU scenarios passed across the combined run and focused reruns. The latest case cuts after the trial marker is written and confirms that recovery asks for USB while preserving both slots and the journal. The pinned slot tool passed both slot directions, both sector sizes, and an interrupted UFS activation. QEMU uses a generic kernel, virtual slot state, and a fixture UI acknowledgment. |
-| Companion patches | Both patched checkouts pass Python parsing and `bash -n` on the launcher. The patched frame callback and the updater and Panda gates passed with a simulated UI state. The pinned upstream revisions are Stable `8809f9fdffc48efffd4d386127d96e86489adcb0` and Testing `094fdf7a0e60d2d465a7f4790f01a1bf4ea570f6`. Testing advanced during the audit. |
+| Recovery and trial boot | All 40 QEMU scenarios passed in one run with the updated recovery worker. The install scenarios verify the staged screen files, and the cut after the trial marker confirms that recovery asks for USB while preserving both slots and the journal. The pinned slot tool passed both slot directions, both sector sizes, and an interrupted UFS activation. QEMU uses a generic kernel, virtual slot state, and a fixture UI acknowledgment. |
+| Companion patches | Both patched checkouts pass Python parsing and `bash -n` on the launcher. The patched frame callback and the updater and Panda gates passed with a simulated UI state. The pinned upstream revisions are Stable `8809f9fdffc48efffd4d386127d96e86489adcb0` and Testing `63205196e109075e67edb364f564a541c7cec9f2`. |
 | Release packaging | Both candidates passed offline checkout reconstruction, matching Factory and Settings installer bytes, and verified AGNOS boot signatures and bundled recovery tools. The Pages route handler served the exact signed ELF with a simulated upstream. Production staging code resolved both signed candidates over isolated HTTPS, downloaded the declared AGNOS payloads, reconstructed the checkout, and verified every raw image hash for Stable on comma four and Testing on comma 3. |
 | Owner's comma four | Read-only probes verified layout, filesystem types, AGNOS identifiers, the shipped `abctl` hash, `fts_ts` and its `input2` tap counter. StarPilot and `magic.service` were active. |
 
 ### Local candidates and evidence
 
-The latest packaged candidates are in `.work/full-branch-audit/{stable,testing}/`. The `.work` directory is ignored and local to this workstation. These candidates use the local release key and the reserved endpoint `https://flash.example.org/ground-control`. A reachable, isolated bench endpoint and its trusted key are needed before a device can install over Wi-Fi.
+The latest packaged candidates are in `.work/full-branch-audit/resume-screen-final/{stable,testing}/`. The `.work` directory is ignored and local to this workstation. These candidates use the local release key and the reserved endpoint `https://flash.example.org/ground-control`. A reachable, isolated bench endpoint and its trusted key are needed before a device can install over Wi-Fi.
 
 | Channel | Local StarPilot revision | Signed descriptor SHA-256 |
 | --- | --- | --- |
-| Stable | `d10486bc59733bc577148201aecfd83cd1d27b2a` | `64397df688c941f1cc53d04da897c52dd3af003af22b575f1978926358ea494b` |
-| Testing | `7a24de1dacb503df021c98623ff0b83f7526ee85` | `86d012e23157e8e98972edbd539a5fb97812c35bfffe54d22328976d0a1f72a9` |
+| Stable | `722b8548903faaf587fe6b86d88921779201fadc` | `749188d9d075ec73a36b5552008deb048d53d77ddd41860cb9a4547c5e518a92` |
+| Testing | `a825cf88104017266f121fe13fa6ef7268a1260e` | `d5bf108f7d19563e6de9fc365e7c9579a93cd8845d37a40634743f36da34e330` |
 
 - `qualification-{stable,testing}.json` are pending hardware reports. The local qualification check rejects both while those fields are pending.
-- `live-layout-{stable,testing}.json` matches each candidate to the fresh read-only layout capture in `device-layout.tsv`. The device remains on its existing installation.
-- `qemu-final.log`, `qemu-final-recheck.log`, `activation-marker-qemu.log`, `settings-stock-agnos.log`, and `full-stock-networkmanager.log` record the environment and scenario results. `verify-{stable,testing}.log`, `candidate-routes.log`, `staging-candidates.log`, `device-probe.txt`, and `device-firmware-touch.txt` record the candidate, delivery, and device checks.
+- `layout-{stable,testing}.json` matches each candidate to the earlier read-only `device-layout.tsv` in `.work/full-branch-audit/`. The device remains on its existing installation.
+- In `resume-screen-final/`, `qemu.log`, `python.log`, `stock-screen.log`, and `settings-stock.log` record the latest test runs. `verify-{stable,testing}.log`, `bench-https.log`, and `bench-factory.log` record signed-candidate and delivery checks. Earlier read-only device captures and additional environment checks remain in `.work/full-branch-audit/`.
 
 ## Still to do
 
@@ -137,7 +137,7 @@ Nothing below has run on a comma. In order:
 
 **Known gaps in the code**
 
-- Recovery's copy of the resume worker has no screen, because the boot partition is nearly full. After an install started from recovery, a failed first boot only prints to the console.
+- Recovery now stages a screen-capable resume worker on userdata. Check the display handover and failure screen on a sacrificial unit after a recovery-started install.
 - The recovery bootloaders, Wi-Fi modem initialization, display, and power cuts still need hardware qualification. The owner’s comma four read-only probe gives evidence for layout and compatibility with AGNOS 20.8.3.
 
 **On the owner's Mac, not pushed**
@@ -165,7 +165,7 @@ python3 -B -m ground_control.integration.check_agnos_wifi .work/staged-stable/sy
 For the current local candidates, use the reserved build endpoint and the local public key.
 
 ```sh
-candidate=.work/full-branch-audit
+candidate=.work/full-branch-audit/resume-screen-final
 for channel in stable testing; do
   python3 -m ground_control.deploy "$candidate/$channel" --channel "$channel" \
     --public-key .work/signing/local.pub.pem --base https://flash.example.org/ground-control \
@@ -184,7 +184,7 @@ audit=.work/full-branch-audit
 python3 -B -m ground_control.integration.agnos_docker "$audit/current-stage/stable/system" \
   --tag ground-control-agnos-stock:20.8.3 --sha256 "$(cat "$audit/agnos-full-image.sha256")"
 python3 -B ground_control/integration/check_settings_handoff.py \
-  --image ground-control-agnos-stock:20.8.3 --stock-installer "$audit/installer"
+  --image ground-control-agnos-stock:20.8.3 --stock-installer "$audit/resume-screen-final/installer"
 ```
 
 ### Isolated bench HTTPS site
@@ -192,7 +192,7 @@ python3 -B ground_control/integration/check_settings_handoff.py \
 Build the candidates with the bench site's `/ground-control` HTTPS release endpoint and bench release signing key. The hostname and certificate chain must work with the AGNOS trust store. The export writes the verified artifacts, both channel pointers, and the Stable factory installer into a new local document root. It checks that each checkout contains the corresponding installer and that each recovery image contains the expected boot signature, slot tool, and release configuration. The export uses no production publishing credentials.
 
 ```sh
-audit=.work/full-branch-audit
+audit=.work/full-branch-audit/resume-screen-final
 python3 -B -m ground_control.bench_export "$audit/bench-site" \
   --stable "$audit/stable" --testing "$audit/testing" \
   --public-key .work/signing/local.pub.pem --base https://flash.example.org/ground-control
