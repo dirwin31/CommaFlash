@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ground_control.release import require
 from ground_control.recovery import art
-from ground_control.recovery.assets import FONTS
+from ground_control.recovery.assets import FONTS, LIBRARIES
 
 BACKLIGHT = Path("/sys/class/backlight/panel0-backlight")
 INPUTS = Path("/sys/class/input")
@@ -84,12 +84,20 @@ def bind(lib):
     return lib
 
 
+def load_screen(root):
+    """Load screen.so, after any libraries the package carries for it."""
+    for name in LIBRARIES:
+        if (root / name).exists():
+            ctypes.CDLL(str(root / name), mode=ctypes.RTLD_GLOBAL)
+    return bind(ctypes.CDLL(str(root / "screen.so")))
+
+
 class Display:
     def __init__(self, root, use_agnos_display=False):
         self.root = root
         self.images = {}
         self.display_connection = None
-        self.lib = bind(ctypes.CDLL(str(root / "screen.so")))
+        self.lib = load_screen(root)
         touchscreen = find_touchscreen()
         require(touchscreen is not None, "The touchscreen was not detected")
         self.display_connection, card = borrow_drm_card() if use_agnos_display else (None, -1)

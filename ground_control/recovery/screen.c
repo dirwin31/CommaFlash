@@ -177,10 +177,14 @@ static int open_objects(const char *card_path, int borrowed_card) {
   return -1;
 }
 
+static int start_freetype(void) {
+  return freetype || !FT_Init_FreeType(&freetype) ? 0 : -1;
+}
+
 int gc_open(const char *card_path, const char *input_path, int borrowed_card) {
   card = borrowed_card >= 0 ? fcntl(borrowed_card, F_DUPFD_CLOEXEC, 0) : open(card_path, O_RDWR | O_CLOEXEC);
   if (card < 0 || find_panel() < 0) return -1;
-  if (FT_Init_FreeType(&freetype)) return -2;
+  if (start_freetype()) return -2;
   touch = open(input_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (touch < 0 || ioctl(touch, EVIOCGABS(ABS_MT_POSITION_X), &x_axis) < 0 ||
       ioctl(touch, EVIOCGABS(ABS_MT_POSITION_Y), &y_axis) < 0 ||
@@ -204,7 +208,7 @@ int gc_open(const char *card_path, const char *input_path, int borrowed_card) {
 }
 
 int gc_font(int index, const char *path) {
-  if (index < 0 || index >= FONTS || fonts[index]) return -1;
+  if (index < 0 || index >= FONTS || fonts[index] || start_freetype()) return -1;
   return FT_New_Face(freetype, path, 0, &fonts[index]) ? -1 : 0;
 }
 

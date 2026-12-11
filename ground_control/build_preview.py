@@ -27,7 +27,7 @@ def build(output):
             shutil.copyfile(ROOT / "recovery" / name, modules / name)
         assets = package / "assets"
         assets.mkdir()
-        build_display(assets)
+        build_display(assets, for_agnos=True)
         payload = work / "preview.pyz"
         zipapp.create_archive(work / "app", payload, main="ground_control.recovery.preview:main", compressed=True)
         build_elf(payload, output, "cc", "ld", require_root=True)

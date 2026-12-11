@@ -28,7 +28,7 @@ int gc_test_open(int width, int height, int flipped, int touch_fd) {
   touch_slot = x = y = touching = last_touching = 0;
   x_axis = (struct input_absinfo) {.maximum = width - 1};
   y_axis = (struct input_absinfo) {.maximum = height - 1};
-  if (FT_Init_FreeType(&freetype)) return -1;
+  if (start_freetype()) return -1;
   return create_canvas();
 }
 

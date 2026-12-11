@@ -11,6 +11,8 @@ RECOVERY = Path(__file__).resolve().parent
 PROJECT = RECOVERY.parent
 UI_MODULES = ("art.py", "big.py", "cancel.py", "display.py", "look.py", "mici.py", "ui.py")
 FONTS = ("Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf")
+# AGNOS has libdrm, zlib, bzip2 and Brotli but neither of these. Load them in this order, before screen.so.
+LIBRARIES = {"libpng16.so.16": "libpng16-16t64", "libfreetype.so.6": "libfreetype6"}
 
 
 def compile_screen(output, source=RECOVERY / "screen.c"):
@@ -34,6 +36,16 @@ def extract(package, destination):
             shutil.copyfileobj(source, target)
 
 
-def build_display(destination):
+def copy_libraries(destination):
+    """Carry the libraries and their licenses for a screen that runs on AGNOS."""
+    for name, package in LIBRARIES.items():
+        found = Path(subprocess.check_output(["cc", f"-print-file-name={name}"], text=True).strip())
+        shutil.copyfile(found, destination / name)
+        shutil.copyfile(Path("/usr/share/doc") / package / "copyright", destination / f"{package}-LICENSE.txt")
+
+
+def build_display(destination, for_agnos=False):
     compile_screen(destination / "screen.so")
     copy_art(destination)
+    if for_agnos:
+        copy_libraries(destination)

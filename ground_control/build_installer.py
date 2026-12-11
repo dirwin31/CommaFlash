@@ -69,7 +69,7 @@ def build(output, public_key, release_base, admission=None):
             shutil.copyfile(admission, assets / "admission")
             admission = assets / "admission"
         build_resume(assets / "resume.pyz", public_key, admission)
-        build_display(assets)
+        build_display(assets, for_agnos=True)
         payload = work / "installer.pyz"
         zipapp.create_archive(work / "app", payload, main="ground_control.mounted:main", compressed=True)
         candidate = work / "installer"
