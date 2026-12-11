@@ -115,6 +115,10 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
                 and b'if ! ground_control_trial && ! "$DIR/scripts/install_boot_logo.sh"' in launch
                 and b"trial_updates_allowed()" in manager,
                 "Recovery releases require the StarPilot trial update and boot-logo interlocks")
+        pandad = git(repo, "show", f"{revision}:openpilot/selfdrive/pandad/pandad.py")
+        require(b'"openpilot.selfdrive.pandad.pandad", panda_start_allowed' in manager
+                and b"def main() -> None:\n  if not trial_updates_allowed():" in pandad,
+                "Recovery releases require the StarPilot trial Panda startup interlock")
         settings = git(repo, "show", f"{revision}:openpilot/starpilot/ground_control.py")
         require(b"trial_updates_allowed()" in settings and b'"--from-settings"' in settings,
                 "Recovery releases require the StarPilot Settings handoff")

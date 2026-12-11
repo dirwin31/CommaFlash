@@ -51,6 +51,29 @@ index edd4b01..40bdaec 100755
        echo "StarPilot boot image update failed; continuing startup."
      fi
    fi
+diff --git a/openpilot/selfdrive/pandad/pandad.py b/openpilot/selfdrive/pandad/pandad.py
+index 0c9fd24..8822eb3 100755
+--- a/openpilot/selfdrive/pandad/pandad.py
++++ b/openpilot/selfdrive/pandad/pandad.py
+@@ -13,6 +13,7 @@ from openpilot.common.basedir import BASEDIR
+ from openpilot.common.params import Params
+ from openpilot.common.hardware import HARDWARE
+ from openpilot.common.swaglog import cloudlog
++from openpilot.starpilot.ground_control_trial import trial_updates_allowed
+ from openpilot.starpilot.panda_wake import FirmwareChoice, firmware_path, startup_choice
+
+
+@@ -157,6 +158,10 @@ def wait_for_internal_panda(timeout: int = 15) -> bool:
+
+
+ def main() -> None:
++  if not trial_updates_allowed():
++    cloudlog.info("Holding Panda startup until Ground Control finishes the trial")
++    return
++
+   # signal pandad to close the relay and exit
+   def signal_handler(signum, frame):
+     cloudlog.info(f"Caught signal {signum}, exiting")
 diff --git a/openpilot/selfdrive/ui/ui.py b/openpilot/selfdrive/ui/ui.py
 index 07f7875..259d887 100755
 --- a/openpilot/selfdrive/ui/ui.py
@@ -125,7 +148,7 @@ index 0000000..dd0dc93
 +    return False
 +  return stat.S_ISREG(status.st_mode) and status.st_uid == 0 and status.st_mode & 0o022 == 0
 diff --git a/openpilot/system/manager/process_config.py b/openpilot/system/manager/process_config.py
-index 9ea6b4b..0e27088 100644
+index 9ea6b4b..74275a6 100644
 --- a/openpilot/system/manager/process_config.py
 +++ b/openpilot/system/manager/process_config.py
 @@ -10,6 +10,7 @@ from openpilot.starpilot.maps.shadow_lifecycle import MapdShadowProcess
@@ -136,7 +159,7 @@ index 9ea6b4b..0e27088 100644
  from openpilot.starpilot.galaxy.camera_request import requested as camera_requested
  from openpilot.starpilot.spot_monitor.preferences import enabled as vasm_enabled
  from openpilot.starpilot.spot_monitor.inference import DEFAULT_MODEL_PATH
-@@ -124,6 +125,10 @@ def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
+@@ -124,6 +125,14 @@ def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
    return not started
 
 
@@ -144,10 +167,23 @@ index 9ea6b4b..0e27088 100644
 +  return not started and trial_updates_allowed()
 +
 +
++def panda_start_allowed(started: bool, params: Params, CP: car.CarParams) -> bool:
++  return trial_updates_allowed()
++
++
  def sentry_motion(started: bool, params: Params, CP: car.CarParams) -> bool:
    return not started and sentry_enabled(params)
 
-@@ -235,7 +240,7 @@ procs = [
+@@ -222,7 +231,7 @@ procs = [
+   PythonProcess("deleter", "openpilot.system.loggerd.deleter", always_run),
+   PythonProcess("dmonitoringd", "openpilot.selfdrive.monitoring.dmonitoringd", driverview, enabled=(WEBCAM or not PC)),
+   PythonProcess("qcomgpsd", "openpilot.system.qcomgpsd.qcomgpsd", qcomgps, enabled=COMMA_HARDWARE),
+-  PythonProcess("pandad", "openpilot.selfdrive.pandad.pandad", always_run),
++  PythonProcess("pandad", "openpilot.selfdrive.pandad.pandad", panda_start_allowed),
+   PythonProcess("paramsd", "openpilot.selfdrive.locationd.paramsd", only_onroad),
+   PythonProcess("lagd", "openpilot.selfdrive.locationd.lagd", only_onroad),
+   PythonProcess("ubloxd", "openpilot.system.ubloxd.ubloxd", ublox, enabled=COMMA_HARDWARE),
+@@ -235,7 +244,7 @@ procs = [
    PythonProcess("modem", "openpilot.common.hardware.comma.modem", always_run, enabled=COMMA_HARDWARE),
    PythonProcess("usage_stats", "openpilot.starpilot.analytics.runtime", always_run, enabled=COMMA_HARDWARE),
    PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
