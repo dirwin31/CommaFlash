@@ -27,7 +27,7 @@ from .release import (
 CHANNEL_BRANCH = "ground-control-channels"
 STAR_PILOT = "https://github.com/StarPilotHQ/StarPilot.git"
 INSTALL_CHECKS = {
-    "power_and_offroad", "inactive_slot_readback", "userdata_and_recordings", "wifi_reconnected", "trial_boot",
+    "writers_stopped", "inactive_slot_readback", "userdata_and_recordings", "wifi_reconnected", "trial_boot",
 }
 COMMON_CHECKS = INSTALL_CHECKS | {"power_loss_resume", "usb_fallback"}
 RECOVERY_CHECKS = {

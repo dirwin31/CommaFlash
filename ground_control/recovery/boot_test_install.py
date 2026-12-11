@@ -460,11 +460,9 @@ def resume_interrupted_install():
             raise RuntimeError("Recovery removed data created after promotion")
         if journal.phase in (Phase.ACTIVATION_READY, Phase.ACTIVATE):
             verified = [message.removeprefix("Verifying ") for message in progress if message.startswith("Verifying ")]
-            # An interrupted request is checked once to disable the target again and once before selecting it.
-            rounds = 2 if journal.phase == Phase.ACTIVATE else 1
-            if verified != [image.name for image in pinned.release.images] * rounds or "Installing StarPilot" in progress:
+            if verified != [image.name for image in pinned.release.images] or "Installing StarPilot" in progress:
                 raise RuntimeError("Recovery did not reverify the inactive slot before activating it")
-            if transaction.load().retries != rounds - 1:
+            if transaction.load().retries != (journal.phase == Phase.ACTIVATE):
                 raise RuntimeError("Recovery miscounted its activation retries")
     if journal is not None and transaction.load().transaction_id != journal.transaction_id:
         raise RuntimeError("Recovery replaced the interrupted install")
