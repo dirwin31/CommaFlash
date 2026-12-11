@@ -56,7 +56,6 @@ class MountedInstaller:
         self.wifi = ActiveWiFi()
         self.pinned = None
         self.profile = None
-        self.rebooting = False
         provider = self.assets / "admission"
         self.admission = provider if provider.is_file() else None
         if self.admission:
@@ -149,26 +148,16 @@ class MountedInstaller:
     def reboot(self):
         os.sync()
         subprocess.run(["/usr/bin/systemctl", "reboot"], check=True, timeout=15)
-        self.rebooting = True
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-settings", action="store_true")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     with tempfile.TemporaryDirectory(prefix="ground-control-ui-") as directory:
         assets = Path(directory)
         package = importlib.resources.files("ground_control") / "assets"
         for resource in package.iterdir():
             with resource.open("rb") as source, (assets / resource.name).open("wb") as target:
                 shutil.copyfileobj(source, target)
-        installer = None
-        try:
-            installer = MountedInstaller(assets)
-            display = Display(assets, use_agnos_display=True)
-            screen = Screen(display, installer, "agnos")
-            screen.run()
-        finally:
-            if args.from_settings and (installer is None or not installer.rebooting):
-                subprocess.run(["/usr/bin/systemctl", "--no-block", "start", "comma.service"], check=False,
-                               timeout=15)
+        installer = MountedInstaller(assets)
+        display = Display(assets, use_agnos_display=True)
+        Screen(display, installer, "agnos").run()

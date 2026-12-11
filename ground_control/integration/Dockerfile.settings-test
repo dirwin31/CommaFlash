@@ -1,0 +1,8 @@
+# systemd 255, matching AGNOS 20.8.3, for check_settings_handoff.py.
+FROM ground-control-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends dbus sudo systemd systemd-sysv tmux \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/log/journal \
+    && for unit in systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket systemd-udev-trigger.service \
+         getty@tty1.service console-getty.service wpa_supplicant.service; do ln -sf /dev/null "/etc/systemd/system/$unit"; done

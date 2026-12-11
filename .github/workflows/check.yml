@@ -29,6 +29,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t ground-control-builder -f ground_control/recovery/Dockerfile .
       - run: docker build -t ground-control-boot-test -f ground_control/recovery/Dockerfile.boot-test .
+      - name: Test the StarPilot Settings handoff under systemd
+        run: |
+          docker build -t ground-control-settings-test -f ground_control/integration/Dockerfile.settings-test .
+          python3 -B ground_control/integration/check_settings_handoff.py
       - name: Test recovery and installed trial boot
         run: |
           fixtures="$(mktemp -d)"

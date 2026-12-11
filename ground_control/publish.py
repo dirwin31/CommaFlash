@@ -120,8 +120,11 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
                 and b"def main() -> None:\n  if not trial_updates_allowed():" in pandad,
                 "Recovery releases require the StarPilot trial Panda startup interlock")
         settings = git(repo, "show", f"{revision}:openpilot/starpilot/ground_control.py")
-        require(b"trial_updates_allowed()" in settings and b'"--from-settings"' in settings,
-                "Recovery releases require the StarPilot Settings handoff")
+        settings_handoff = (b"trial_updates_allowed()", b'"--property=Conflicts=comma.service"',
+                            b'"--property=After=comma.service"',
+                            b'"--property=ExecStopPost=-/usr/bin/systemctl --no-block --job-mode=fail start comma.service"')
+        require(all(check in settings for check in settings_handoff),
+                "Recovery releases require Settings to restore StarPilot after the installer exits")
         installer_entry = git(repo, "ls-tree", revision, "--", CHECKOUT_INSTALLER)
         require(installer_entry.startswith(b"100755 blob "), "Recovery releases require an executable StarPilot installer")
     env = git(repo, "show", f"{revision}:launch_env.sh").decode()

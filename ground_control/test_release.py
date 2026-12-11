@@ -14,7 +14,7 @@ from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from .publish import image_descriptor
+from .publish import image_descriptor, publish
 from .recovery.provision import PinnedRelease
 from .release import (
     PARTITIONS, Image, expand_image, git, materialize_checkout, stage_release, tree_budget, verify_descriptor,
@@ -50,6 +50,55 @@ class ReleaseTests(unittest.TestCase):
             descriptor = image_descriptor("boot", entry, Path(work))
         self.assertEqual(opener.open.call_args_list, [call(primary, timeout=30), call(fallback, timeout=30)])
         self.assertEqual((descriptor["size"], descriptor["sha256"]), (len(compressed), sha(compressed)))
+
+    def test_recovery_publication_requires_a_restoring_settings_handoff(self):
+        patches = Path(__file__).with_name("integration")
+
+        def settings(name):
+            lines = (patches / name).read_text().splitlines()
+            start = lines.index("+++ b/openpilot/starpilot/ground_control.py") + 2
+            return "".join(line[1:] + "\n" for line in lines[start:])
+
+        current = settings("starpilot-settings.patch")
+        restore = '"--property=ExecStopPost=-/usr/bin/systemctl --no-block --job-mode=fail start comma.service",'
+        self.assertIn(restore, current)
+        self.assertEqual(settings("starpilot-settings-testing.patch"), current)
+        cases = {
+            current: "does not declare an AGNOS version",
+            # Each earlier handoff left StarPilot stopped or the button dead after one use.
+            current.replace(restore, ""): "restore StarPilot",
+            current.replace(restore, '"--property=OnSuccess=comma.service", "--property=OnFailure=comma.service",'):
+                "restore StarPilot",
+        }
+        files = {
+            "launch_chffrplus.sh": 'function ground_control_trial {\n}\n'
+                                   'if ! ground_control_trial && [ -f "${DIR}/.overlay_init" ]; then :; fi\n'
+                                   'if ! ground_control_trial && ! "$DIR/scripts/install_boot_logo.sh"; then :; fi\n',
+            "launch_env.sh": "",
+            "openpilot/selfdrive/ui/ui.py": "after_trial_frame\n",
+            "openpilot/system/manager/process_config.py":
+                'trial_updates_allowed()\n"openpilot.selfdrive.pandad.pandad", panda_start_allowed\n',
+            "openpilot/selfdrive/pandad/pandad.py": "def main() -> None:\n  if not trial_updates_allowed():\n    return\n",
+            "openpilot/starpilot/ground-control-installer": "fixture\n",
+        }
+        for source_text, error in cases.items():
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as work:
+                source = Path(work, "source")
+                source.mkdir()
+                git(source, "init", "-q", "--template=")
+                git(source, "checkout", "-qb", "stable")
+                git(source, "remote", "add", "origin", "https://github.com/StarPilotHQ/StarPilot.git")
+                for name, text in {**files, "openpilot/starpilot/ground_control.py": source_text}.items():
+                    (source / name).parent.mkdir(parents=True, exist_ok=True)
+                    (source / name).write_text(text)
+                (source / "openpilot/starpilot/ground-control-installer").chmod(0o755)
+                git(source, "add", ".")
+                git(source, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "Fixture")
+                (source / ".git/shallow").write_bytes(git(source, "rev-parse", "HEAD"))
+                unused = Path(work, "unused")
+                with self.assertRaisesRegex(ValueError, error):
+                    publish(source, Path(work, "out"), "stable", "https://example.org/releases", unused, unused,
+                            ramdisk=unused, boot_signing_key=unused, ramdisk_address=0x86000000)
 
     def test_signed_descriptor_to_offline_checkout(self):
         with tempfile.TemporaryDirectory() as work:

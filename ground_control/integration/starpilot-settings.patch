@@ -56,7 +56,7 @@
      ])
 --- /dev/null
 +++ b/openpilot/starpilot/ground_control.py
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,29 @@
 +"""Hand the display and updater service to the signed Ground Control installer."""
 +
 +import os
@@ -80,5 +80,9 @@
 +  subprocess.Popen([
 +    "/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--no-block", "--collect",
 +    "--unit=ground-control-installer", "--property=Conflicts=comma.service",
-+    "--property=After=comma.service", str(INSTALLER), "--from-settings",
++    "--property=After=comma.service",
++    # Runs after any exit, and "fail" lets a pending shutdown or reboot win. OnSuccess= or OnFailure= would
++    # leave the finished unit loaded through comma.service, and the next launch could not reuse its name.
++    "--property=ExecStopPost=-/usr/bin/systemctl --no-block --job-mode=fail start comma.service",
++    str(INSTALLER),
 +  ])
