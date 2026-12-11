@@ -81,6 +81,10 @@ def abctl(command, slot=None):
 def make_unbootable(target):
     require(target != running_slot() and target != selected_slot(), "Cannot disable the running or selected slot")
     abctl("--set_unbootable", target)
+    verify_unbootable(target)
+
+
+def verify_unbootable(target):
     require(all(flags[target] & UNBOOTABLE and not flags[target] & (PRIORITY | ACTIVE | RETRIES | SUCCESS)
                 for flags in read_flags()), "Inactive slot was not disabled")
 

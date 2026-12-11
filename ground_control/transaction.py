@@ -18,6 +18,7 @@ class Phase(str, Enum):
     WRITE = "writing"
     CLEAN = "cleaning"
     INSTALL = "installing"
+    ACTIVATION_READY = "ready-to-activate"
     ACTIVATE = "activation-pending"
     TRIAL = "first-boot"
     CONFIRM = "confirming-boot"
@@ -74,6 +75,7 @@ class Platform(Protocol):
 
     def prepare_write(self, release: Release, journal: Journal) -> None: ...
     def make_unbootable(self, target: str) -> None: ...
+    def verify_unbootable(self, target: str) -> None: ...
     def image_matches(self, slot: str, image: Image) -> bool: ...
     def write_image(self, slot: str, image: Image) -> None: ...
     def clean(self) -> None:
@@ -158,7 +160,19 @@ class Transaction:
         if journal.phase == Phase.INSTALL:
             platform.preflight(release, journal)
             platform.install_checkout(release)
-            journal = self.save(journal, phase=Phase.ACTIVATE, boot_id=platform.boot_state().boot_id)
+            journal = self.save(journal, phase=Phase.ACTIVATION_READY, boot_id=platform.boot_state().boot_id)
+        if journal.phase == Phase.ACTIVATION_READY:
+            boot = platform.boot_state()
+            require(boot.running == boot.selected == journal.original, "Boot slot changed before activation")
+            platform.preflight(release, journal)
+            if boot.boot_id != journal.boot_id:
+                require(all(platform.image_matches(journal.target, image) for image in release.images),
+                        "Inactive slot changed before activation")
+                platform.preflight(release, journal)
+                require(platform.boot_state() == boot, "Boot slot changed before activation")
+            platform.verify_unbootable(journal.target)
+            journal = self.save(journal, phase=Phase.ACTIVATE, boot_id=boot.boot_id)
+            platform.select(journal.target)
         if journal.phase == Phase.ACTIVATE:
             boot = platform.boot_state()
             if boot.running != journal.target:

@@ -188,7 +188,7 @@ def install_from_recovery(cut="", *, recordings=False):
     worker, review = reviewed_install(pinned, reformat=not recordings, media_id=media_id)
     profile = profile_for(b"Fixture Wi-Fi", None)
     if cut:
-        {"write": install_write_cut, "promotion": install_promotion_cut}[cut]()
+        {"write": install_write_cut, "promotion": install_promotion_cut, "activation": install_activation_cut}[cut]()
         worker.run(pinned, review, profile, lambda *_: None, Cancellation())
         raise RuntimeError(f"The fixture did not reach the {cut} interruption")
     with serve_assets(()) as requested:
@@ -252,6 +252,19 @@ def install_promotion_cut():
     install.sync_directory = sync_after_rename
 
 
+def install_activation_cut():
+    fixture_interlock()
+    save = Transaction.save
+
+    def interrupt_after_preparation(transaction, journal, **changes):
+        saved = save(transaction, journal, **changes)
+        if saved.phase == Phase.ACTIVATION_READY:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return saved
+
+    Transaction.save = interrupt_after_preparation
+
+
 def verify_partial_write(stage, pinned):
     first, partial = pinned.release.images[:2]
     verify_written((first,))
@@ -263,11 +276,14 @@ def verify_partial_write(stage, pinned):
             raise RuntimeError("The virtual target did not retain exactly one written chunk")
 
 
-def verify_interrupted_promotion(stage, pinned):
+def verify_promoted_checkout(stage, pinned, *, profile_restored):
     verify_written(pinned.release.images)
     files = InstallFiles(DATA, stage)
-    if files.staged_checkout.exists() or (DATA / "etc/NetworkManager/system-connections/ground-control.nmconnection").exists():
-        raise RuntimeError("The fixture did not stop between checkout promotion and profile restoration")
+    profile = DATA / "etc/NetworkManager/system-connections/ground-control.nmconnection"
+    if files.staged_checkout.exists() or profile.exists() != profile_restored:
+        raise RuntimeError("The fixture did not stop at the expected checkout and Wi-Fi boundary")
+    if profile_restored and profile.read_bytes() != trusted_file(files.profile, wifi.MAX_KEYFILE):
+        raise RuntimeError("Recovery did not restore the saved Wi-Fi profile before activation")
     verify_trial_support(files.checkout, pinned.release)
     atomic_file(PROMOTION_SENTINEL, lambda destination: destination.write(b"keep after restart\n"))
 
@@ -282,13 +298,13 @@ def interrupt_and_check_install(cut):
     stage = private_stage(DATA)
     transaction = Transaction(stage, pinned.release, None)
     journal = transaction.load()
-    expected_phase = Phase.WRITE if cut == "write" else Phase.INSTALL
+    expected_phase = {"write": Phase.WRITE, "promotion": Phase.INSTALL, "activation": Phase.ACTIVATION_READY}[cut]
     if journal.phase != expected_phase or journal.original != "a" or journal.target != "b":
         raise RuntimeError("The interrupted install did not retain its original journal phase")
     if cut == "write":
         verify_partial_write(stage, pinned)
     else:
-        verify_interrupted_promotion(stage, pinned)
+        verify_promoted_checkout(stage, pinned, profile_restored=cut == "activation")
     cache_root = RUNTIME / "cache"
     if not cache_root.is_mount() or cache_root.stat().st_dev != partitions.partition_named("cache").device:
         raise RuntimeError("The interrupted worker left an unexpected cache mount")
@@ -323,15 +339,21 @@ def resume_interrupted_install():
     journal = Transaction(stage, pinned.release, None).load()
     profile = trusted_file(stage / "wifi.nmconnection", wifi.MAX_KEYFILE)
     checkout = DATA / "openpilot"
-    promoted_inode = checkout.stat().st_ino if journal.phase == Phase.INSTALL else None
+    promoted_inode = checkout.stat().st_ino if journal.phase in (Phase.INSTALL, Phase.ACTIVATION_READY) else None
     outcome = worker.run(pinned, review, profile, lambda message, *_: progress.append(message), Cancellation())
     writes = [message.removeprefix("Writing ") for message in progress if message.startswith("Writing ")]
     if journal.phase == Phase.WRITE:
         if writes != [image.name for image in pinned.release.images[1:]]:
             raise RuntimeError(f"Recovery did not preserve the verified first partition ({writes})")
-    elif (journal.phase != Phase.INSTALL or writes or "Removing old userdata" in progress
-            or checkout.stat().st_ino != promoted_inode or PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n"):
-        raise RuntimeError("Recovery repeated a write, erase, or checkout promotion")
+    else:
+        if writes or "Removing old userdata" in progress or checkout.stat().st_ino != promoted_inode:
+            raise RuntimeError("Recovery repeated a write, erase, or checkout promotion")
+        if PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
+            raise RuntimeError("Recovery removed data created after promotion")
+        if journal.phase == Phase.ACTIVATION_READY:
+            verified = [message.removeprefix("Verifying ") for message in progress if message.startswith("Verifying ")]
+            if verified != [image.name for image in pinned.release.images] or "Installing StarPilot" in progress:
+                raise RuntimeError("Recovery did not reverify the inactive slot before its first activation request")
     if Transaction(stage, pinned.release, None).load().transaction_id != journal.transaction_id:
         raise RuntimeError("Recovery replaced the interrupted install")
     verify_ready_for_trial(controller, pinned, before, profile, outcome)
@@ -369,7 +391,7 @@ def finish_trial(*, interrupt=False):
     if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
             or files.launcher.read_bytes() != install.NORMAL_LAUNCHER):
         raise RuntimeError("The successful trial did not finalize its handoff")
-    if fixture_cut() == "promotion" and PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
+    if fixture_cut() in ("promotion", "activation") and PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
         raise RuntimeError("The trial removed data written after the interrupted promotion")
     if not controller.read_flags()[0]["b"] & slots.SUCCESS or protected_digests() != before:
         raise RuntimeError("The trial did not confirm slot B with protected partitions intact")
@@ -417,10 +439,11 @@ def reclaim_handoff():
 if __name__ == "__main__":
     fixture_interlock()
     cut = fixture_cut()
-    if sys.argv[1:] == ["userdata-unavailable", "--cut-worker"] and cut in ("write", "promotion"):
+    early_cuts = ("write", "promotion", "activation")
+    if sys.argv[1:] == ["userdata-unavailable", "--cut-worker"] and cut in early_cuts:
         install_from_recovery(cut)
     elif sys.argv[1:] == ["userdata-unavailable"]:
-        if cut in ("write", "promotion"):
+        if cut in early_cuts:
             interrupt_and_check_install(cut)
         else:
             install_from_recovery()

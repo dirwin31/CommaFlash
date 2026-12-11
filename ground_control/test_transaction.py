@@ -54,6 +54,9 @@ class FixturePlatform:
         assert target == "b"
         self.interrupt("disable")
 
+    def verify_unbootable(self, target):
+        assert target == "b" and target != self.boot.selected
+
     def image_matches(self, slot, image):
         path = self.root / f"{image.name}_{slot}"
         return path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == image.raw_sha256
@@ -75,6 +78,7 @@ class FixturePlatform:
         self.interrupt("promotion")
 
     def select(self, target):
+        self.interrupt("before-selection")
         self.boot = replace(self.boot, selected=target)
         self.interrupt("selection")
 
@@ -104,6 +108,60 @@ def fixture_release():
 
 
 class TransactionTests(unittest.TestCase):
+    def test_cold_boot_can_retry_before_any_activation_attempt(self):
+        class InterruptedTransaction(Transaction):
+            def save(self, journal, **changes):
+                saved = super().save(journal, **changes)
+                if saved.phase == Phase.ACTIVATION_READY:
+                    raise PowerCut("before activation was requested")
+                return saved
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            platform = FixturePlatform(root)
+            release = fixture_release()
+            worker = InterruptedTransaction(root, release, platform)
+            consent = (release.descriptor_sha256, platform.model(), platform.filesystem_id())
+            with self.assertRaises(PowerCut):
+                worker.run(consent=consent)
+            saved = worker.load()
+            self.assertEqual(saved.phase, Phase.ACTIVATION_READY)
+            self.assertEqual(platform.boot.selected, "a")
+
+            resumed = FixturePlatform(root, existing=True)
+            resumed.boot = BootState("a", "a", "boot-after-cut")
+            worker = Transaction(root, release, resumed)
+            target = root / "boot_b"
+            target.write_bytes(b"changed since preparation")
+            with self.assertRaisesRegex(ValueError, "Inactive slot changed before activation"):
+                worker.run()
+            self.assertEqual(worker.load(), saved)
+            self.assertEqual(resumed.boot.selected, "a")
+
+            target.write_bytes(b"boot")
+            self.assertEqual(worker.run(), "reboot")
+            self.assertEqual(resumed.boot.selected, "b")
+            self.assertEqual(resumed.cleanups, 0)
+            self.assertEqual(worker.load().transaction_id, saved.transaction_id)
+            self.assertEqual(worker.load().boot_id, "boot-after-cut")
+
+    def test_cold_boot_after_an_uncertain_activation_request_stays_on_original(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            platform = FixturePlatform(root, "before-selection")
+            release = fixture_release()
+            worker = Transaction(root, release, platform)
+            consent = (release.descriptor_sha256, platform.model(), platform.filesystem_id())
+            with self.assertRaises(PowerCut):
+                worker.run(consent=consent)
+            saved = worker.load()
+            self.assertEqual(saved.phase, Phase.ACTIVATE)
+            platform.boot = BootState("a", "a", "boot-after-cut")
+            with self.assertRaisesRegex(ValueError, "Original slot rebooted during activation"):
+                worker.run()
+            self.assertEqual(worker.load(), saved)
+            self.assertEqual(platform.boot.selected, "a")
+
     def test_new_process_rewrites_partial_image_with_durable_intent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

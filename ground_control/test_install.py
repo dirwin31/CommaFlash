@@ -185,6 +185,7 @@ class InstallTests(unittest.TestCase):
                 patch.object(install, "TrialBoot", side_effect=lambda *_: FakeTrial()),
                 patch.object(install.slots, "boot_state", side_effect=lambda: BootState(**slot)),
                 patch.object(install.slots, "make_unbootable") as disable,
+                patch.object(install.slots, "verify_unbootable") as verify_disabled,
                 patch.object(install.slots, "select", side_effect=lambda target: slot.update(selected=target)),
                 patch.object(install.slots, "verify_selection"),
                 patch.object(install.slots, "mark_successful") as mark,
@@ -195,6 +196,7 @@ class InstallTests(unittest.TestCase):
                 consent = (release.descriptor_sha256, "comma mici", worker.filesystem_id())
                 self.assertEqual(transaction.run(consent=consent), "reboot")
                 disable.assert_called_once_with("b")
+                verify_disabled.assert_called_once_with("b")
                 self.assertEqual(slot["running"], "a")
                 self.assertFalse((root / "old-recording").exists())
                 self.assertFalse((root / "symlink").exists())

@@ -234,6 +234,9 @@ class NativePlatform:
     def make_unbootable(self, target):
         slots.make_unbootable(target)
 
+    def verify_unbootable(self, target):
+        slots.verify_unbootable(target)
+
     def image_matches(self, slot, image):
         self.progress(f"Verifying {image.name}")
         return self.layout.image_matches(slot, image)
