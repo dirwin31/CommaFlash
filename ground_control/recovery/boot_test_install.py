@@ -199,10 +199,6 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     channel = f"{pinned.release.channel}\n".encode()
     if trusted_file(stage / "channel", 16) != channel:
         raise RuntimeError("Recovery did not preserve the selected channel for the trial")
-    readback = capture_readback(pinned.release, hashlib.sha256(b"fixture installer").hexdigest(), transaction.path)
-    expected = {image.name: {"bytes": image.raw_size, "sha256": image.raw_sha256} for image in pinned.release.images}
-    if readback["images"] != expected or readback["transaction_id"] != journal.transaction_id:
-        raise RuntimeError("Bench read-back did not capture all signed extents from the pending transaction")
     connections = DATA / "etc/NetworkManager/system-connections"
     if ([path.name for path in connections.iterdir()] != ["ground-control.nmconnection"]
             or (connections / "ground-control.nmconnection").read_bytes() != profile):
@@ -210,6 +206,11 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     if (DATA / "media/old-recording").exists() or (DATA / ".ssh/authorized_keys").exists():
         raise RuntimeError("Seeded old userdata survived recovery")
     with recoverable_cache() as cache:
+        readback = capture_readback(pinned.release, hashlib.sha256(b"fixture installer").hexdigest(), transaction.path)
+        expected = {image.name: {"bytes": image.raw_size, "sha256": image.raw_sha256}
+                    for image in pinned.release.images}
+        if readback["images"] != expected or readback["transaction_id"] != journal.transaction_id:
+            raise RuntimeError("Bench read-back did not capture all signed extents from the pending transaction")
         if ((cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
                 or trusted_file(cache / "channel", 16) != channel or controller.selected() != inactive):
             raise RuntimeError("Recovery did not preserve the selected channel and verified slot")
