@@ -27,7 +27,7 @@ class UpdateOverlayTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux mount ID guard")
 class UserdataTests(unittest.TestCase):
-    def test_cleanup_leaves_remaining_files_if_live_admission_is_lost(self):
+    def test_cleanup_leaves_remaining_files_if_a_writer_appears(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in ("first", "second"):
@@ -38,12 +38,12 @@ class UserdataTests(unittest.TestCase):
                 nonlocal checks
                 checks += 1
                 if checks == 2:
-                    raise ValueError("External power disconnected")
+                    raise ValueError("Something started writing")
 
             fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 mount = fd_mount(fd)
-                with self.assertRaisesRegex(ValueError, "External power disconnected"):
+                with self.assertRaisesRegex(ValueError, "Something started writing"):
                     empty_tree(fd, mount, check=check)
                 self.assertEqual(len(list(root.iterdir())), 1)
                 empty_tree(fd, mount)

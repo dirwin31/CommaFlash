@@ -11,8 +11,8 @@ from pathlib import Path
 
 from . import slots, userdata, wifi
 from .install import (
-    RESUME_CAPSULE, InstallFiles, NativePlatform, discard_uncommitted_stage, prepare_resume_capsule,
-    private_stage, staging_lock, trusted_file,
+    MAX_RESUME_CAPSULE, RESUME_CAPSULE, InstallFiles, NativePlatform, check_resume_capsule,
+    discard_uncommitted_stage, private_stage, staging_lock, trusted_file,
 )
 from .partitions import InactivePartitions, hardware_model
 from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_release, verify_descriptor
@@ -57,10 +57,6 @@ class MountedInstaller:
         self.wifi = ActiveWiFi()
         self.pinned = None
         self.profile = None
-        provider = self.assets / "admission"
-        self.admission = provider if provider.is_file() else None
-        if self.admission:
-            self.admission.chmod(0o700)
 
     def start(self):
         require(os.geteuid() == 0 and Path("/AGNOS").exists(), "Start Ground Control from AGNOS setup or StarPilot")
@@ -70,8 +66,7 @@ class MountedInstaller:
         self.profile = self.wifi.profile
 
     def inspect(self, worker):
-        worker.check_admission(operation="--protocol")
-        worker.check_admission()
+        worker.check_writers()
         userdata.release_update_overlay()
         mounts = userdata.mounts_at_userdata()
         boot = slots.boot_state()
@@ -100,7 +95,7 @@ class MountedInstaller:
             self.pinned = PinnedRelease(release, descriptor, signature)
         try:
             require(release.trial_protocol == 1, "This release lacks the StarPilot first-boot handoff. Use USB recovery.")
-            worker = NativePlatform(InstallFiles(root, existing), admission=self.admission)
+            worker = NativePlatform(InstallFiles(root, existing))
             return release, self.inspect(worker), ""
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return release, None, str(error)
@@ -117,7 +112,7 @@ class MountedInstaller:
 
     def run_install(self, root, stage, review, progress, cancellation):
         files = InstallFiles(root, stage)
-        worker = NativePlatform(files, progress=progress, admission=self.admission)
+        worker = NativePlatform(files, progress=progress)
         require(review == self.inspect(worker), "The reviewed install target changed")
         release = self.pinned.release
         transaction = Transaction(stage, release, worker)
@@ -133,7 +128,7 @@ class MountedInstaller:
                 discard_uncommitted_stage(stage)
         self.pinned.save(pin_file)
         atomic_file(stage / "channel", lambda target: target.write((release.channel + "\n").encode()))
-        capsule = prepare_resume_capsule(self.assets / RESUME_CAPSULE, self.admission)
+        capsule = check_resume_capsule(trusted_file(self.assets / RESUME_CAPSULE, MAX_RESUME_CAPSULE))
         atomic_file(files.capsule, lambda target: target.write(capsule))
         atomic_file(stage / "wifi.nmconnection", lambda target: target.write(self.profile))
 

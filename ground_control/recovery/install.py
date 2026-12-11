@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from ground_control import slots, userdata, wifi
+from ground_control import slots, userdata, wifi, writers
 from ground_control.install import (
-    RESUME_CAPSULE, InstallFiles, NativePlatform, blkid, discard_uncommitted_stage, prepare_resume_capsule,
-    private_stage, staging_lock, trusted_file, verify_admission,
+    MAX_RESUME_CAPSULE, RESUME_CAPSULE, InstallFiles, NativePlatform, blkid, check_resume_capsule,
+    discard_uncommitted_stage, private_stage, staging_lock, trusted_file,
 )
 from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
@@ -74,8 +74,7 @@ class RecoveryInstaller:
         require(pinned.release.model == self.model, "Release is selected for a different comma model")
         require(pinned.release.recovery and pinned.release.trial_protocol == 1,
                 "This release lacks the StarPilot first-boot handoff. Use USB recovery.")
-        verify_admission(operation="--protocol")
-        verify_admission()
+        writers.require_writers_stopped()
         with recoverable_cache(readonly=True) as cache:
             return self.inspect(pinned, cache)
 
@@ -96,7 +95,7 @@ class RecoveryInstaller:
             return pinned, None, str(error)
 
     def can_resume_offline(self, pinned, cache):
-        storage = RecoveryStorage(self.model, verify_admission, cache)
+        storage = RecoveryStorage(self.model, writers.require_writers_stopped, cache)
         preparation = RecoveryPreparation(cache, storage, None)
         plan = preparation.load() if os.path.lexists(preparation.path) else None
         if plan is not None and plan.phase != PreparationPhase.READY:
@@ -128,7 +127,7 @@ class RecoveryInstaller:
         existing = cache / "recording-volume"
         if os.path.lexists(cache / "pending"):
             require(trusted_file(existing, 64).strip().decode() == media, "Reviewed recording scope changed")
-        storage = RecoveryStorage(self.model, verify_admission, cache)
+        storage = RecoveryStorage(self.model, writers.require_writers_stopped, cache)
         recovery = RecoveryPreparation(cache, storage, None)
         boot = slots.boot_state()
         expected = trusted_file(cache / "pending", 16).strip() if os.path.lexists(cache / "pending") else b""
@@ -163,13 +162,12 @@ class RecoveryInstaller:
         require(pinned.release.model == self.model, "Release is selected for a different comma model")
         require(pinned.release.trial_protocol == 1 and pinned.release.recovery, "Incompatible recovery release")
         cancellation.check()
-        verify_admission(operation="--protocol")
-        capsule = prepare_resume_capsule(self.boot_root / RESUME_CAPSULE) if profile is not None else None
+        capsule = check_resume_capsule(trusted_file(self.boot_root / RESUME_CAPSULE, MAX_RESUME_CAPSULE)) if profile is not None else None
         cancellation.check()
-        verify_admission()
+        writers.require_writers_stopped()
         with recoverable_cache() as cache, staging_lock(cache):
             require(self.inspect(pinned, cache) == review, "The reviewed install target changed")
-            storage = RecoveryStorage(self.model, verify_admission, cache)
+            storage = RecoveryStorage(self.model, writers.require_writers_stopped, cache)
             persisted = cached_release(cache, self.boot_root / "release.pub.pem", self.model)
             require(persisted is None or persisted.release == pinned.release, "Recovery already has a different release")
             if profile is None:

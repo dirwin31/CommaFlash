@@ -315,7 +315,7 @@ def verify_recovery_prerequisites(publication, *, check_tools=True):
             binary = source.read(MAX_INSTALLER + 1)
         require(len(binary) <= MAX_INSTALLER and len(binary) == installer.size
                 and hashlib.sha256(binary).hexdigest() == installer.sha256, "Factory installer differs from its signed declaration")
-        factory_admission, public_key, release_url = installer_recovery_config(binary)
+        public_key, release_url = installer_recovery_config(binary)
     with tempfile.TemporaryDirectory() as work:
         raw = Path(work, "boot.img")
         for image, model in publication.recovery_boots.items():
@@ -325,8 +325,7 @@ def verify_recovery_prerequisites(publication, *, check_tools=True):
                 expand_image(asset.path, image, raw)
                 verify_boot_signature(raw)
                 if check_tools:
-                    require(verify_recovery_tools(raw, public_key, release_url) == factory_admission,
-                            "Recovery and the signed factory installer have different admission providers")
+                    verify_recovery_tools(raw, public_key, release_url)
             except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error, subprocess.SubprocessError) as error:
                 raise ValueError(f"{model} recovery boot image: {error}") from error
 
@@ -353,7 +352,7 @@ def main():
     parser.add_argument("--verify-boot-signatures", action="store_true",
                         help="verify recovery boot signatures against the AGNOS boot public key")
     parser.add_argument("--verify-recovery-tools", action="store_true",
-                        help="verify recovery boot signatures and bundled admission and slot tools")
+                        help="verify recovery boot signatures and the bundled slot tool and release settings")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
     report.add_argument("--qualification-template", action="store_true", help="print an empty report for the signed candidate")

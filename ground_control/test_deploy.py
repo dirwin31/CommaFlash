@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from . import deploy
 from .deploy import COMMON_CHECKS, INSTALL_CHECKS, POWER_CUTS, RECOVERY_CHECKS, Github, collect, qualify
-from .install import ADMISSION_MEMBER, RESUME_MEMBERS
+from .install import RESUME_MEMBERS
 from .recovery import boot_image
 from .recovery.boot_image import ABCTL_ENTRY, HEADER, SIGNATURE_BYTES, align
 from .recovery.build import Newc
@@ -302,28 +302,22 @@ class DeploymentTests(unittest.TestCase):
                 subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
                                 "-out", key], check=True, capture_output=True)
             subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
-            admission = "usr/libexec/ground-control-admission"
-            tools = {admission: 0o755, ABCTL_ENTRY: 0o755}
+            tools = {ABCTL_ENTRY: 0o755}
             release_key = b"fixture public key"
             other_release_key = b"other public key"
             release_url = (BASE + "\n").encode()
 
-            def resume_capsule(helper, key):
+            def resume_capsule(key):
                 buffer = io.BytesIO()
                 with zipfile.ZipFile(buffer, "w") as capsule:
                     for name in RESUME_MEMBERS:
                         capsule.writestr(name, key if name.endswith("/release.pub.pem") else b"fixture")
-                    capsule.writestr(ADMISSION_MEMBER, helper)
                 return buffer.getvalue()
 
-            for case, path, mode in (("valid", None, None), ("missing helper", admission, None),
+            for case, path, mode in (("valid", None, None), ("missing slot tool", ABCTL_ENTRY, None),
                                      ("writable executable", ABCTL_ENTRY, 0o777),
                                      ("different slot tool", None, None), ("wrong signer", None, None),
                                      ("modified signed payload", None, None), ("modified signature padding", None, None),
-                                     ("different recovery worker provider", None, None),
-                                     ("different factory worker provider", None, None),
-                                     ("different factory provider", None, None), ("unbundled factory provider", None, None),
-                                     ("different provider on another model", None, None),
                                      ("different factory resume key", None, None),
                                      ("different recovery resume key", None, None),
                                      ("different recovery key", None, None),
@@ -338,17 +332,15 @@ class DeploymentTests(unittest.TestCase):
                             entries[path] = mode
                     content = io.BytesIO()
                     cpio = Newc(content)
-                    for parent in ("usr", "usr/libexec", "usr/sbin", "recovery"):
+                    for parent in ("usr", "usr/sbin", "recovery"):
                         cpio.entry(parent, stat.S_IFDIR | 0o755)
-                    boot_helper = b"fake" if case == "different provider on another model" else b"test"
-                    tool_data = {admission: boot_helper, ABCTL_ENTRY: b"fake" if case == "different slot tool" else b"test"}
+                    tool_data = {ABCTL_ENTRY: b"fake" if case == "different slot tool" else b"test"}
                     for name, perms in entries.items():
                         cpio.entry(name, stat.S_IFREG | perms, 4)
                         content.write(tool_data[name])
                     recovery_key = other_release_key if case == "different recovery key" else release_key
                     worker_key = other_release_key if case == "different recovery resume key" else recovery_key
-                    recovery_worker = resume_capsule(b"fake" if case == "different recovery worker provider" else boot_helper,
-                                                     worker_key)
+                    recovery_worker = resume_capsule(worker_key)
                     endpoint = b"https://mirror.example.org/ground-control\n" if case == "different endpoint on another model" else release_url
                     for name, data in (("resume.pyz", recovery_worker), ("release.pub.pem", recovery_key),
                                        ("release-url", endpoint)):
@@ -376,21 +368,17 @@ class DeploymentTests(unittest.TestCase):
                     asset = deploy.File.from_path(packed)
                     image = Image("boot", Artifact((BASE,), asset.size, asset.sha256), False, sha(raw), len(raw), sha(raw))
                     factory_path = directory / "installer"
-                    factory_helper = b"fake" if case == "different factory provider" else b"test"
                     with zipfile.ZipFile(factory_path, "w") as factory:
-                        if case != "unbundled factory provider":
-                            factory.writestr("ground_control/assets/admission", factory_helper)
                         factory.writestr("ground_control/assets/release.pub.pem", release_key)
                         factory.writestr("ground_control/assets/release-url", release_url)
-                        worker_helper = b"fake" if case == "different factory worker provider" else factory_helper
                         worker_key = other_release_key if case == "different factory resume key" else release_key
-                        factory.writestr("ground_control/assets/resume.pyz", resume_capsule(worker_helper, worker_key))
+                        factory.writestr("ground_control/assets/resume.pyz", resume_capsule(worker_key))
                     factory = deploy.File.from_path(factory_path)
                     assets = {
                         f"gc-file-{asset.sha256}": (asset,), f"gc-file-{factory.sha256}": (factory,),
                     }
                     boots = {image: "comma mici"}
-                    if case in ("different provider on another model", "different endpoint on another model"):
+                    if case == "different endpoint on another model":
                         assets[f"gc-file-{first_asset.sha256}"] = (first_asset,)
                         boots = {first_image: "comma tici", **boots}
                     bundle = deploy.Publication("a" * 40, "b" * 64, assets,
@@ -399,20 +387,15 @@ class DeploymentTests(unittest.TestCase):
                         deploy.verify_recovery_prerequisites(bundle)
                         first_image, first_asset = image, asset
                         continue
-                    if case == "missing helper":
+                    if case == "missing slot tool":
                         deploy.verify_recovery_prerequisites(bundle, check_tools=False)
                     errors = {
-                        "missing helper": f"root-owned executable /{admission}",
+                        "missing slot tool": f"root-owned executable /{ABCTL_ENTRY}",
                         "writable executable": f"root-owned executable /{ABCTL_ENTRY}",
                         "different slot tool": "pinned AGNOS slot tool",
                         "wrong signer": "AGNOS boot signature verification failed",
                         "modified signed payload": "AGNOS boot signature verification failed",
                         "modified signature padding": "Invalid AGNOS boot signature padding",
-                        "different recovery worker provider": "Recovery and its resume worker have different admission providers",
-                        "different factory worker provider": "Factory installer and its resume worker have different admission providers",
-                        "different factory provider": "Recovery and the signed factory installer have different admission providers",
-                        "unbundled factory provider": "Factory installer needs exactly one bundled admission",
-                        "different provider on another model": "comma mici recovery boot image: Recovery and the signed factory installer",
                         "different factory resume key": "Factory installer and its resume worker have different release public keys",
                         "different recovery resume key": "Recovery and its resume worker have different release public keys",
                         "different recovery key": "Recovery and the signed factory installer have different release public keys",

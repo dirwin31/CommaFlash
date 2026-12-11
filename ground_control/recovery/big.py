@@ -196,7 +196,7 @@ class BigView(View):
             self.display.image("big_warning", left, 300)
             self.label("Cannot install yet", left + 190, 300, width - 190, 140, 80, "bold", RED_TEXT, 255,
                        valign="middle")
-            self.label(screen.admission_error, left, 480, width, 360, 68, color=TEXT, alpha=255)
+            self.label(screen.unavailable, left, 480, width, 360, 68, color=TEXT, alpha=255)
         elif screen.offline:
             self.label("Resume the saved installation with its saved Wi-Fi profile.", left, 300, width, 200, 68,
                        color=TEXT, alpha=255)
@@ -252,7 +252,7 @@ class BigView(View):
             for index in range(3):
                 self.display.round(left + index * 60, 500, 32, 32, 16, TEXT, 230 if index == step else 80)
         if screen.installing:
-            self.label("Keep external power connected.", left, 710, width, 80, 60, color=TEXT, alpha=255)
+            self.label("Keep the comma plugged in.", left, 710, width, 80, 60, color=TEXT, alpha=255)
         if screen.cancellation and screen.cancellation.available():
             self.button(MARGIN, self.height - MARGIN - BUTTON_HEIGHT, 500, BUTTON_HEIGHT, "Cancel",
                         screen.cancellation.cancel)
@@ -269,7 +269,7 @@ class BigView(View):
 
     def draw_reboot(self):
         self.label("Installation staged", 165, 260, self.width - 330, 115, 90, "bold", TEXT, 255)
-        self.label("StarPilot checks its first boot after restart. Keep external power connected.", 165, 400,
+        self.label("StarPilot checks its first boot after restart. Keep the comma plugged in.", 165, 400,
                    self.width - 500, 300, 80, color=TEXT, alpha=255)
         self.button(MARGIN, self.height - MARGIN - BUTTON_HEIGHT, self.width - 2 * MARGIN, BUTTON_HEIGHT,
                     "Reboot into StarPilot", self.screen.recovery.reboot, "primary")

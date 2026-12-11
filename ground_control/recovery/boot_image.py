@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from ground_control.build_resume import verify_resume_public_key
-from ground_control.install import ADMISSION, MAX_RESUME_CAPSULE, RESUME_CAPSULE, capsule_admission
+from ground_control.install import MAX_RESUME_CAPSULE, RESUME_CAPSULE, check_resume_capsule
 from ground_control.release import CHUNK, MAX_DESCRIPTOR, atomic_file, require
 
 HEADER = struct.Struct("<8s10I")
@@ -126,13 +126,12 @@ def verify_recovery_tools(boot, public_key, release_url):
         source.seek(start)
         payload = source.read(ramdisk)
 
-    admission = str(ADMISSION).removeprefix("/").encode()
     slot_tool = ABCTL_ENTRY.encode()
     resume = f"recovery/{RESUME_CAPSULE}".encode()
     key, url = b"recovery/release.pub.pem", b"recovery/release-url"
-    limits = {admission: MAX_RESUME_CAPSULE, slot_tool: MAX_ABCTL_BYTES, resume: MAX_RESUME_CAPSULE,
+    limits = {slot_tool: MAX_ABCTL_BYTES, resume: MAX_RESUME_CAPSULE,
               key: MAX_DESCRIPTOR, url: MAX_DESCRIPTOR}
-    parents = (b"usr", b"usr/libexec", b"usr/sbin", b"recovery")
+    parents = (b"usr", b"usr/sbin", b"recovery")
     members = {}
     bodies = {}
     with gzip.GzipFile(fileobj=io.BytesIO(payload)) as archive:
@@ -159,11 +158,10 @@ def verify_recovery_tools(boot, public_key, release_url):
                 bodies[name] = archive.read(size)
                 require(len(bodies[name]) == size, "Truncated recovery archive member")
             require(archive.seek(end) == end, "Truncated recovery archive member")
-    for name in (admission, slot_tool):
-        mode, uid, links, size = members.get(name, (0, -1, 0, 0))
-        require(stat.S_ISREG(mode) and uid == 0 and links == 1 and 0 < size <= limits[name]
-                and mode & 0o100 and not mode & 0o022,
-                f"Recovery ramdisk needs a root-owned executable /{name.decode()}")
+    mode, uid, links, size = members.get(slot_tool, (0, -1, 0, 0))
+    require(stat.S_ISREG(mode) and uid == 0 and links == 1 and 0 < size <= limits[slot_tool]
+            and mode & 0o100 and not mode & 0o022,
+            f"Recovery ramdisk needs a root-owned executable /{ABCTL_ENTRY}")
     for name in parents:
         mode, uid, _, _ = members.get(name, (0, -1, 0, 0))
         require(stat.S_ISDIR(mode) and uid == 0 and mode & 0o100 and not mode & 0o022,
@@ -175,10 +173,7 @@ def verify_recovery_tools(boot, public_key, release_url):
                 and mode & 0o400 and not mode & 0o022, f"Recovery ramdisk needs a root-owned /{name.decode()}")
     require(bodies[key] == public_key, "Recovery and the signed factory installer have different release public keys")
     require(bodies[url] == release_url, "Recovery and the signed factory installer have different release endpoints")
-    helper = bodies[admission]
-    require(capsule_admission(bodies[resume]) == helper, "Recovery and its resume worker have different admission providers")
-    verify_resume_public_key(bodies[resume], public_key, "Recovery")
-    return helper
+    verify_resume_public_key(check_resume_capsule(bodies[resume]), public_key, "Recovery")
 
 
 if __name__ == "__main__":

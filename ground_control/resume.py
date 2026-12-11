@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from . import userdata
-from .install import InstallFiles, NativePlatform, private_stage, resume_admission, staging_lock, trusted_file
+from .install import InstallFiles, NativePlatform, private_stage, staging_lock, trusted_file
 from .partitions import hardware_model, partition_named
 from .release import MAX_DESCRIPTOR, require, verify_descriptor
 from .transaction import Phase, Transaction
@@ -49,8 +49,8 @@ def main():
 
 
 def resume_install(directory, release, files):
-    with staging_lock(directory), resume_admission(files.capsule) as admission:
-        platform = NativePlatform(files, trial_marker(release), print, admission)
+    with staging_lock(directory):
+        platform = NativePlatform(files, trial_marker(release), print)
         transaction = Transaction(directory, release, platform)
         state = transaction.run()
         if state == "reboot":

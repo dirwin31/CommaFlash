@@ -175,7 +175,7 @@ class MiciView(View):
         revision = f"revision {release.revision[:10]}"
         if plan is None:
             items = [self.card("can't install", "" if screen.offline else "swipe down\nto go back", "red_warning")]
-            items += self.cards(screen.admission_error)
+            items += self.cards(screen.unavailable)
             items.append(self.pill("check again", screen.begin if screen.offline
                                    else lambda: screen.channel(release.channel)))
             self.scroller(items)
@@ -224,7 +224,7 @@ class MiciView(View):
         size = next((size for size in (64, 48) if self.measure(title, size, "bold") <= width), 36)
         self.label(title, 12, 2, width, 80, size, "bold", line_height=0.9)
         if screen.installing:
-            self.text("keep external power connected", 12, 82, 28, color=GREY, alpha=255)
+            self.text("keep the comma plugged in", 12, 82, 28, color=GREY, alpha=255)
         if total > 0:
             done = max(0, min(done, total))
             line = self.pixels(132)

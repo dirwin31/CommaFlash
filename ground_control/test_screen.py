@@ -94,7 +94,7 @@ def screens(display):
     screen.networks = [network] * 7
     screen.network = network
     screen.selected = fixture_release()
-    screen.admission_error = "Installation requires external power, a parked device and stopped userdata writers"
+    screen.unavailable = "Stop what is still writing userdata: updated (2301)"
     screen.error = "Could not verify the saved installation. Use USB recovery if this persists."
     screen.detail = "Release signature did not verify against the bundled public key for this channel"
     screen.message = "Downloading xbl_config"
@@ -247,7 +247,7 @@ class ScreenTests(unittest.TestCase):
                                               and not LONG_NAME.decode().startswith(text[:-3].split(": ")[-1])], [])
                         page = " ".join(words)
                         if name == "blocked":
-                            self.assertIn("writers", page)
+                            self.assertIn("writing userdata", page)
                             continue
                         for promise in ("recordings", "SSH", "saved", "An unusually"):
                             self.assertIn(promise, page)

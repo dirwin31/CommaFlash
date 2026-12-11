@@ -204,7 +204,7 @@ class Screen:
                     "Could not verify the release. Check Wi-Fi and try again.")
 
     def review(self, result):
-        self.selected, self.plan, self.admission_error = result
+        self.selected, self.plan, self.unavailable = result
         self.show("review")
 
     def report(self, message, done=0, total=0):

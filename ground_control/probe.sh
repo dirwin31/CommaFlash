@@ -2,7 +2,7 @@
 # Read-only. Run locally on AGNOS or stream over an existing SSH connection.
 set -eu
 
-admission_observations() {
+power_observations() {
   printf 'uptime_start_seconds=%s\n' "$(cut -d ' ' -f 1 /proc/uptime)"
   for supply in /sys/class/power_supply/*; do
     [ -d "$supply" ] || continue
@@ -78,8 +78,6 @@ admission_observations() {
   fi
   printf 'display_socket='
   if [ -S /tmp/drmfd.sock ]; then printf 'present\n'; else printf 'absent\n'; fi
-  printf 'qualified_admission_helper='
-  if [ -x /usr/libexec/ground-control-admission ]; then printf 'present\n'; else printf 'absent\n'; fi
   if [ -r /data/params/d/IsOffroad ]; then
     printf 'stored_offroad=%s\n' "$(cat /data/params/d/IsOffroad)"
   fi
@@ -113,16 +111,8 @@ case "${1:-}" in
     awk '!seen[$3]++ { printf "mount\t%s\n", $3 }' /proc/self/mountinfo
     exit
     ;;
-  --admission-observations)
-    printf 'ground-control-admission-observations 1\n'
-    printf 'model='
-    tr -d '\000\n' </sys/firmware/devicetree/base/model
-    printf '\n'
-    admission_observations
-    exit
-    ;;
   "") ;;
-  *) printf 'Usage: probe.sh [--qualification-layout|--admission-observations]\n' >&2; exit 1 ;;
+  *) printf 'Usage: probe.sh [--qualification-layout]\n' >&2; exit 1 ;;
 esac
 
 printf 'Architecture\n'
@@ -161,7 +151,7 @@ for file in /usr/comma/setup /usr/comma/comma.sh /data/continue.sh /data/openpil
   if test -f "$file"; then stat -c '%a %U %n' "$file"; fi
 done
 printf '\nPower and boot evidence\n'
-admission_observations
+power_observations
 printf '\nRequired commands\n'
 command -v python3 openssl nmcli abctl
 openssl version

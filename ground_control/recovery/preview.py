@@ -21,7 +21,7 @@ NETWORKS = (
     (b"Preview Cafe", "Open", -66), (b"Preview network with a rather long name", "WPA2 Personal", -71),
     (b"Preview Garage", "WPA2 Personal", -82),
 )
-BLOCKED = "Installation requires external power, a parked device and stopped userdata writers"
+BLOCKED = "Stop what is still writing userdata: updated (2301)"
 
 
 def device_model(path=MODEL_FILE):

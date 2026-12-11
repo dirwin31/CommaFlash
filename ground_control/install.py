@@ -8,13 +8,12 @@ import pwd
 import re
 import stat
 import subprocess
-import tempfile
 import time
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import slots, userdata, wifi
+from . import slots, userdata, wifi, writers
 from .partitions import InactivePartitions, hardware_model, partition_named
 from .release import atomic_file, file_matches, require
 from .transaction import JOURNAL_FILE, Journal, Phase
@@ -27,17 +26,9 @@ NORMAL_LAUNCHER = b"""#!/bin/bash
 cd /data/openpilot
 exec ./launch_openpilot.sh
 """
-ADMISSION = Path("/usr/libexec/ground-control-admission")
 RESUME_CAPSULE = "resume.pyz"
-MAX_RESUME_CAPSULE = 1024**2
-ADMISSION_MEMBER = "ground_control/admission"
+MAX_RESUME_CAPSULE = 8 * 1024**2
 RESUME_MEMBERS = ("__main__.py", "ground_control/resume.py", "ground_control/release.pub.pem")
-ADMISSION_RESPONSES = {
-    None: ("parked external-power writers-stopped\n",
-           "Installation requires external power, a parked device and stopped userdata writers"),
-    "--protocol": ("ground-control-admission 2\n", "The power and offroad provider lacks trial confirmation support"),
-    "--confirm-trial": ("parked external-power\n", "Trial confirmation requires external power and a parked device"),
-}
 STAGING_LOCK = ".stage.lock"
 
 
@@ -57,57 +48,16 @@ def trusted_file(path, limit):
         return source.read(limit + 1)
 
 
-def admission_source(provider=None):
-    return ADMISSION if provider is None else provider
-
-
-def capsule_admission(data):
-    """Read the one admission provider from a validated resume capsule."""
+def check_resume_capsule(data):
+    """Require a bounded zipapp that can verify the pinned release and resume it."""
     require(0 < len(data) <= MAX_RESUME_CAPSULE, "Ground Control resume capsule exceeds its size limit")
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as capsule:
             names = capsule.namelist()
             require(all(names.count(name) == 1 for name in RESUME_MEMBERS), "Invalid Ground Control resume capsule")
-            require(names.count(ADMISSION_MEMBER) <= 1, "Resume capsule has multiple admission providers")
-            if ADMISSION_MEMBER in names:
-                member = capsule.getinfo(ADMISSION_MEMBER)
-                require(0 < member.file_size <= MAX_RESUME_CAPSULE
-                        and member.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                        and not member.flag_bits & 1, "Invalid resume admission provider")
-                return capsule.read(member)
     except zipfile.BadZipFile:
         raise ValueError("Invalid Ground Control resume capsule") from None
-    return None
-
-
-def prepare_resume_capsule(path, provider=None):
-    """Carry the exact admission helper used by the installer into the trial."""
-    data = trusted_file(path, MAX_RESUME_CAPSULE)
-    bundled = capsule_admission(data)
-    helper = trusted_file(admission_source(provider), MAX_RESUME_CAPSULE)
-    require(len(helper) <= MAX_RESUME_CAPSULE, "Invalid resume admission provider")
-    if bundled is not None:
-        require(bundled == helper, "Resume capsule and installer use different admission providers")
-        return data
-    stream = io.BytesIO(data)
-    member = zipfile.ZipInfo(ADMISSION_MEMBER)
-    member.compress_type = zipfile.ZIP_DEFLATED
-    with zipfile.ZipFile(stream, "a") as capsule:
-        capsule.writestr(member, helper)
-    require(stream.tell() <= MAX_RESUME_CAPSULE, "Ground Control resume capsule exceeds its size limit")
-    return stream.getvalue()
-
-
-@contextmanager
-def resume_admission(path):
-    helper = capsule_admission(trusted_file(path, MAX_RESUME_CAPSULE))
-    if helper is None:
-        yield None
-        return
-    with tempfile.TemporaryDirectory(prefix="ground-control-admission-", dir="/run") as directory:
-        provider = Path(directory, "admission")
-        executable(provider, helper)
-        yield provider
+    return data
 
 
 def private_stage(root, *, create=True):
@@ -124,20 +74,6 @@ def blkid(path, field):
     process = subprocess.run(["/usr/sbin/blkid", "-p", "-s", field, "-o", "value", path],
                              text=True, capture_output=True, timeout=10, check=False)
     return process.stdout.strip() if process.returncode == 0 else ""
-
-
-def verify_admission(provider=None, *, operation=None):
-    provider = admission_source(provider)
-    require(provider.is_file(), "This build lacks a qualified power and offroad provider")
-    status = provider.lstat()
-    require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022,
-            "The power and offroad provider is unsafe")
-    response, error = ADMISSION_RESPONSES[operation]
-    command = [provider]
-    if operation is not None:
-        command.append(operation)
-    status = subprocess.run(command, text=True, capture_output=True, timeout=5, check=False)
-    require(status.returncode == 0 and status.stdout == response, error)
 
 
 @contextmanager
@@ -190,12 +126,6 @@ class InstallFiles:
                     f"Prepared image {image.name} failed verification")
         trusted_file(self.profile, wifi.MAX_KEYFILE)
         trusted_file(self.capsule, MAX_RESUME_CAPSULE)
-
-    def verify_resume_admission(self, provider):
-        bundled = capsule_admission(trusted_file(self.capsule, MAX_RESUME_CAPSULE))
-        if bundled is not None:
-            require(bundled == trusted_file(admission_source(provider), MAX_RESUME_CAPSULE),
-                    "Staged resume capsule uses a different admission provider")
 
     def promote(self, release, uid, gid, guard=lambda: None):
         if os.path.lexists(self.staged_checkout):
@@ -267,11 +197,10 @@ class InstallFiles:
 
 
 class NativePlatform:
-    def __init__(self, files, marker=None, progress=lambda *_: None, admission=None):
+    def __init__(self, files, marker=None, progress=lambda *_: None):
         self.files = files
         self.marker = marker
         self.progress = progress
-        self.admission = admission
         self.layout = None
         self.trial = None
         self.mounts = None
@@ -294,11 +223,11 @@ class NativePlatform:
     def boot_state(self):
         return slots.boot_state()
 
-    def check_admission(self, *, operation=None):
-        verify_admission(self.admission, operation=operation)
+    def check_writers(self):
+        writers.require_writers_stopped(self.files.root)
 
     def preflight(self, release, journal):
-        self.check_admission()
+        self.check_writers()
         require(self.files.root == userdata.DATA and self.files.directory == private_stage(userdata.DATA),
                 "Unexpected Ground Control staging path")
         require(self.filesystem_id() == journal.filesystem_id, "Userdata changed during installation")
@@ -306,8 +235,6 @@ class NativePlatform:
         require(self.mounts is None or current == self.mounts, "Userdata mount layout changed")
         self.mounts = current
         if self.layout is None:
-            self.check_admission(operation="--protocol")
-            self.files.verify_resume_admission(self.admission)
             self.layout = InactivePartitions(release.images, journal.target)
         else:
             self.layout.check()
@@ -315,14 +242,14 @@ class NativePlatform:
     def prepare_write(self, release, journal):
         self.progress("Verifying files")
         self.files.verify_staged(release)
-        self.check_admission()
+        self.check_writers()
         self.files.install_handoff()
         if self.marker:
-            self.check_admission()
+            self.check_writers()
             atomic_file(self.marker, lambda target: target.write(b"prepare\n"))
 
     def make_unbootable(self, target):
-        slots.make_unbootable(target, self.check_admission)
+        slots.make_unbootable(target, self.check_writers)
 
     def verify_unbootable(self, target):
         slots.verify_unbootable(target)
@@ -333,24 +260,24 @@ class NativePlatform:
 
     def write_image(self, slot, image):
         self.progress(f"Writing {image.name}")
-        self.layout.write_image(slot, image, self.files.directory / image.name, self.check_admission)
+        self.layout.write_image(slot, image, self.files.directory / image.name, self.check_writers)
 
     def clean(self):
         self.progress("Removing old userdata")
-        userdata.clean_userdata(self.mounts, self.check_admission)
+        userdata.clean_userdata(self.mounts, self.check_writers)
 
     def install_checkout(self, release):
         self.progress("Installing StarPilot")
         comma = pwd.getpwnam("comma") if Path("/AGNOS").exists() else None
         self.files.promote(release, comma.pw_uid if comma else 1000, comma.pw_gid if comma else 1000,
-                           self.check_admission)
+                           self.check_writers)
 
     def select(self, target):
         self.progress("Selecting trial boot")
         if self.marker:
-            self.check_admission()
+            self.check_writers()
             atomic_file(self.marker, lambda output: output.write(f"trial-{target}\n".encode()))
-        slots.select(target, self.check_admission)
+        slots.select(target, self.check_writers)
 
     def verify_selection(self, target):
         slots.verify_selection(target)
@@ -369,7 +296,6 @@ class NativePlatform:
 
     def mark_successful(self, target):
         self.files.verify_wifi_profile()
-        self.check_admission(operation="--confirm-trial")
         require(self.trial is not None and self.trial.healthy(), "StarPilot trial UI is no longer healthy")
         slots.mark_successful(target)
 

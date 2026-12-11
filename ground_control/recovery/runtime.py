@@ -43,7 +43,7 @@ def trim_python(path, names):
     return [name for name in names if name in IGNORED or name.endswith((".a", ".pyc"))]
 
 
-def assemble(output, public_key, release_base, build_epoch, abctl=None, admission=None):
+def assemble(output, public_key, release_base, build_epoch, abctl=None):
     from ground_control.release import https
 
     require(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64"),
@@ -52,7 +52,6 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
     require(1704067200 <= build_epoch <= 4102444800, "Invalid recovery build timestamp")
     require(https(release_base) and "?" not in release_base, "Use an HTTPS release directory")
     subprocess.run(["openssl", "pkey", "-pubin", "-in", public_key, "-noout"], check=True)
-    require(admission is None or abctl is not None, "A qualified writer requires the AGNOS slot tool")
     slot_tool = None
     if abctl is not None:
         with abctl.open("rb") as source:
@@ -67,12 +66,6 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(slot_tool)
         target.chmod(0o755)
-    if admission is not None:
-        target = runtime / "usr/libexec/ground-control-admission"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(admission, target)
-        target.chmod(0o755)
-        admission = target
 
     for binary in map(Path, EXES):
         copy(binary, runtime)
@@ -100,7 +93,7 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
     package = payload / "ground_control"
     package.mkdir()
     for filename in ("__init__.py", "bench_readback.py", "install.py", "release.py", "partitions.py", "slots.py",
-                     "transaction.py", "trial.py", "userdata.py", "wifi.py"):
+                     "transaction.py", "trial.py", "userdata.py", "wifi.py", "writers.py"):
         shutil.copy2(PROJECT / filename, package / filename)
     recovery = package / "recovery"
     recovery.mkdir()
@@ -109,7 +102,7 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
         shutil.copy2(PROJECT / "recovery" / filename, recovery / filename)
     for executable in ("start", "dhcp"):
         shutil.copy2(PROJECT / "recovery" / executable, payload / executable)
-    build_resume(payload / "resume.pyz", public_key, admission)
+    build_resume(payload / "resume.pyz", public_key)
     shutil.copy2(public_key, payload / "release.pub.pem")
     (payload / "release-url").write_text(release_base.rstrip("/") + "\n")
     (payload / "build-epoch").write_text(f"{build_epoch}\n")
@@ -122,6 +115,5 @@ if __name__ == "__main__":
     parser.add_argument("--release-base", required=True)
     parser.add_argument("--build-epoch", required=True, type=int)
     parser.add_argument("--abctl", type=Path)
-    parser.add_argument("--admission", type=Path)
     args = parser.parse_args()
-    assemble(args.output, args.public_key, args.release_base, args.build_epoch, args.abctl, args.admission)
+    assemble(args.output, args.public_key, args.release_base, args.build_epoch, args.abctl)

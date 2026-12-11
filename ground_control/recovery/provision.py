@@ -61,7 +61,7 @@ class Storage(Protocol):
         """Return the verified userdata partition identity from immutable geometry."""
 
     def preflight(self) -> None:
-        """Check offroad operation, external power and independent recovery boot."""
+        """Check that nothing else is writing userdata."""
 
     def already_formatted(self, filesystem: str) -> bool:
         """Check exact UUID and filesystem integrity without altering storage."""

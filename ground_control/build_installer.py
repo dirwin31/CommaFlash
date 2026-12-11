@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .build_bootstrap import build as build_elf
 from .build_resume import MODULES, bundled_file, verify_resume_public_key, build as build_resume
-from .install import MAX_RESUME_CAPSULE, RESUME_CAPSULE, capsule_admission
+from .install import MAX_RESUME_CAPSULE, RESUME_CAPSULE, check_resume_capsule
 from .recovery.assets import UI_MODULES, build_display
 from .release import CHUNK, MAX_DESCRIPTOR, atomic_file, https, require
 
@@ -39,18 +39,16 @@ def installer_recovery_config(binary):
     """Read the signed installer configuration used by recovery and first-boot verification."""
     try:
         with zipfile.ZipFile(io.BytesIO(binary)) as archive:
-            helper = bundled_file(archive, f"{ASSETS}/admission", MAX_RESUME_CAPSULE, "Factory installer")
             resume = bundled_file(archive, f"{ASSETS}/{RESUME_CAPSULE}", MAX_RESUME_CAPSULE, "Factory installer")
             key = bundled_file(archive, f"{ASSETS}/release.pub.pem", MAX_DESCRIPTOR, "Factory installer")
             url = bundled_file(archive, f"{ASSETS}/release-url", MAX_DESCRIPTOR, "Factory installer")
     except zipfile.BadZipFile as error:
         raise ValueError("Invalid factory installer archive") from error
-    require(capsule_admission(resume) == helper, "Factory installer and its resume worker have different admission providers")
-    verify_resume_public_key(resume, key, "Factory installer")
-    return helper, key, url
+    verify_resume_public_key(check_resume_capsule(resume), key, "Factory installer")
+    return key, url
 
 
-def build(output, public_key, release_base, admission=None):
+def build(output, public_key, release_base):
     require(https(release_base) and "?" not in release_base, "Use an HTTPS release directory")
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -65,10 +63,7 @@ def build(output, public_key, release_base, admission=None):
         assets.mkdir()
         shutil.copyfile(public_key, assets / "release.pub.pem")
         (assets / "release-url").write_text(release_base.rstrip("/") + "\n")
-        if admission is not None:
-            shutil.copyfile(admission, assets / "admission")
-            admission = assets / "admission"
-        build_resume(assets / "resume.pyz", public_key, admission)
+        build_resume(assets / "resume.pyz", public_key)
         build_display(assets, for_agnos=True)
         payload = work / "installer.pyz"
         zipapp.create_archive(work / "app", payload, main="ground_control.mounted:main", compressed=True)
@@ -89,6 +84,5 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--public-key", required=True, type=Path)
     parser.add_argument("--release-base", required=True)
-    parser.add_argument("--admission", type=Path)
     args = parser.parse_args()
-    build(args.output, args.public_key, args.release_base, args.admission)
+    build(args.output, args.public_key, args.release_base)

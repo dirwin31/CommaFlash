@@ -18,7 +18,7 @@ class SlotFlagsTests(unittest.TestCase):
             read.return_value = ({"b": SUCCESS}, {"b": SUCCESS})
             self.assertTrue(slots.successful("b"))
 
-    def test_admission_loss_stops_slot_flag_changes(self):
+    def test_a_new_writer_stops_slot_flag_changes(self):
         for write in (slots.make_unbootable, slots.select):
             with (
                 self.subTest(operation=write.__name__),
@@ -26,8 +26,8 @@ class SlotFlagsTests(unittest.TestCase):
                 patch.object(slots, "selected_slot", return_value="a"),
                 patch.object(slots, "abctl") as abctl,
             ):
-                guard = Mock(side_effect=ValueError("External power was lost"))
-                with self.assertRaisesRegex(ValueError, "External power was lost"):
+                guard = Mock(side_effect=ValueError("Something started writing"))
+                with self.assertRaisesRegex(ValueError, "Something started writing"):
                     write("b", guard)
                 guard.assert_called_once_with()
                 abctl.assert_not_called()
