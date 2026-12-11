@@ -2,6 +2,34 @@
 # Read-only. Run locally on AGNOS or stream over an existing SSH connection.
 set -eu
 
+case "${1:-}" in
+  --qualification-layout)
+    slot=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^androidboot\.slot_suffix=/) print $i }' /proc/cmdline)
+    case "$slot" in
+      androidboot.slot_suffix=_a|androidboot.slot_suffix=_b) slot=${slot##*_} ;;
+      *) printf 'Could not identify one running AGNOS slot\n' >&2; exit 1 ;;
+    esac
+    model=$(tr -d '\000\n' </sys/firmware/devicetree/base/model)
+    printf 'ground-control-layout\t1\nmodel\t%s\nrunning_slot\t%s\n' "$model" "$slot"
+    for partition in /sys/class/block/*; do
+      [ -f "$partition/partition" ] || continue
+      entry=$(readlink -f "$partition")
+      parent=${entry%/*}
+      label=$(sed -n 's/^PARTNAME=//p' "$entry/uevent")
+      case "$label" in
+        xbl_[ab]|xbl_config_[ab]|abl_[ab]|aop_[ab]|devcfg_[ab]|boot_[ab]|system_[ab]) ;;
+        *) label= ;;
+      esac
+      printf 'partition\t%s\t%s\t%s\t%s\t%s\t%s\n' "${entry##*/}" "${parent##*/}" \
+        "$(cat "$entry/dev")" "$(cat "$entry/start")" "$(cat "$entry/size")" "$label"
+    done
+    awk '!seen[$3]++ { printf "mount\t%s\n", $3 }' /proc/self/mountinfo
+    exit
+    ;;
+  "") ;;
+  *) printf 'Usage: probe.sh [--qualification-layout]\n' >&2; exit 1 ;;
+esac
+
 printf 'Architecture\n'
 uname -m
 printf '\nDevice model\n'

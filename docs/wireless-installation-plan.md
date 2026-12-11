@@ -228,7 +228,15 @@ python3 -m ground_control.deploy <output-directory> --channel stable \
   --public-key <key> --base <https-endpoint> --qualification-template > qualification.stable.json
 ```
 
-Keep measurements, before-and-after partition hashes, and observed outcomes in the bench record. Leave a test `null` until the bench runs it, record a failure as `false`, and record `true` only after it passes on hardware with that exact candidate. Use `--qualification qualification.stable.json` to check the completed report locally. A read-only probe can establish geometry and capacity before testing starts.
+Keep measurements, before-and-after partition hashes, and observed outcomes in the bench record. Leave a test `null` until the bench runs it, record a failure as `false`, and record `true` only after it passes on hardware with that exact candidate. Use `--qualification qualification.stable.json` to check the completed report locally. Capture the bench unit’s partition layout before destructive testing. Use an existing SSH connection and the local signed candidate.
+
+```sh
+ssh <bench-comma> 'sh -s -- --qualification-layout' < ground_control/probe.sh > layout.tsv
+python3 -m ground_control.deploy <output-directory> --channel stable \
+  --public-key <key> --base <https-endpoint> --qualification-layout layout.tsv > layout.stable.json
+```
+
+Keep the raw capture with the generated JSON. The check selects the firmware for the observed model, verifies unique target labels and devices, checks capacity and overlapping extents in both slots, and rejects mounted inactive targets. The JSON records the signed candidate hashes, capture SHA‑256, running slot, and expected image digest and size for each partition. Hardware qualification results stay pending until the bench performs the corresponding tests.
 
 | Field under each model | Required results |
 | --- | --- |

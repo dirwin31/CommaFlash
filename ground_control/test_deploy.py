@@ -131,6 +131,47 @@ class DeploymentTests(unittest.TestCase):
 
             draft = json.loads(template.stdout)
             self.assertEqual(draft, {**pointer, "models": pending(evidence["models"])})
+            layout = directory / "layout.tsv"
+            rows = ["ground-control-layout\t1", "model\tcomma tici", "running_slot\ta", "mount\t8:1"]
+            for index, (slot, image) in enumerate(((slot, image) for slot in ("a", "b") for image in PARTITIONS), 1):
+                rows.append(f"partition\tsda{index}\tsda\t8:{index}\t{index * 32}\t16\t{image}_{slot}")
+            layout.write_text("\n".join(rows) + "\n")
+            observed = subprocess.run([*base_command, "--qualification-layout", layout],
+                                      text=True, capture_output=True, check=True)
+            result = json.loads(observed.stdout)
+            self.assertEqual({key: result[key] for key in pointer}, pointer)
+            self.assertEqual(result["layout_sha256"], sha(layout.read_bytes()))
+            self.assertEqual((result["model"], result["channel"], result["inactive_slot"]), ("comma tici", "stable", "b"))
+            abl = result["partitions"]["b"]["abl"]
+            self.assertEqual(abl["image_sha256"], sha(b"c3/abl"))
+            self.assertEqual(abl["partition_bytes"], 16 * 512)
+            self.assertNotIn("models", result)
+            with self.subTest(layout="inactive partition mounted"):
+                layout.write_text("\n".join([*rows, "mount\t8:8"]) + "\n")
+                with self.assertRaisesRegex(ValueError, "target partition for xbl is mounted"):
+                    deploy.qualification_layout(publication, layout)
+            with self.subTest(layout="overlaps an unlabeled partition"):
+                overlap = "partition\tsda15\tsda\t8:15\t263\t8\t"
+                layout.write_text("\n".join([*rows, overlap]) + "\n")
+                with self.assertRaisesRegex(ValueError, "Target partition for xbl overlaps"):
+                    deploy.qualification_layout(publication, layout)
+            with self.subTest(layout="duplicate device"):
+                duplicate = "partition\tother\tsda\t8:8\t4096\t8\t"
+                layout.write_text("\n".join([*rows, duplicate]) + "\n")
+                with self.assertRaisesRegex(ValueError, "duplicate devices"):
+                    deploy.qualification_layout(publication, layout)
+            with self.subTest(layout="image exceeds partition"):
+                variant = publication.variants["comma tici"]
+                images = (replace(variant.images[0], raw_size=16 * 512 + 1), *variant.images[1:])
+                too_large = replace(publication, variants={"comma tici": replace(variant, images=images)})
+                layout.write_text("\n".join(rows) + "\n")
+                with self.assertRaisesRegex(ValueError, "Insufficient partition capacity for xbl"):
+                    deploy.qualification_layout(too_large, layout)
+            upload = subprocess.run([*base_command, "--qualification-layout", layout, "--upload"],
+                                    text=True, capture_output=True)
+            self.assertEqual(upload.returncode, 1)
+            self.assertIn("Hardware report generation cannot upload a release", upload.stderr)
+
             report.write_text(template.stdout)
             command = [*base_command, "--qualification", report]
             unfinished = subprocess.run(command, text=True, capture_output=True)

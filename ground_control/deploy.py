@@ -16,10 +16,11 @@ from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from pathlib import Path
 
+from .bench import qualification_layout
 from .build_installer import verify_installer
 from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_recovery_tools
 from .release import (
-    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, digest, expand_image, https, require, transfer_verified,
+    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, Release, digest, expand_image, https, require, transfer_verified,
     verify_descriptor,
 )
 
@@ -63,6 +64,7 @@ class Publication:
     recovery: bool
     upstream: dict[Artifact, str]
     recovery_boots: dict[Image, str] = field(default_factory=dict)
+    variants: dict[str, Release] = field(default_factory=dict)
 
 
 def read_json(path, limit=4096):
@@ -80,8 +82,8 @@ def collect(directory, public_key, channel, base):
     signature = File.from_path(directory / "release.sig")
     require(metadata.size <= MAX_DESCRIPTOR and signature.size == 64, "Release metadata exceeds the size limit")
     data, sig = metadata.path.read_bytes(), signature.path.read_bytes()
-    variants = [verify_descriptor(data, sig, public_key, channel, model) for model in MODELS]
-    release = variants[0]
+    variants = {model: verify_descriptor(data, sig, public_key, channel, model) for model in MODELS}
+    release = next(iter(variants.values()))
     require(release.trial_protocol == 1, "StarPilot revision lacks the first-boot handoff")
     releases = {f"gc-release-{release.revision}-{release.descriptor_sha256}": (metadata, signature)}
     pointer = {"revision": release.revision, "descriptor_sha256": release.descriptor_sha256}
@@ -98,7 +100,7 @@ def collect(directory, public_key, channel, base):
     include("checkout.pack", "checkout.pack", release.checkout)
     upstream = {}
     recovery_boots = {}
-    for model, variant in zip(MODELS, variants, strict=True):
+    for model, variant in variants.items():
         for image in variant.images:
             if release.recovery and image.name == "boot":
                 include(f"boot-recovery-{image.raw_sha256}.xz", "boot.xz", image.artifact)
@@ -114,7 +116,7 @@ def collect(directory, public_key, channel, base):
         pointer["installer_sha256"] = installer.sha256
     require(read_json(directory / "channel.json") == pointer, "Channel pointer differs from signed metadata")
     return Publication(release.revision, release.descriptor_sha256, releases, pointer, release.recovery, upstream,
-                       recovery_boots)
+                       recovery_boots, variants)
 
 
 def qualification_template(publication):
@@ -317,12 +319,14 @@ def main():
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
     report.add_argument("--qualification-template", action="store_true", help="print an empty report for the signed candidate")
+    report.add_argument("--qualification-layout", type=Path, help="check a read-only probe layout against the signed candidate")
     args = parser.parse_args()
     try:
         bundle = collect(args.directory, args.public_key, args.channel, args.base)
         require(not args.activate or args.upload and args.qualification is not None,
                 "Channel activation requires upload and hardware qualification")
-        require(not args.qualification_template or not args.upload, "Hardware report generation cannot upload a release")
+        report_requested = args.qualification_template or args.qualification_layout is not None
+        require(not report_requested or not args.upload, "Hardware report generation cannot upload a release")
         if args.qualification is not None:
             qualify(bundle, read_json(args.qualification, MAX_DESCRIPTOR))
         if args.verify_recovery_tools or (args.activate and bundle.recovery):
@@ -341,8 +345,12 @@ def main():
         if args.activate:
             verify_current_revision(args.channel, bundle.revision)
             github.activate(args.channel, bundle.pointer)
-        result = qualification_template(bundle) if args.qualification_template else bundle.pointer
-        print(json.dumps(result, sort_keys=True, indent=2 if args.qualification_template else None))
+        result = bundle.pointer
+        if args.qualification_template:
+            result = qualification_template(bundle)
+        elif args.qualification_layout is not None:
+            result = qualification_layout(bundle, args.qualification_layout)
+        print(json.dumps(result, sort_keys=True, indent=2 if report_requested else None))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
 
