@@ -95,7 +95,7 @@ Also unverified on hardware: UFS slot changes from recovery, a clean checkout on
 | AGNOS 20.8.3 | From the complete AGNOS Docker image, the installer, preview and resume worker load their screen library and fonts. The factory ELF runs from `/tmp/installer` as `comma`, elevates through stock `sudo`, and reaches argument parsing. The copied Wi-Fi stack runs `wifi.sh` and starts all four daemons. Stock NetworkManager accepts profiles for open and WPA2 Personal networks. |
 | Recovery size | The rebuilt ramdisk is 20,749,042 bytes. The signed boot image is 66,447,360 bytes and fits within the comma four's 67,108,864-byte boot partitions. The ramdisk fits the bootloader's 22,020,096-byte ceiling. |
 | Settings lifecycle | All 20 checks pass with the Ubuntu lab and with the complete AGNOS 20.8.3 image using its stock systemd, sudo policy, and service definitions. |
-| Recovery and trial boot | All 39 QEMU scenarios passed across the combined run and a rerun of the last two scenarios after a timeout during the Docker image import. The new scenarios cover HTTPS installation with mounted AGNOS userdata and a fresh boot after an interruption during a real userdata deletion. The pinned slot tool passed both slot directions, both sector sizes, and an interrupted UFS activation. QEMU uses a generic kernel, virtual slot state, and a fixture UI acknowledgment. |
+| Recovery and trial boot | All 40 QEMU scenarios passed across the combined run and focused reruns. The latest case cuts after the trial marker is written and confirms that recovery asks for USB while preserving both slots and the journal. The pinned slot tool passed both slot directions, both sector sizes, and an interrupted UFS activation. QEMU uses a generic kernel, virtual slot state, and a fixture UI acknowledgment. |
 | Companion patches | Both patched checkouts pass Python parsing and `bash -n` on the launcher. The patched frame callback and the updater and Panda gates passed with a simulated UI state. The pinned upstream revisions are Stable `8809f9fdffc48efffd4d386127d96e86489adcb0` and Testing `094fdf7a0e60d2d465a7f4790f01a1bf4ea570f6`. Testing advanced during the audit. |
 | Release packaging | Both candidates passed offline checkout reconstruction, matching Factory and Settings installer bytes, and verified AGNOS boot signatures and bundled recovery tools. The Pages route handler served the exact signed ELF with a simulated upstream. Production staging code resolved both signed candidates over isolated HTTPS, downloaded the declared AGNOS payloads, reconstructed the checkout, and verified every raw image hash for Stable on comma four and Testing on comma 3. |
 | Owner's comma four | Read-only probes verified layout, filesystem types, AGNOS identifiers, the shipped `abctl` hash, `fts_ts` and its `input2` tap counter. StarPilot and `magic.service` were active. |
@@ -111,7 +111,7 @@ The latest packaged candidates are in `.work/full-branch-audit/{stable,testing}/
 
 - `qualification-{stable,testing}.json` are pending hardware reports. The local qualification check rejects both while those fields are pending.
 - `live-layout-{stable,testing}.json` matches each candidate to the fresh read-only layout capture in `device-layout.tsv`. The device remains on its existing installation.
-- `qemu-final.log`, `qemu-final-recheck.log`, `settings-stock-agnos.log`, and `full-stock-networkmanager.log` record the environment and scenario results. `verify-{stable,testing}.log`, `candidate-routes.log`, `staging-candidates.log`, `device-probe.txt`, and `device-firmware-touch.txt` record the candidate, delivery, and device checks.
+- `qemu-final.log`, `qemu-final-recheck.log`, `activation-marker-qemu.log`, `settings-stock-agnos.log`, and `full-stock-networkmanager.log` record the environment and scenario results. `verify-{stable,testing}.log`, `candidate-routes.log`, `staging-candidates.log`, `device-probe.txt`, and `device-firmware-touch.txt` record the candidate, delivery, and device checks.
 
 ## Still to do
 
@@ -189,7 +189,7 @@ python3 -B ground_control/integration/check_settings_handoff.py \
 
 ### Isolated bench HTTPS site
 
-Build the candidates with the bench site's HTTPS release endpoint and bench release signing key. The hostname and certificate chain must work with the AGNOS trust store. The export writes the verified artifacts, both channel pointers, and the Stable factory installer into a new local document root. It checks that each checkout contains the corresponding installer and that each recovery image contains the expected boot signature, slot tool, and release configuration. The export uses no production publishing credentials.
+Build the candidates with the bench site's `/ground-control` HTTPS release endpoint and bench release signing key. The hostname and certificate chain must work with the AGNOS trust store. The export writes the verified artifacts, both channel pointers, and the Stable factory installer into a new local document root. It checks that each checkout contains the corresponding installer and that each recovery image contains the expected boot signature, slot tool, and release configuration. The export uses no production publishing credentials.
 
 ```sh
 audit=.work/full-branch-audit
@@ -199,3 +199,5 @@ python3 -B -m ground_control.bench_export "$audit/bench-site" \
 ```
 
 The example uses the existing local audit candidates. Serve its document root with the isolated HTTPS lab configuration for `flash.example.org`. For a device, choose the bench hostname first and rebuild the candidates for that endpoint. The existing AGNOS image mirrors remain part of the signed descriptor. See `bench-export.log`, `bench-https.log`, and `bench-stage.log` in the audit directory.
+
+The isolated site passed full staging for Stable on comma four and Testing on comma 3, including all seven expanded image hashes and the checkout. The stock AGNOS 20.8.3 container fetched and launched the exact exported Factory installer as the `comma` user. Both hardware qualification reports remain pending and were rejected by the production qualification check.
