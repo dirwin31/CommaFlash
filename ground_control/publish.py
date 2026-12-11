@@ -12,7 +12,7 @@ import urllib.request
 from http.client import IncompleteRead
 from pathlib import Path
 
-from .build_installer import verify_installer
+from .build_installer import CHECKOUT_INSTALLER, verify_installer
 from .release import (
     CHUNK, MAX_ARTIFACT, PARTITIONS, HTTPSRedirect, Image, atomic_file,
     download, expand_image, git, https, materialize_checkout, require, tree_budget, verify_descriptor,
@@ -122,7 +122,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
         settings = git(repo, "show", f"{revision}:openpilot/starpilot/ground_control.py")
         require(b"trial_updates_allowed()" in settings and b'"--from-settings"' in settings,
                 "Recovery releases require the StarPilot Settings handoff")
-        installer_entry = git(repo, "ls-tree", revision, "--", "openpilot/starpilot/ground-control-installer")
+        installer_entry = git(repo, "ls-tree", revision, "--", CHECKOUT_INSTALLER)
         require(installer_entry.startswith(b"100755 blob "), "Recovery releases require an executable StarPilot installer")
     env = git(repo, "show", f"{revision}:launch_env.sh").decode()
     match = re.search(r"^\s*export AGNOS_VERSION=[\"']?(\d+(?:\.\d+)+)[\"']?\s*$", env, re.M)
@@ -140,7 +140,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             pack_hash = hashlib.file_digest(source, "sha256").hexdigest()
         installer = None
         try:
-            binary = git(repo, "show", f"{revision}:openpilot/starpilot/ground-control-installer", stderr=subprocess.DEVNULL)
+            binary = git(repo, "show", f"{revision}:{CHECKOUT_INSTALLER}", stderr=subprocess.DEVNULL)
         except subprocess.CalledProcessError:
             binary = None
         require(not recovery or binary is not None, "Recovery releases require the factory and Settings installer")

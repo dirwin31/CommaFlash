@@ -19,7 +19,7 @@ from .install import ADMISSION_MEMBER, RESUME_MEMBERS
 from .recovery import boot_image
 from .recovery.boot_image import ABCTL_ENTRY, HEADER, SIGNATURE_BYTES, align
 from .recovery.build import Newc
-from .release import Artifact, Image, MODELS, PARTITIONS
+from .release import Artifact, Image, MODELS, PARTITIONS, Release, git, tree_budget
 
 BASE = "https://flash.example.org/ground-control"
 
@@ -29,6 +29,55 @@ def sha(data):
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_checkout_installer_must_match_the_executable_factory_asset(self):
+        variants = {
+            "matching": "",
+            "different bytes": "Settings and signed factory installers differ",
+            "without execute bit": "lacks an executable Settings installer",
+            "symbolic link": "lacks an executable Settings installer",
+        }
+        for case, error in variants.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                directory = Path(work)
+                detached = directory / "installer"
+                detached.write_bytes(b"one signed installer")
+                factory = deploy.File.from_path(detached)
+                source = directory / "source"
+                source.mkdir()
+                git(source, "init", "-q", "--template=")
+                launcher = source / "launch_openpilot.sh"
+                launcher.write_text("#!/bin/sh\n")
+                launcher.chmod(0o755)
+                installer = source / "openpilot/starpilot/ground-control-installer"
+                installer.parent.mkdir(parents=True)
+                if case == "symbolic link":
+                    retained = source / "fixture-installer"
+                    retained.write_bytes(detached.read_bytes())
+                    retained.chmod(0o755)
+                    installer.symlink_to("../../fixture-installer")
+                else:
+                    installer.write_bytes(b"two signed installer" if case == "different bytes" else detached.read_bytes())
+                    installer.chmod(0o644 if case == "without execute bit" else 0o755)
+                git(source, "add", ".")
+                git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "Fixture")
+                revision = git(source, "rev-parse", "HEAD").strip().decode()
+                packed = directory / "checkout.pack"
+                packed.write_bytes(subprocess.check_output(
+                    ["git", "-C", source, "pack-objects", "--revs", "--stdout"], input=f"{revision}\n".encode(),
+                ))
+                pack = deploy.File.from_path(packed)
+                size, entries = tree_budget(source, revision)
+                release = Release("b" * 64, "stable", revision, "1.2", Artifact((BASE,), pack.size, pack.sha256),
+                                  size, entries, (), model="comma mici")
+                publication = deploy.Publication(revision, release.descriptor_sha256, {
+                    f"gc-file-{factory.sha256}": (factory,), f"gc-file-{pack.sha256}": (pack,),
+                }, {"installer_sha256": factory.sha256}, True, {}, variants={release.model: release})
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        deploy.verify_checkout_installer(publication)
+                else:
+                    deploy.verify_checkout_installer(publication)
+
     def test_serving_plan_uses_only_signed_files_and_checks_exact_qualification(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
@@ -382,6 +431,7 @@ class DeploymentTests(unittest.TestCase):
             patch.object(deploy, "verify_upstream") as upstream,
             patch.object(deploy, "verify_current_revision"),
             patch.object(deploy, "verify_recovery_prerequisites") as prerequisites,
+            patch.object(deploy, "verify_checkout_installer") as checkout,
             patch.object(deploy, "qualify"),
             patch.object(deploy, "read_json"),
             patch.object(deploy, "Github") as github,
@@ -399,6 +449,10 @@ class DeploymentTests(unittest.TestCase):
             prerequisites.assert_called_once_with(publication, check_tools=False)
             prerequisites.reset_mock()
             github.assert_not_called()
+            with patch.object(sys, "argv", [*args, "--verify-checkout"]):
+                deploy.main()
+            checkout.assert_called_once_with(publication)
+            github.assert_not_called()
             with (
                 patch.object(sys, "argv", [*args, "--qualification-template", "--upload", "--repo", "StarPilotHQ/flash"]),
                 self.assertRaises(SystemExit) as stopped,
@@ -414,6 +468,12 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(stopped.exception.code, 1)
             github.assert_not_called()
             prerequisites.side_effect = None
+            checkout.side_effect = ValueError("Settings installer differs")
+            with patch.object(sys, "argv", activation), self.assertRaises(SystemExit) as stopped:
+                deploy.main()
+            self.assertEqual(stopped.exception.code, 1)
+            github.assert_not_called()
+            checkout.side_effect = None
             upstream.side_effect = ValueError("No AGNOS mirror served the signed bytes")
             with patch.object(sys, "argv", activation), self.assertRaises(SystemExit) as stopped:
                 deploy.main()

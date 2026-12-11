@@ -17,11 +17,11 @@ from http.client import IncompleteRead
 from pathlib import Path
 
 from .bench import qualification_layout, qualification_preservation, qualification_readback
-from .build_installer import MAX_INSTALLER, installer_recovery_config, verify_installer
+from .build_installer import CHECKOUT_INSTALLER, MAX_INSTALLER, installer_recovery_config, verify_installer
 from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_boot_signature, verify_recovery_tools
 from .release import (
-    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, Release, digest, expand_image, https, require, transfer_verified,
-    verify_descriptor,
+    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, Release, digest, expand_image, file_matches, https,
+    materialize_checkout, require, transfer_verified, verify_descriptor,
 )
 
 CHANNEL_BRANCH = "ground-control-channels"
@@ -283,18 +283,38 @@ def verify_upstream(publication):
             raise ValueError(f"No AGNOS mirror served the signed bytes for {label}")
 
 
+def signed_factory_installer(publication):
+    sha256 = publication.pointer.get("installer_sha256")
+    assets = publication.releases.get(f"gc-file-{sha256}", ())
+    require(digest(sha256) and len(assets) == 1 and assets[0].name == "installer" and assets[0].sha256 == sha256,
+            "The signed candidate must include a factory installer")
+    return assets[0]
+
+
+def verify_checkout_installer(publication):
+    """Rebuild the pinned checkout offline and verify the installer Settings will open."""
+    installer = signed_factory_installer(publication)
+    require(publication.variants, "The signed candidate has no checkout metadata")
+    release = next(iter(publication.variants.values()))
+    pack, = publication.releases[f"gc-file-{release.checkout.sha256}"]
+    with tempfile.TemporaryDirectory() as work:
+        checkout = Path(work).resolve() / "checkout"
+        materialize_checkout(pack.path, release, checkout)
+        settings_installer = checkout / CHECKOUT_INSTALLER
+        require(settings_installer.is_file() and settings_installer.resolve(strict=True) == settings_installer
+                and os.access(settings_installer, os.X_OK), "The signed checkout lacks an executable Settings installer")
+        require(file_matches(settings_installer, installer.size, installer.sha256),
+                "The Settings and signed factory installers differ")
+
+
 def verify_recovery_prerequisites(publication, *, check_tools=True):
     require(publication.recovery_boots, "The signed candidate has no recovery boot image")
     if check_tools:
-        installer_sha256 = publication.pointer.get("installer_sha256")
-        assets = publication.releases.get(f"gc-file-{installer_sha256}", ())
-        require(digest(installer_sha256) and len(assets) == 1 and assets[0].name == "installer",
-                "Recovery activation requires the signed factory installer")
-        asset = assets[0]
-        with asset.path.open("rb") as source:
+        installer = signed_factory_installer(publication)
+        with installer.path.open("rb") as source:
             binary = source.read(MAX_INSTALLER + 1)
-        require(len(binary) <= MAX_INSTALLER and len(binary) == asset.size
-                and hashlib.sha256(binary).hexdigest() == installer_sha256, "Factory installer differs from its signed declaration")
+        require(len(binary) <= MAX_INSTALLER and len(binary) == installer.size
+                and hashlib.sha256(binary).hexdigest() == installer.sha256, "Factory installer differs from its signed declaration")
         factory_admission, public_key, release_url = installer_recovery_config(binary)
     with tempfile.TemporaryDirectory() as work:
         raw = Path(work, "boot.img")
@@ -328,6 +348,8 @@ def main():
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--activate", action="store_true")
     parser.add_argument("--verify-serving", action="store_true", help="check staged public assets and AGNOS mirrors")
+    parser.add_argument("--verify-checkout", action="store_true",
+                        help="rebuild the signed checkout offline and verify the Settings installer")
     parser.add_argument("--verify-boot-signatures", action="store_true",
                         help="verify recovery boot signatures against the AGNOS boot public key")
     parser.add_argument("--verify-recovery-tools", action="store_true",
@@ -355,6 +377,8 @@ def main():
             verify_recovery_prerequisites(bundle)
         elif args.verify_boot_signatures:
             verify_recovery_prerequisites(bundle, check_tools=False)
+        if args.verify_checkout or args.activate:
+            verify_checkout_installer(bundle)
         if args.activate:
             verify_current_revision(args.channel, bundle.revision)
         if args.upload:

@@ -17,6 +17,7 @@ from .release import CHUNK, MAX_DESCRIPTOR, atomic_file, https, require
 ROOT = Path(__file__).resolve().parent
 ASSETS = "ground_control/assets"
 MAX_INSTALLER = 32 * CHUNK
+CHECKOUT_INSTALLER = "openpilot/starpilot/ground-control-installer"
 
 
 def verify_installer(binary, public_key, release_base):
