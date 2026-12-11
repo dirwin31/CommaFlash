@@ -81,6 +81,8 @@ These remain. The admission check currently stops every install at the review pa
 | Recovery Wi-Fi | The modem and WLAN userspace that AGNOS's `wifi.sh` starts is missing, so recovery cannot bring Wi-Fi up. |
 | Publishing | Only `deploy.py --activate` writes a channel pointer, and it requires full qualification. There is no way to publish a test candidate for a bench unit. |
 
+Two of the fixes have not been exercised: leaving the throttled CPU group needs a real AGNOS system with `/dev/cpusets`, and no test runs the patched StarPilot `ui.py`. The new health check condition passed a simulation of the publish loop on the AGNOS rootfs, with Panda held. The screen library and bundled libraries are built against Ubuntu 24.04 and have only been loaded on AGNOS 20.8.3, so an older or factory-fresh AGNOS may refuse them.
+
 Unverified on hardware: the UFS boot-slot query on `/dev/sdb`, a clean checkout on a second trial boot, the trial environment under `sudo` and `runuser`, and whether 150 seconds covers a cold first boot.
 
 ## Verified checkpoint

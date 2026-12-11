@@ -102,7 +102,7 @@ index 07f7875..259d887 100755
  def main():
    device_type = HARDWARE.get_device_type() if COMMA_HARDWARE else ""
    camera_core_ui = device_type in ("mici", "tici", "tizi")
-@@ -92,9 +103,21 @@ def main():
+@@ -92,9 +103,22 @@ def main():
    close_layout = getattr(layout, "close", None)
    try:
      poll_arabesque = getattr(layout, "poll_arabesque", None) if BIG_UI else None
@@ -115,7 +115,8 @@ index 07f7875..259d887 100755
 +      nonlocal trial_notified
 +      if finish_wake is not None:
 +        finish_wake()
-+      if not trial_notified and ui_state.sm.all_alive(["deviceState"]) and ui_state.sm.all_valid(["deviceState"]) and ui_state.is_offroad():
++      sm = ui_state.sm
++      if not trial_notified and sm.seen["deviceState"] and sm.all_alive(["deviceState"]) and sm.all_valid(["deviceState"]) and ui_state.is_offroad():
 +        trial_notified = notify_ground_control(trial_socket, trial_token)
 +
      for should_render, frame_time, cpu_time in gui_app.render(
