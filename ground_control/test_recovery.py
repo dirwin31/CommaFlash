@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from ground_control.recovery import install as recovery_install
+from ground_control.recovery import storage as recovery_storage
 from ground_control.recovery.ui import Screen, Slide
 from ground_control.recovery.install import Cancellation, InstallCancelled
 from ground_control.recovery.network import parse_scan, psk_for
@@ -52,6 +53,38 @@ class FixtureStorage:
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_admission_loss_prevents_writable_userdata_mount(self):
+        fs_id = "a8856110-928f-4a6c-acdd-b67f4ad155f2"
+        partition = SimpleNamespace(path=Path("/dev/userdata"), start=512, size=8192)
+        admission = Mock(side_effect=ValueError("External power was lost"))
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.object(recovery_storage, "partition_named", return_value=partition),
+            patch.object(recovery_storage, "blkid", return_value=fs_id),
+            patch.object(recovery_storage.os, "geteuid", return_value=0),
+            patch.object(recovery_storage, "independent_recovery", return_value=True),
+            patch.object(recovery_storage.subprocess, "run") as mount,
+        ):
+            storage = recovery_storage.RecoveryStorage("comma mici", admission, Path(work))
+            storage.live_mount = Path(work, "data")
+            with self.assertRaisesRegex(ValueError, "External power was lost"):
+                storage.mount(fs_id)
+            admission.assert_called_once_with()
+            mount.assert_not_called()
+
+    def test_admission_loss_prevents_creating_and_mounting_recording_path(self):
+        admission = Mock(side_effect=ValueError("External power was lost"))
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.object(recovery_storage, "recording_identity", return_value="recording-id"),
+            patch.object(recovery_storage.subprocess, "run") as mount,
+        ):
+            root = Path(work)
+            with self.assertRaisesRegex(ValueError, "External power was lost"):
+                recovery_storage.mount_recordings(root, "recording-id", admission)
+            self.assertFalse((root / "media").exists())
+            mount.assert_not_called()
+
     def test_startup_offers_saved_install_before_wifi(self):
         for saved in ((fixture_release(), "review", ""), None):
             with self.subTest(saved=saved is not None):

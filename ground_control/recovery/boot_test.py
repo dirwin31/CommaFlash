@@ -1,6 +1,7 @@
 """Boot the production early-init script in isolated ARM64 QEMU guests."""
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ from .build import build
 BUSYBOX = Path("/usr/local/bin/ground-control-busybox")
 VM_KERNEL = Path("/boot/vmlinuz-virt")
 VOLUME_SIZE = 8 * 1024**2
+EXT4_INCOMPAT_OFFSET = 1024 + 0x60
+EXT4_NEEDS_RECOVERY = 0x4
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
                  "install-finish-cut": "finish", "install-confirm-cut": "confirm",
@@ -111,8 +114,8 @@ SCENARIOS = (
     Scenario("trial target", "normal b", slot="b", marker="trial-b"),
     Scenario("failed trial fallback", "recovery interrupted-install", marker="trial-b"),
     Scenario("explicit recovery", "recovery requested", explicit=True),
-    Scenario("delayed fifth tap", "recovery requested", taps="fifth"),
-    Scenario("four taps", "normal a", taps="four"),
+    Scenario("delayed fifth tap", "recovery requested", taps="fifth", system="dirty"),
+    Scenario("four taps", "normal a", taps="four", system="dirty"),
     Scenario("provision after a process cut", "recovery provision-resumed", userdata="corrupt", provision="format"),
     Scenario("provision after a truncated download", "recovery provision-download-resumed",
              userdata="corrupt", provision="download"),
@@ -180,10 +183,20 @@ def kernel_image(output):
     raise ValueError("Could not extract the ARM64 test kernel Image")
 
 
-def ext4(path, tree, size=VOLUME_SIZE):
+def ext4(path, tree, size=VOLUME_SIZE, *, dirty=False):
     with path.open("wb") as volume:
         volume.truncate(size)
-    subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", tree, path], check=True)
+    command = ["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", tree]
+    if dirty:
+        command += ["-O", "^metadata_csum"]
+    subprocess.run([*command, path], check=True)
+    if dirty:
+        with path.open("r+b") as volume:
+            # Set EXT4_FEATURE_INCOMPAT_RECOVER in s_feature_incompat.
+            volume.seek(EXT4_INCOMPAT_OFFSET)
+            flags = int.from_bytes(volume.read(4), "little")
+            volume.seek(EXT4_INCOMPAT_OFFSET)
+            volume.write((flags | EXT4_NEEDS_RECOVERY).to_bytes(4, "little"))
 
 
 def system_volume(directory, slot, state):
@@ -202,7 +215,7 @@ def system_volume(directory, slot, state):
         executable(tree / "sbin/init", NORMAL)
     image = directory / f"system_{slot}.ext4"
     if state != "corrupt":
-        ext4(image, tree)
+        ext4(image, tree, dirty=state == "dirty")
     return image
 
 
@@ -256,13 +269,13 @@ def fixture_disk(directory, scenario):
                 drive.seek(partitions[label])
                 with volume.open("rb") as source:
                     shutil.copyfileobj(source, drive)
-    return image
+    return image, partitions
 
 
 def run(scenario, kernel, ramdisk, workspace):
     directory = workspace / scenario.name.replace(" ", "-")
     directory.mkdir()
-    disk = fixture_disk(directory, scenario)
+    disk, partitions = fixture_disk(directory, scenario)
     common = "console=ttyAMA0 rdinit=/lab-init quiet panic=1"
     install_test = scenario.provision in INSTALL_CASES
     if install_test:
@@ -277,7 +290,7 @@ def run(scenario, kernel, ramdisk, workspace):
         arguments += " ground_control.recovery=1"
     if scenario.taps:
         arguments += f" ground_control.test_taps={scenario.taps}"
-    snapshot = "off" if scenario.provision else "on"
+    snapshot = "off" if scenario.provision or scenario.system == "dirty" else "on"
     command = [
         "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72", "-m", "512",
         "-nodefaults", "-nic", "none", "-display", "none", "-serial", "stdio", "-monitor", "none",
@@ -323,6 +336,17 @@ def run(scenario, kernel, ramdisk, workspace):
         boot(command, f"{arguments} ground_control.test_provision={cut}", directory / "cut.log", f"recovery provision-{cut}")
         arguments += f" ground_control.test_provision={resume}"
     boot(command, arguments, directory / "boot.log", scenario.expected, timeout=90 if install_test else 45)
+    if scenario.system == "dirty":
+        with disk.open("rb") as backing:
+            backing.seek(partitions[f"system_{scenario.slot}"])
+            contents = backing.read(VOLUME_SIZE)
+        baseline = hashlib.sha256((directory / f"system_{scenario.slot}.ext4").read_bytes()).digest()
+        unchanged = hashlib.sha256(contents).digest() == baseline
+        flags = int.from_bytes(contents[EXT4_INCOMPAT_OFFSET:EXT4_INCOMPAT_OFFSET + 4], "little")
+        recovered = not flags & EXT4_NEEDS_RECOVERY
+        expected_replay = scenario.expected.startswith("normal ")
+        if unchanged == expected_replay or recovered != expected_replay:
+            raise RuntimeError(f"Unexpected system journal replay for {scenario.name}")
     print(f"{scenario.name} passed", flush=True)
 
 

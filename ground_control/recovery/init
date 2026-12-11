@@ -95,6 +95,7 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
 
   if recovery_taps 0; then recovery=requested; fi
 
+  # Replay the cache journal so an interrupted install cannot hide its committed marker.
   if [ -b "$cache" ] && mount -t ext4 -o ro,nosuid,nodev,noexec "$cache" /run/ground-control-cache; then
     if [ -f /run/ground-control-cache/ground-control/pending ]; then
       marker="$(sed -n '1p' /run/ground-control-cache/ground-control/pending)"
@@ -114,17 +115,18 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
     recovery=userdata-unavailable
   fi
 
-  if [ -z "$recovery" ] && [ "$system" = "$root" ] && mount -t ext4 -o ro "$system" /newroot; then
-    if normal_root_ready; then
-      # Fast storage discovery can finish before the user has time to tap.
-      if recovery_taps 4; then
-        recovery=requested
-      else
+  if [ -z "$recovery" ] && [ "$system" = "$root" ]; then
+    # Even a read-only ext4 system mount can replay the journal. Wait for
+    # the startup gesture before attempting the normal AGNOS mount.
+    if recovery_taps 4; then
+      recovery=requested
+    elif mount -t ext4 -o ro "$system" /newroot; then
+      if normal_root_ready; then
         handoff || true
       fi
-    fi
-    if ! umount /newroot; then
-      printf 'Ground Control could not unmount the failed system root\n'
+      if ! umount /newroot; then
+        printf 'Ground Control could not unmount the failed system root\n'
+      fi
     fi
   fi
 fi

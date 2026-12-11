@@ -195,8 +195,9 @@ class RecoveryInstaller:
         require(pinned.release.trial_protocol == 1 and pinned.release.recovery, "Incompatible recovery release")
         cancellation.check()
         verify_admission(operation="--protocol")
-        verify_admission()
         capsule = prepare_resume_capsule(self.boot_root / RESUME_CAPSULE) if profile is not None else None
+        cancellation.check()
+        verify_admission()
         with recoverable_cache() as cache, staging_lock(cache):
             require(self.inspect(pinned, cache) == review, "The reviewed install target changed")
             storage = RecoveryStorage(self.model, verify_admission, cache)
@@ -238,7 +239,7 @@ class RecoveryInstaller:
             else:
                 root = storage.mount_existing()
 
-            mount_recordings(root, review.media_id)
+            mount_recordings(root, review.media_id, storage.preflight)
             mounts = userdata.mounts_at_userdata()
             require((userdata.MEDIA in mounts) == review.media, "Reviewed recording mount layout changed")
             stage = private_stage(root)

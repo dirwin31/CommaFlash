@@ -35,6 +35,7 @@ def recoverable_cache(readonly=False):
     cache = partition_named("cache")
     require(cache.size >= 8 * 1024**2 and cache.size <= 512 * 1024**2, "Unexpected recovery cache geometry")
     require(blkid(cache.path, "TYPE") == "ext4", "Recovery cache is unavailable")
+    # Replay committed journal records even for inspection of the pending install.
     options = ("ro" if readonly else "rw") + ",nosuid,nodev,noexec"
     with mounted(cache.path, RUNTIME / "cache", options) as root:
         require(root.stat().st_dev == cache.device, "Recovery mounted the wrong cache")
@@ -75,12 +76,13 @@ def verify_recording_mount(uuid):
         require(root.stat().st_dev == RECORDINGS.stat().st_rdev, "Recording mount changed")
 
 
-def mount_recordings(root, expected):
+def mount_recordings(root, expected, guard):
     require(recording_identity() == expected, "The reviewed recording volume changed")
     if not expected:
         return
     destination = root / "media"
     if not destination.is_mount():
+        guard()
         destination.mkdir(exist_ok=True)
         require(destination.resolve(strict=True) == destination, "Unsafe recording mount point")
         subprocess.run([BUSYBOX, "mount", "-t", "ext4", "-o", "rw,nosuid,nodev,noexec", RECORDINGS, destination],
@@ -173,6 +175,7 @@ class RecoveryStorage:
         require(blkid(self.partition.path, "UUID") == filesystem, "Userdata filesystem UUID changed")
         if not self.live_mount.is_mount():
             self.live_mount.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.preflight()
             subprocess.run([BUSYBOX, "mount", "-t", "ext4", "-o", "rw,nosuid,nodev",
                             self.partition.path, self.live_mount], check=True, timeout=15)
         info = self.live_mount.stat()
