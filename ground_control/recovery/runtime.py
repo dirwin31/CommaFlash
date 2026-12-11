@@ -11,7 +11,7 @@ from pathlib import Path
 from ground_control.build_resume import build as build_resume
 from ground_control.release import require
 
-from .assets import UI_MODULES, build_display
+from .assets import UI_MODULES, build_display, copy_libraries
 from .boot_image import ABCTL_ENTRY, MAX_ABCTL_BYTES, verify_slot_tool
 
 EXES = (
@@ -83,8 +83,12 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None):
     for config in ("/etc/ssl/certs/ca-certificates.crt", "/etc/mke2fs.conf", "/etc/nsswitch.conf"):
         copy(Path(config), runtime)
     build_display(payload)
-    for dependency in dependencies(payload / "screen.so"):
+    screen_libraries = dependencies(payload / "screen.so")
+    for dependency in screen_libraries:
         copy(dependency, runtime)
+    resume_libraries = payload / "resume-libraries"
+    resume_libraries.mkdir()
+    copy_libraries(resume_libraries, linked={path.name: path for path in screen_libraries})
     (runtime / "etc").mkdir(exist_ok=True)
     (runtime / "etc/hosts").write_text("127.0.0.1 localhost\n")
     (runtime / "firmware").mkdir()

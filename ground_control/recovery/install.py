@@ -5,6 +5,7 @@ import io
 import os
 import re
 import subprocess
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -18,6 +19,7 @@ from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
 from ground_control.transaction import Phase, Transaction
 from ground_control.trial import verify_trial_support
+from ground_control.recovery.assets import FONTS, LIBRARIES, UI_MODULES
 from ground_control.recovery.cancel import Cancellation, InstallCancelled
 from ground_control.recovery.provision import Phase as PreparationPhase, PinnedRelease, RecoveryPreparation
 from ground_control.recovery.storage import (
@@ -25,6 +27,29 @@ from ground_control.recovery.storage import (
 )
 
 RECOVERY_ROOT = Path("/recovery")
+
+
+def resume_capsule(boot_root):
+    """Add the trusted recovery UI to the worker that the next AGNOS boot runs."""
+    base = check_resume_capsule(trusted_file(boot_root / RESUME_CAPSULE, MAX_RESUME_CAPSULE))
+    modules = [(boot_root / "ground_control/recovery" / name, f"ground_control/recovery/{name}")
+               for name in ("assets.py", *UI_MODULES)]
+    assets = [boot_root / name for name in (*FONTS, "Inter-LICENSE.txt", "openpilot-LICENSE.txt", "screen.so")]
+    assets.extend(sorted(boot_root.glob("*.gci")))
+    libraries = boot_root / "resume-libraries"
+    assets.extend(libraries / name for name in (*LIBRARIES, *(f"{package}-LICENSE.txt" for package in LIBRARIES.values())))
+    entries = [*modules, *((path, f"ground_control/assets/{path.name}") for path in assets)]
+    output = io.BytesIO(base)
+    # Recovery initramfs files have mtime zero, which ZIP encodes as its minimum timestamp.
+    with zipfile.ZipFile(output, "a", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as capsule:
+        directories = ("ground_control/recovery/", "ground_control/assets/")
+        require(set(capsule.namelist()).isdisjoint((*directories, *(name for _, name in entries))),
+                "Resume capsule already contains screen files")
+        for directory in directories:
+            capsule.mkdir(directory)
+        for path, name in entries:
+            capsule.write(path, name)
+    return check_resume_capsule(output.getvalue())
 
 
 @dataclass(frozen=True)
@@ -162,7 +187,7 @@ class RecoveryInstaller:
         require(pinned.release.model == self.model, "Release is selected for a different comma model")
         require(pinned.release.trial_protocol == 1 and pinned.release.recovery, "Incompatible recovery release")
         cancellation.check()
-        capsule = check_resume_capsule(trusted_file(self.boot_root / RESUME_CAPSULE, MAX_RESUME_CAPSULE)) if profile is not None else None
+        capsule = resume_capsule(self.boot_root) if profile is not None else None
         cancellation.check()
         writers.require_writers_stopped()
         with recoverable_cache() as cache, staging_lock(cache):

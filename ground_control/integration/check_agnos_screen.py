@@ -52,6 +52,10 @@ openssl genrsa -out /tmp/key.pem 2048 2>/dev/null
 openssl rsa -in /tmp/key.pem -pubout -out /tmp/key.pub.pem 2>/dev/null
 python3 -B -m ground_control.build_installer /out/installer --public-key /tmp/key.pub.pem \\
   --release-base https://example.invalid/ground-control
+python3 -B -m ground_control.recovery.runtime /out/recovery --public-key /tmp/key.pub.pem \\
+  --release-base https://example.invalid/ground-control --build-epoch 1767225600
+python3 -B -c 'from pathlib import Path; from ground_control.recovery.install import resume_capsule; \
+Path("/out/recovery-resume").write_bytes(resume_capsule(Path("/out/recovery/payload")))'
 """
 
 
@@ -87,12 +91,13 @@ def main():
         with zipfile.ZipFile(Path(directory) / "installer") as installer:
             (Path(directory) / "resume").write_bytes(installer.read("ground_control/assets/resume.pyz"))
         for name, entry in (("preview", "ground_control.recovery.preview"), ("installer", "ground_control.mounted"),
-                            ("resume", "ground_control.resume")):
+                            ("resume", "ground_control.resume"), ("recovery-resume", "ground_control.resume")):
             docker(*run, "/usr/local/venv/bin/python3", "-I", "/out/load.py", f"/out/{name}", entry, check=True)
-        opened = docker(*run, "/usr/local/venv/bin/python3", "-I", "/out/load.py", "/out/resume",
-                        "ground_control.recovery.ui", "show", capture_output=True, text=True, check=True)
-        if "The touchscreen was not detected" not in opened.stdout:
-            raise SystemExit(f"FAIL: the resume screen stopped early\n{opened.stdout}{opened.stderr}")
+        for name in ("resume", "recovery-resume"):
+            opened = docker(*run, "/usr/local/venv/bin/python3", "-I", "/out/load.py", f"/out/{name}",
+                            "ground_control.recovery.ui", "show", capture_output=True, text=True, check=True)
+            if "The touchscreen was not detected" not in opened.stdout:
+                raise SystemExit(f"FAIL: {name} stopped early\n{opened.stdout}{opened.stderr}")
         started = docker(*run, "/out/preview", capture_output=True, text=True)
         # A container has no panel, so getting as far as looking for the touchscreen is a pass.
         if "The touchscreen was not detected" not in started.stderr:

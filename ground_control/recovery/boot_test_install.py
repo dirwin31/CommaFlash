@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from ground_control.bench_readback import capture_preservation, capture_readback
 from ground_control.install import InstallFiles, private_stage, trusted_file
 from ground_control.recovery import install as recovery_install
 from ground_control.recovery import service as recovery_service
+from ground_control.recovery.assets import FONTS, LIBRARIES
 from ground_control.recovery.install import Cancellation, RecoveryInstaller, profile_for
 from ground_control.recovery.provision import Phase as PreparationPhase, PinnedRelease, RecoveryPreparation
 from ground_control.recovery.storage import RUNTIME, recoverable_cache
@@ -185,6 +187,14 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome, *, pres
         raise RuntimeError("Recovery did not reach its trial boundary with the active slot intact")
     verify_written(pinned.release.images)
     stage = private_stage(DATA)
+    if not mounted:
+        with zipfile.ZipFile(stage / install.RESUME_CAPSULE) as capsule:
+            for name in (*FONTS, "screen.so"):
+                if capsule.read(f"ground_control/assets/{name}") != (ROOT / name).read_bytes():
+                    raise RuntimeError(f"The staged resume worker lost recovery screen asset {name}")
+            for name in LIBRARIES:
+                if capsule.read(f"ground_control/assets/{name}") != (ROOT / "resume-libraries" / name).read_bytes():
+                    raise RuntimeError(f"The staged resume worker lost recovery screen library {name}")
     transaction = Transaction(stage, pinned.release, None)
     journal = transaction.load()
     if (journal.phase, journal.original, journal.target, journal.model) != (

@@ -1,10 +1,15 @@
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from . import install, resume
+from . import build_resume, install, resume
+from .recovery import assets, install as recovery_install
 from .transaction import BootState, Journal, Phase, Transaction
 
 
@@ -14,6 +19,38 @@ def journal(stage, phase):
 
 
 class ResumeTests(unittest.TestCase):
+    def test_capsule_assembles_an_importable_screen_from_recovery_files(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            public_key = root / "release.pub.pem"
+            public_key.write_bytes(b"fixture key")
+            bare = root / install.RESUME_CAPSULE
+            with patch.object(build_resume.subprocess, "run"):
+                build_resume.build(bare, public_key)
+
+            modules = root / "ground_control/recovery"
+            modules.mkdir(parents=True)
+            for name in ("assets.py", *assets.UI_MODULES):
+                shutil.copyfile(assets.RECOVERY / name, modules / name)
+            for name in (*assets.FONTS, "Inter-LICENSE.txt", "openpilot-LICENSE.txt", "screen.so"):
+                (root / name).write_bytes(b"fixture screen asset")
+            libraries = root / "resume-libraries"
+            libraries.mkdir()
+            for name, package in assets.LIBRARIES.items():
+                (libraries / name).write_bytes(b"fixture screen library")
+                (libraries / f"{package}-LICENSE.txt").write_bytes(b"fixture license")
+            # The initramfs packer gives every file a zero mtime.
+            for path in root.rglob("*"):
+                if path.is_file():
+                    os.utime(path, (0, 0))
+
+            with patch.object(recovery_install, "trusted_file", return_value=bare.read_bytes()):
+                capsule = root / "with-screen.pyz"
+                capsule.write_bytes(recovery_install.resume_capsule(root))
+            subprocess.run([sys.executable, "-I", "-c",
+                            "import sys; sys.path.insert(0, sys.argv[1]); import ground_control.recovery.ui",
+                            capsule], check=True)
+
     def test_only_an_unfinished_write_gets_the_progress_screen(self):
         for phase, running, screens in ((Phase.WRITE, "a", ["ResumeInstall"]), (Phase.ACTIVATE, "a", ["ResumeInstall"]),
                                         (Phase.TRIAL, "b", []), (Phase.ACTIVATE, "b", [])):

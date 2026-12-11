@@ -36,11 +36,14 @@ def extract(package, destination):
             shutil.copyfileobj(source, target)
 
 
-def copy_libraries(destination):
+def copy_libraries(destination, *, linked=None):
     """Carry the libraries and their licenses for a screen that runs on AGNOS."""
     for name, package in LIBRARIES.items():
-        found = Path(subprocess.check_output(["cc", f"-print-file-name={name}"], text=True).strip())
-        shutil.copyfile(found, destination / name)
+        if linked is None:
+            found = Path(subprocess.check_output(["cc", f"-print-file-name={name}"], text=True).strip())
+            shutil.copyfile(found, destination / name)
+        else:
+            (destination / name).symlink_to(linked[name])
         shutil.copyfile(Path("/usr/share/doc") / package / "copyright", destination / f"{package}-LICENSE.txt")
 
 

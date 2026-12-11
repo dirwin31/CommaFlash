@@ -35,7 +35,7 @@ def verify_resume_public_key(capsule, public_key, context):
 
 
 def build(output, public_key, screen=False):
-    """The installer's capsule carries the screen. Recovery's cannot: its boot partition is nearly full."""
+    """Build the worker. Recovery adds its existing screen assets during staging."""
     subprocess.run(["openssl", "pkey", "-pubin", "-in", public_key, "-noout"], check=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory, "root")
