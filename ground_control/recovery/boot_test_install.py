@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from ground_control import install, partitions, slots, trial, wifi
+from ground_control import install, partitions, slots, trial, userdata, wifi
 from ground_control.bench_readback import capture_preservation, capture_readback
 from ground_control.install import InstallFiles, private_stage, trusted_file
 from ground_control.recovery import install as recovery_install
@@ -179,7 +179,7 @@ def reviewed_install(pinned, *, reformat=True, media_id=""):
     return worker, review
 
 
-def verify_ready_for_trial(controller, pinned, before, profile, outcome, *, preservation=None):
+def verify_ready_for_trial(controller, pinned, before, profile, outcome, *, preservation=None, mounted=False):
     _, original, inactive = fixture_slots()
     if outcome != "reboot" or protected_digests() != before:
         raise RuntimeError("Recovery did not reach its trial boundary with the active slot intact")
@@ -211,11 +211,63 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome, *, pres
             if (trial["partitions"] != preservation["partitions"] or trial["boot_id"] != preservation["boot_id"]
                     or trial["transaction_id"] != journal.transaction_id or trial["selected_slot"] != inactive):
                 raise RuntimeError("Bench preservation did not capture the original slot and persist on the same boot")
-        if ((cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
-                or trusted_file(cache / "channel", 16) != channel or controller.selected() != inactive):
+        if controller.selected() != inactive:
+            raise RuntimeError("The installer did not select its verified slot")
+        if mounted:
+            if (cache / "pending").exists():
+                raise RuntimeError("The mounted installer left an independent recovery marker")
+        elif ((cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
+              or trusted_file(cache / "channel", 16) != channel):
             raise RuntimeError("Recovery did not preserve the selected channel and verified slot")
         atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
     print("GROUND-CONTROL-BOOT install ready-for-trial", flush=True)
+
+
+def install_from_mounted_agnos():
+    from ground_control import mounted
+
+    userdata_device = partitions.partition_named("userdata").path
+    filesystem = install.blkid(userdata_device, "UUID")
+    DATA.mkdir(exist_ok=True)
+    subprocess.run(["/bin/busybox", "mount", "-t", "ext4", userdata_device, DATA], check=True, timeout=15)
+    Path("/AGNOS").touch()
+    Path("/etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\ncomma:x:1000:1000:comma:/data:/bin/sh\n")
+    cache = Path("/cache")
+    cache.mkdir()
+    subprocess.run(["/bin/busybox", "mount", "-t", "ext4", partitions.partition_named("cache").path, cache],
+                   check=True, timeout=15)
+    controller = configure_platform(cache)
+    pinned = fixture_release()
+    before = protected_digests()
+    profile = profile_for(b"Fixture Wi-Fi", None)
+    wifi.active_profile = lambda: profile
+    assets = Path("/run/mounted-assets")
+    assets.mkdir()
+    for name in ("resume.pyz", "release.pub.pem"):
+        (assets / name).write_bytes((ROOT / name).read_bytes())
+    (assets / "release-url").write_text("https://127.0.0.1:18443/ground-control\n")
+    release = pinned.release
+    immutable = f"/ground-control/{release.revision}/{release.descriptor_sha256}"
+    channel_pointer = f"/ground-control/channels/{release.channel}.json"
+    routes = {channel_pointer: json.dumps({"revision": release.revision,
+                                          "descriptor_sha256": release.descriptor_sha256}).encode(),
+              f"{immutable}/release.json": pinned.descriptor, f"{immutable}/release.sig": pinned.signature}
+    worker = mounted.MountedInstaller(assets)
+    try:
+        worker.start()
+        worker.connect(worker.wifi.scan()[0], "")
+        with serve_assets((), routes) as requested:
+            selected, review, blocked = worker.select(release.channel)
+            if selected != release or blocked or review is None:
+                raise RuntimeError(f"Mounted install could not review the signed channel ({blocked})")
+            outcome = worker.install(review, lambda *_: None, Cancellation())
+        if requested[:3] != list(routes) or len(requested) <= len(routes):
+            raise RuntimeError("Mounted installation did not fetch signed metadata and images")
+    finally:
+        worker.close()
+    if not filesystem or install.blkid(userdata_device, "UUID") != filesystem:
+        raise RuntimeError("Mounted install changed the userdata filesystem identity")
+    verify_ready_for_trial(controller, pinned, before, profile, outcome, mounted=True)
 
 
 def install_from_recovery(cut="", *, recordings=False):
@@ -236,10 +288,11 @@ def install_from_recovery(cut="", *, recordings=False):
             raise RuntimeError("The test recording volume did not appear")
         userdata_device = partitions.partition_named("userdata").path
         filesystem = install.blkid(userdata_device, "UUID")
-    worker, review = reviewed_install(pinned, reformat=not recordings, media_id=media_id)
+    worker, review = reviewed_install(pinned, reformat=not recordings and cut != "cleanup", media_id=media_id)
     profile = profile_for(b"Fixture Wi-Fi", None)
     if cut:
-        {"write": install_write_cut, "promotion": install_promotion_cut, "activation": install_activation_cut,
+        {"write": install_write_cut, "cleanup": install_cleanup_cut,
+         "promotion": install_promotion_cut, "activation": install_activation_cut,
          "select": install_select_cut, "staging": install_staging_cut}[cut]()
         worker.run(pinned, review, profile, lambda *_: None, Cancellation())
         raise RuntimeError(f"The fixture did not reach the {cut} interruption")
@@ -266,6 +319,22 @@ def install_from_recovery(cut="", *, recordings=False):
         if any(Path("/run").glob("ground-control-userdata-*")):
             raise RuntimeError("Recovery left its temporary userdata bind mount")
     verify_ready_for_trial(controller, pinned, before, profile, outcome, preservation=preservation)
+
+
+def install_cleanup_cut():
+    fixture_interlock()
+
+    class CutAfterRemovingRecording:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def unlink(self, name, *, dir_fd=None):
+            os.unlink(name, dir_fd=dir_fd)
+            if name == "old-recording" and dir_fd is not None:
+                os.fsync(dir_fd)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+    userdata.os = CutAfterRemovingRecording()
 
 
 def install_write_cut():
@@ -387,12 +456,16 @@ def interrupt_and_check_install(cut):
         InstallFiles(DATA, stage).verify_staged(pinned.release)
     else:
         journal = transaction.load()
-        expected_phase = {"write": Phase.WRITE, "promotion": Phase.INSTALL, "activation": Phase.ACTIVATION_READY,
-                          "select": Phase.ACTIVATE}[cut]
+        expected_phase = {"write": Phase.WRITE, "cleanup": Phase.CLEAN, "promotion": Phase.INSTALL,
+                          "activation": Phase.ACTIVATION_READY, "select": Phase.ACTIVATE}[cut]
         if (journal.phase, journal.original, journal.target) != (expected_phase, original, inactive):
             raise RuntimeError("The interrupted install did not retain its original journal phase")
         if cut == "write":
             verify_partial_write(stage, pinned)
+        elif cut == "cleanup":
+            verify_written(pinned.release.images)
+            if (DATA / "media/old-recording").exists() or (DATA / "openpilot").exists():
+                raise RuntimeError("The worker did not stop in the middle of userdata cleanup")
         else:
             verify_promoted_checkout(stage, pinned, profile_restored=cut in ("activation", "select"))
     cache_root = RUNTIME / "cache"
@@ -432,11 +505,13 @@ def resume_interrupted_install():
         raise RuntimeError(f"Offline recovery did not recognize the interrupted install ({error})")
     progress = []
 
-    # Read the saved profile after mounting the proven formatted filesystem.
+    # Read the saved profile after mounting the userdata for this transaction.
     with recoverable_cache(readonly=True) as cache:
         storage = recovery_install.RecoveryStorage(partitions.hardware_model(), fixture_interlock, cache)
-        plan = recovery_install.RecoveryPreparation(cache, storage, None).load()
-    stage = private_stage(storage.mount(plan.filesystem))
+        preparation = recovery_install.RecoveryPreparation(cache, storage, None)
+        plan = preparation.load() if preparation.path.exists() else None
+    root = storage.mount(plan.filesystem) if plan else storage.mount_existing()
+    stage = private_stage(root)
     transaction = Transaction(stage, pinned.release, None)
     journal = transaction.load() if transaction.path.exists() else None
     profile = trusted_file(stage / "wifi.nmconnection", wifi.MAX_KEYFILE)
@@ -453,6 +528,9 @@ def resume_interrupted_install():
     elif journal.phase == Phase.WRITE:
         if writes != [image.name for image in pinned.release.images[1:]]:
             raise RuntimeError(f"Recovery did not preserve the verified first partition ({writes})")
+    elif journal.phase == Phase.CLEAN:
+        if writes or "Removing old userdata" not in progress:
+            raise RuntimeError("Recovery did not repeat only the unfinished userdata cleanup")
     else:
         if writes or "Removing old userdata" in progress or checkout.stat().st_ino != promoted_inode:
             raise RuntimeError("Recovery repeated a write, erase, or checkout promotion")
@@ -515,8 +593,10 @@ def finish_trial(*, cut="", restarted=False):
     controller = configure_platform(Path("/cache"))
     cache = Path("/cache/ground-control")
     before = json.loads((cache / "fixture-protected").read_bytes())
-    pinned = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", fixture_channel(), partitions.hardware_model())
     stage = private_stage(DATA)
+    mounted = "ground_control.test_mounted=1" in Path("/proc/cmdline").read_text().split()
+    pinned = PinnedRelease.read((stage if mounted else cache) / "pinned-release", ROOT / "release.pub.pem",
+                                fixture_channel(), partitions.hardware_model())
     if trusted_file(stage / "pinned-release", MAX_DESCRIPTOR + 64) != pinned.signature + pinned.descriptor:
         raise RuntimeError("The staged install and cache disagree")
 
@@ -585,7 +665,8 @@ def finish_trial(*, cut="", restarted=False):
             return
         atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
     resume.resume_install(stage, pinned.release, files)
-    if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
+    locks = set(install.LOCKS) if mounted else {install.STAGING_LOCK}
+    if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != locks
             or files.launcher.read_bytes() != install.NORMAL_LAUNCHER or not UPDATE_RECEIPT.is_file()):
         raise RuntimeError("The successful trial did not finalize its handoff")
     if fixture_cut() in ("promotion", "activation") and PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
@@ -656,12 +737,15 @@ if __name__ == "__main__":
     if Path("/usr/sbin/abctl").is_file():
         slots.abctl("--version")
     cut = fixture_cut()
-    early_cuts = ("write", "promotion", "activation", "staging", "select")
-    recordings = "ground_control.test_recordings=1" in Path("/proc/cmdline").read_text().split()
+    early_cuts = ("write", "cleanup", "promotion", "activation", "staging", "select")
+    arguments = Path("/proc/cmdline").read_text().split()
+    recordings = "ground_control.test_recordings=1" in arguments
     if sys.argv[1:] == ["requested", "--cut-worker"] and cut in early_cuts:
         install_from_recovery(cut)
     elif sys.argv[1:] == ["requested"] and recordings:
         install_from_recovery(recordings=True)
+    elif sys.argv[1:] == ["requested"] and "ground_control.test_mounted=1" in arguments:
+        install_from_mounted_agnos()
     elif sys.argv[1:] == ["requested"]:
         if cut in early_cuts:
             interrupt_and_check_install(cut)

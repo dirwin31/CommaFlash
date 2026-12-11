@@ -113,9 +113,10 @@ def resume_after_format(cache, pinned, model):
 
 
 @contextmanager
-def serve_assets(truncated):
+def serve_assets(truncated, extra_assets=None):
     root = ROOT / "https-fixture"
     assets = {f"/{path.name}": path.read_bytes() for path in (root / "assets").iterdir()}
+    assets.update(extra_assets or {})
     requested = []
 
     class Handler(BaseHTTPRequestHandler):

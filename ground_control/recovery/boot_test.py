@@ -21,11 +21,11 @@ VOLUME_SIZE = 8 * 1024**2
 BOOTLOADER = "skip_initramfs rootwait ro init=/sbin/init"
 EXT4_INCOMPAT_OFFSET = 1024 + 0x60
 EXT4_NEEDS_RECOVERY = 0x4
-INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
+INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-cleanup-cut": "cleanup", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
                  "install-finish-cut": "finish", "install-confirm-cut": "confirm",
                  "install-recordings": "", "install-fallback": "fallback", "install-profile": "profile",
-                 "install-select-cut": "select"}
+                 "install-select-cut": "select", "install-mounted": ""}
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -141,6 +141,9 @@ SCENARIOS = (
              slot="b", userdata="corrupt", provision="install-write-cut", model="tici", channel="testing"),
     Scenario("install with existing userdata and a recording drive", "install trial-complete",
              explicit=True, provision="install-recordings"),
+    Scenario("install from mounted AGNOS", "install trial-complete", provision="install-mounted",
+             slot="b", model="tizi", channel="testing"),
+    Scenario("resume after interrupted userdata cleanup", "install trial-complete", provision="install-cleanup-cut"),
     Scenario("resume after recovery stages a release", "install trial-complete",
              userdata="corrupt", provision="install-staging-cut"),
     Scenario("resume an interrupted inactive-slot write", "install trial-complete",
@@ -291,6 +294,8 @@ def run(scenario, kernel, ramdisk, workspace):
     recordings_test = scenario.provision == "install-recordings"
     if recordings_test:
         common += " ground_control.test_recordings=1"
+    if scenario.provision == "install-mounted":
+        common += " ground_control.test_mounted=1"
     root = "/dev/vda1" if scenario.slot == "a" else "/dev/vda2"
     arguments = f"{common} {BOOTLOADER} root={root} androidboot.slot_suffix=_{scenario.slot}"
     if scenario.explicit:
@@ -316,7 +321,7 @@ def run(scenario, kernel, ramdisk, workspace):
                     "-device", "nvme,drive=recordings,serial=ground-control-fixture"]
     if install_test:
         cut = INSTALL_CASES[scenario.provision]
-        if cut in ("write", "promotion", "activation", "staging", "select"):
+        if cut in ("write", "cleanup", "promotion", "activation", "staging", "select"):
             boot(command, f"{arguments}{asked} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",
                  f"install {cut}-interrupted", timeout=90)
             asked = ""  # The unfinished install now brings recovery up by itself.
@@ -414,6 +419,7 @@ def main():
                 shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
         if has_install:
             shutil.copyfile(Path(__file__).with_name("boot_test_install.py"), payload / "test_install.py")
+            shutil.copyfile(Path(__file__).parents[1] / "mounted.py", payload / "ground_control/mounted.py")
             for name in install_metadata:
                 shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
         if available["download"]:
