@@ -5,7 +5,6 @@ import configparser
 import importlib.resources
 import os
 import subprocess
-import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +18,9 @@ from .partitions import InactivePartitions, hardware_model
 from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_release, verify_descriptor
 from .recovery.network import Network
 from .recovery.provision import PinnedRelease
-from .recovery.ui import Display, Screen
+from .recovery.assets import extract
+from .recovery.display import Display
+from .recovery.ui import Screen
 from .transaction import JOURNAL_FILE, Transaction
 from .trial import verify_trial_support
 
@@ -154,10 +155,7 @@ def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
     with tempfile.TemporaryDirectory(prefix="ground-control-ui-") as directory:
         assets = Path(directory)
-        package = importlib.resources.files("ground_control") / "assets"
-        for resource in package.iterdir():
-            with resource.open("rb") as source, (assets / resource.name).open("wb") as target:
-                shutil.copyfileobj(source, target)
+        extract(importlib.resources.files("ground_control") / "assets", assets)
         installer = MountedInstaller(assets)
         display = Display(assets, use_agnos_display=True)
         Screen(display, installer, "agnos").run()

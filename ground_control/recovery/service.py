@@ -11,7 +11,8 @@ from ground_control.recovery.install import RecoveryInstaller, cached_release, p
 from ground_control.recovery.provision import PinnedRelease
 from ground_control.recovery.storage import recoverable_cache
 from ground_control.recovery.network import BUSYBOX, WiFi
-from ground_control.recovery.ui import Display, Screen, hold
+from ground_control.recovery.display import Display
+from ground_control.recovery.ui import Screen, hold
 
 BOOT_ROOT = Path("/recovery")
 

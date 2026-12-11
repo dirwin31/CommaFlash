@@ -3,23 +3,30 @@
 import ctypes
 import os
 import shutil
+import string
 import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+from ground_control.recovery import art, big, mici
+from ground_control.recovery.assets import compile_screen, copy_art
+from ground_control.recovery.display import Display, bind, find_touchscreen
 from ground_control.recovery.install import Review
 from ground_control.recovery.network import Network
-from ground_control.recovery.ui import Display, Screen
+from ground_control.recovery.preview import PreviewBackend, PreviewScreen
+from ground_control.recovery.ui import Screen
 from ground_control.test_transaction import fixture_release
 
 ROOT = Path(__file__).resolve().parent
-FONT = ROOT.parent / "assets/sora.ttf"
 PANELS = {"comma four": (240, 536), "comma 3X": (1080, 2160)}
 EVENT = struct.Struct("=qqHHi")  # struct input_event on a 64-bit kernel
 EV_SYN, EV_ABS, SLOT, POSITION_X, POSITION_Y, TRACKING_ID = 0, 3, 0x2F, 0x35, 0x36, 0x39
+LONG_NAME = b"An unusually long wireless network name"
 
 
 def toolchain():
@@ -32,19 +39,17 @@ def toolchain():
 class MemoryDisplay(Display):
     """The production drawing and touch code over a memory panel."""
 
-    def __init__(self, library, panel, flipped=False):
-        self.lib = library
-        self.lib.gc_text.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
-        self.lib.gc_rect.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
-        self.lib.gc_measure.argtypes = (ctypes.c_int, ctypes.c_char_p)
-        self.lib.gc_touch.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
+    def __init__(self, build, panel, flipped=False):
+        self.root = build
+        self.images = {}
+        self.lib = bind(ctypes.CDLL(str(build / "screen_test.so")))
         self.lib.gc_test_panel.restype = ctypes.c_uint32
         self.lib.gc_test_canvas.restype = ctypes.c_void_p
         self.panel, self.flipped = panel, flipped
-        reader, self.writer = os.pipe()
-        os.set_blocking(reader, False)
-        self.reader = reader
-        assert self.lib.gc_test_open(*panel, flipped, bytes(FONT), reader) == 0
+        self.reader, self.writer = os.pipe()
+        os.set_blocking(self.reader, False)
+        assert self.lib.gc_test_open(*panel, flipped, self.reader) == 0
+        self.load_fonts(build)
         self.width, self.height = self.lib.gc_width(), self.lib.gc_height()
         self.written = []
 
@@ -53,9 +58,12 @@ class MemoryDisplay(Display):
         os.close(self.reader)
         os.close(self.writer)
 
-    def text(self, x, baseline, size, text, color=0xF2F7F4):
-        self.written.append((x, baseline, size, text))
-        super().text(x, baseline, size, text, color)
+    def text(self, x, y, size, weight, text, color, alpha=255):
+        self.written.append((x, y, size, weight, text))
+        super().text(x, y, size, weight, text, color, alpha)
+
+    def canvas(self):
+        return ctypes.string_at(self.lib.gc_test_canvas(), self.width * self.height * 4)
 
     def panel_point(self, left, top):
         """Where a point the owner sees lands on the panel, per comma's display driver."""
@@ -81,134 +89,342 @@ def review_fixture(media=False, reformat=False):
 
 def screens(display):
     """Yield every page with the longest content it needs to hold."""
-    recovery = Mock()
-    screen = Screen(display, recovery, "agnos")
-    network = Network(b"An unusually long wireless network name", "WPA2 Personal", -40)
+    screen = Screen(display, Mock(), "agnos", clock=lambda: 0.0)
+    network = Network(LONG_NAME, "WPA2 Personal", -40)
     screen.networks = [network] * 7
     screen.network = network
-    screen.page = 3
     screen.selected = fixture_release()
     screen.admission_error = "Installation requires external power, a parked device and stopped userdata writers"
     screen.error = "Could not verify the saved installation. Use USB recovery if this persists."
-    screen.retry = None
+    screen.detail = "Release signature did not verify against the bundled public key for this channel"
     screen.message = "Downloading xbl_config"
     for stage in ("networks", "channel", "error", "reboot"):
-        screen.stage = stage
+        screen.show(stage)
         yield stage, screen
-    screen.stage = "password"
-    screen.password = "x" * 24
-    for keys in range(4):
-        screen.keys = keys
-        yield f"password-{keys}", screen
-    screen.stage = "wait"
+    screen.show("password")
+    screen.password = "x" * 40
+    for layout in ("lower", "upper", "numbers", "specials"):
+        screen.keys = layout
+        yield f"password-{layout}", screen
+    screen.show("wait")
     screen.installing = True
     screen.transfer = ("Downloading system", 3, 4)
     screen.cancellation = Mock()
     yield "wait", screen
-    screen.stage = "review"
+    screen.transfer = ("", 0, 0)
+    yield "starting", screen
     for name, plan, offline in (("review", review_fixture(media=True, reformat=True), False),
                                 ("resume", review_fixture(), True), ("blocked", None, False)):
         screen.plan, screen.offline = plan, offline
+        screen.show("review")
         yield name, screen
+    if display.width < 1000:
+        screen.plan, screen.offline = review_fixture(media=True, reformat=True), False
+        screen.show("confirm")
+        yield "confirm", screen
     screen.executor.shutdown()
+
+
+def views(screen):
+    """Draw the page at each place it can be scrolled to, so every card is seen in full."""
+    screen.scroll = 0
+    screen.draw()
+    items = list(screen.items)
+    if not items:
+        positions = [0, screen.scroll_max] if screen.scroll_max else [0]
+        for position in positions:
+            screen.scroll = position
+            screen.display.written.clear()
+            screen.draw()
+            yield None
+        return
+    limit = screen.scroll_max
+    for left, width in items:
+        screen.scroll = max(0, min(left + width // 2 - screen.display.width // 2, limit))
+        screen.display.written.clear()
+        screen.draw()
+        yield left - screen.scroll, width
 
 
 @unittest.skipUnless(toolchain(), "Needs a C compiler with libdrm and FreeType headers")
 class ScreenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.build = tempfile.TemporaryDirectory()
-        library = Path(cls.build.name, "screen_test.so")
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
-                        ROOT / "recovery/screen_test.c", "-o", library, *toolchain()], check=True)
-        cls.library = ctypes.CDLL(str(library))
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.build = Path(cls.temporary.name)
+        compile_screen(cls.build / "screen_test.so", ROOT / "recovery/screen_test.c")
+        copy_art(cls.build)
 
     @classmethod
     def tearDownClass(cls):
-        cls.build.cleanup()
+        cls.temporary.cleanup()
 
     def display(self, panel, flipped=False):
-        display = MemoryDisplay(self.library, panel, flipped)
+        display = MemoryDisplay(self.build, panel, flipped)
         self.addCleanup(display.close)
         return display
+
+    def screen(self, display, name):
+        screen = next(page for label, page in screens(display) if label == name)
+        self.addCleanup(screen.executor.shutdown)
+        screen.draw()
+        return screen
+
+    def swipe(self, screen, points):
+        for point in (*points, None):
+            screen.touch(*(screen.display.finger(*point) if point else screen.display.finger()))
+            screen.draw()
+
+    def tap(self, screen, box):
+        self.swipe(screen, [((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)])
 
     def test_drawing_and_touch_share_the_mounted_orientation(self):
         for flipped in (False, True):
             with self.subTest(flipped=flipped):
                 display = self.display((240, 536), flipped)
                 self.assertEqual((display.width, display.height), (536, 240))
-                display.rect(10, 20, 1, 1, 0xABCDEF)
-                display.present()
-                self.assertEqual(self.library.gc_test_panel(*((20, 525) if flipped else (219, 10))), 0xABCDEF)
+                for color in (0xABCDEF, 0x123456):  # Both buffers of the page flip.
+                    display.rect(10, 20, 1, 1, color)
+                    display.present()
+                    self.assertEqual(self.panel_pixel(display, flipped), color)
                 self.assertEqual(display.finger(10, 20), (1, 10, 20))
                 self.assertEqual(display.finger(500, 200), (2, 500, 200))
                 self.assertEqual(display.finger(), (3, 500, 200))
 
+    def panel_pixel(self, display, flipped):
+        return display.lib.gc_test_panel(*((20, 525) if flipped else (219, 10)))
+
     def test_orientation_follows_the_board_identifier(self):
+        display = self.display((240, 536))
         with tempfile.TemporaryDirectory() as work:
             for content, expected in (("1\n", 1), ("0\n", 0), ("2\n", 0), ("board", -1)):
                 source = Path(work, "som_id")
                 source.write_text(content)
-                self.assertEqual(self.library.gc_test_orientation(bytes(source)), expected, content)
-            self.assertEqual(self.library.gc_test_orientation(bytes(Path(work, "absent"))), 0)
+                self.assertEqual(display.lib.gc_test_orientation(bytes(source)), expected, content)
+            self.assertEqual(display.lib.gc_test_orientation(bytes(Path(work, "absent"))), 0)
 
     def test_every_page_fits_both_screen_sizes(self):
         for model, panel in PANELS.items():
             display = self.display(panel)
             for name, screen in screens(display):
-                with self.subTest(model=model, page=name):
-                    display.written.clear()
-                    screen.draw()
-                    self.assertTrue(display.written)
-                    for left, baseline, size, text in display.written:
-                        self.assertGreaterEqual(left, 0, text)
-                        self.assertLessEqual(left + display.measure(size, text), display.width, text)
-                        self.assertTrue(0 < baseline <= display.height, text)
-                    boxes = [box for box, _ in screen.buttons] + ([screen.track] if screen.track else [])
-                    for index, (left, top, right, bottom) in enumerate(boxes):
-                        self.assertTrue(0 <= left < right <= display.width and 0 <= top < bottom <= display.height, name)
-                        for other in boxes[index + 1:]:
-                            self.assertTrue(right <= other[0] or other[2] <= left or bottom <= other[1]
-                                            or other[3] <= top, f"Overlapping controls on {name}")
+                for item in views(screen):
+                    with self.subTest(model=model, page=name, item=item):
+                        self.assertTrue(display.written or name == "confirm")
+                        # Only a network's own name may be cut short.
+                        shortened = [text for *_, text in display.written if text.endswith("...")
+                                     and text != "enter password..."
+                                     and text[:-3].split('"')[-1].split(": ")[-1] not in LONG_NAME.decode()]
+                        self.assertEqual(shortened, [])
+                        for left, top, size, weight, text in display.written:
+                            right = left + display.measure(size, weight, text)
+                            if item and item[0] <= left < item[0] + item[1]:
+                                self.assertLessEqual(right, item[0] + item[1], f"{text} runs past its card")
+                            elif not item:
+                                self.assertTrue(0 <= left and right <= display.width, text)
+                            self.assertTrue(0 <= top and top + size <= display.height + size // 8, text)
+                        boxes = [box for box, _ in screen.buttons] + ([screen.track] if screen.track else [])
+                        for index, (left, top, right, bottom) in enumerate(boxes):
+                            self.assertTrue(0 <= left < right <= display.width and 0 <= top < bottom <= display.height)
+                            for other in boxes[index + 1:]:
+                                self.assertTrue(right <= other[0] or other[2] <= left or bottom <= other[1]
+                                                or other[3] <= top, f"Overlapping controls on {name}")
 
     def test_the_erase_scope_is_never_shortened(self):
         for model, panel in PANELS.items():
-            display = self.display(panel)
-            for name, screen in screens(display):
-                if name not in ("review", "resume", "blocked"):
-                    continue
-                for media, reformat in ((False, False), (False, True), (True, False), (True, True)):
+            for media, reformat in ((False, False), (False, True), (True, False), (True, True)):
+                display = self.display(panel)
+                for name, screen in screens(display):
+                    if name not in ("review", "blocked"):
+                        continue
                     with self.subTest(model=model, page=name, media=media, reformat=reformat):
                         if screen.plan is not None:
                             screen.plan = review_fixture(media, reformat)
-                        display.written.clear()
-                        screen.draw()
-                        shortened = [text for *_, text in display.written
-                                     if text.endswith("...") and not text.startswith("Keeps Wi-Fi: ")]
-                        self.assertEqual(shortened, [])
+                        words = []
+                        for item in views(screen):
+                            texts = [entry[-1] for entry in display.written]
+                            words += texts
+                            self.assertEqual([text for text in texts if text.endswith("...")
+                                              and not LONG_NAME.decode().startswith(text[:-3].split(": ")[-1])], [])
+                        page = " ".join(words)
+                        if name == "blocked":
+                            self.assertIn("writers", page)
+                            continue
+                        for promise in ("recordings", "SSH", "saved", "An unusually"):
+                            self.assertIn(promise, page)
+                        if media:
+                            self.assertIn("recording drive", " ".join(page.split()))
+                        if reformat:
+                            self.assertIn("eformat", page)
 
-    def test_only_a_left_to_right_swipe_confirms_the_install(self):
+    def slide_page(self, display):
+        screen = self.screen(display, "review" if display.width > 1000 else "confirm")
+        screen.install = Mock()
+        left, top, right, bottom = screen.track
+        middle = (top + bottom) // 2
+        ends = (left + screen.handle // 2, middle), (right - screen.handle // 2, middle)
+        start, end = ends if screen.slider.direction > 0 else ends[::-1]
+        beyond = end[0] + screen.slider.direction * screen.handle // 3, middle
+        return screen, [start, ((start[0] + end[0]) // 2, middle), end, beyond]
+
+    def test_one_swipe_direction_confirms_the_install(self):
         for model, panel in PANELS.items():
             for flipped in (False, True):
                 with self.subTest(model=model, flipped=flipped):
-                    display = self.display(panel, flipped)
-                    screen = next(page for name, page in screens(display) if name == "review")
+                    screen, across = self.slide_page(self.display(panel, flipped))
+                    # openpilot's comma four sliders run right to left; comma 3 and 3X run left to right.
+                    self.assertEqual(across[-1][0] > across[0][0], model == "comma 3X")
+                    self.swipe(screen, across[::-1])
+                    self.swipe(screen, across[:2])
+                    self.swipe(screen, [across[0], (across[0][0], screen.display.height - 1)])
+                    self.swipe(screen, [across[0], across[-1]][:1])
+                    screen.install.assert_not_called()
+                    self.swipe(screen, across)
+                    screen.install.assert_called_once_with()
+
+    def test_a_finished_job_cancels_the_touch_in_progress(self):
+        screen, across = self.slide_page(self.display(PANELS["comma 3X"]))
+        screen.touch(*screen.display.finger(*across[0]))
+        screen.show("review")
+        screen.draw()
+        for point in across[1:]:
+            screen.touch(*screen.display.finger(*point))
+        screen.touch(*screen.display.finger())
+        screen.install.assert_not_called()
+
+    def test_comma_four_pages_scroll_and_swipe_back(self):
+        screen = self.screen(self.display(PANELS["comma four"]), "channel")
+        screen.channel = Mock()
+        screen.networks = []
+        first = screen.buttons[0][0]
+        self.swipe(screen, [(500, 120), (250, 120)])
+        self.assertGreater(screen.scroll, 0)
+        screen.channel.assert_not_called()
+        screen.scroll = screen.velocity = 0
+        screen.draw()
+        self.tap(screen, first)
+        screen.channel.assert_called_once_with("stable")
+        screen.show("review")
+        screen.plan, screen.offline = review_fixture(), False
+        screen.draw()
+        self.swipe(screen, [(270, 40), (272, 90), (274, 200)])
+        self.assertEqual(screen.stage, "channel")
+
+    def type_on(self, screen, text):
+        """Find each character's key by its drawn position and tap it."""
+        if screen.display.width < 1000:
+            keys = {key: (round(x), round(y)) for key, x, y in screen.view.keys()}
+        else:
+            keys, draw_key = {}, screen.view.key
+
+            def spy(key, x, y, width, height):
+                keys[key] = round(x + width / 2), round(y + height / 2)
+                draw_key(key, x, y, width, height)
+
+            screen.view.key = spy
+            screen.draw()
+        for character in text:
+            self.swipe(screen, [keys[character]])
+
+    def test_typing_a_password_by_touch(self):
+        for model, panel in PANELS.items():
+            with self.subTest(model=model):
+                screen = self.screen(self.display(panel), "password-lower")
+                screen.keys, screen.password = "lower", ""
+                screen.connect = Mock()
+                screen.draw()
+                self.type_on(screen, "hunter")
+                self.assertEqual(screen.password, "hunter")
+
+    def test_the_preview_walks_from_wifi_to_reboot_and_leaves_when_idle(self):
+        for model, panel in PANELS.items():
+            with self.subTest(model=model):
+                now = [0.0]
+                screen = PreviewScreen(self.display(panel), PreviewBackend(pace=0), 300, clock=lambda: now[0])
+                self.addCleanup(screen.executor.shutdown)
+
+                def finish():
+                    screen.task.result(timeout=10)
+                    screen.poll_job()
                     screen.draw()
-                    left, top, right, bottom = screen.track
-                    handle, middle = bottom - top, (top + bottom) // 2
 
-                    def swipe(points):
-                        confirmed = False
-                        for point in (*points, None):
-                            event, x, y = display.finger(*point) if point else display.finger()
-                            confirmed = screen.slider.update(event, x, y, screen.track) or confirmed
-                        return confirmed
+                screen.begin()
+                finish()
+                self.assertEqual(screen.stage, "networks")
+                screen.choose(screen.networks[2])
+                finish()
+                screen.channel("stable")
+                finish()
+                self.assertEqual(screen.stage, "review")
+                screen.install()
+                finish()
+                self.assertEqual(screen.stage, "reboot")
+                now[0] = 301.0
+                screen.tick(0.01)
+                self.assertFalse(screen.running)
 
-                    across = [(left + handle // 2, middle), ((left + right) // 2, middle), (right - handle // 4, middle)]
-                    self.assertFalse(swipe(list(reversed(across))))
-                    self.assertFalse(swipe([(left + handle // 2, middle), (left + handle // 2, bottom + handle)]))
-                    self.assertTrue(swipe(across))
-                    screen.executor.shutdown()
+
+class KeyboardTests(unittest.TestCase):
+    def test_every_password_character_can_be_typed(self):
+        printable = set(string.printable) - set("\t\n\r\x0b\x0c")
+        controls = {"shift", "backspace", "space", "123", "#+=", "abc", "enter"}
+        reachable = {key for layout in big.KEY_LAYOUTS.values() for row in layout for key in row if key not in controls}
+        self.assertEqual(printable - reachable - {" "}, set())
+        reachable = {key for layout in mici.KEY_LAYOUTS.values() for row in layout for key in row if len(key) == 1}
+        self.assertEqual(printable - reachable, set())
+
+
+class AssetTests(unittest.TestCase):
+    def test_png_filters_decode_to_the_same_pixels(self):
+        rows = [bytes((10 * row + column) % 256 for column in range(16)) for row in range(5)]
+
+        def encode(row, previous, kind):
+            out = bytearray([kind])
+            for index, value in enumerate(row):
+                left, up = row[index - 4] if index >= 4 else 0, previous[index]
+                corner = previous[index - 4] if index >= 4 else 0
+                paeth = min((left, up, corner), key=lambda item: abs(left + up - corner - item))
+                out.append((value - (0, left, up, (left + up) // 2, paeth)[kind]) % 256)
+            return bytes(out)
+
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        data = b"".join(encode(row, rows[index - 1] if index else bytes(16), index) for index, row in enumerate(rows))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 5, 8, 6, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b""))
+        width, height, pixels = art.decode_png(png)
+        self.assertEqual((width, height), (4, 5))
+        expected = b"".join(bytes((row[i + 2], row[i + 1], row[i], row[i + 3])) for row in rows for i in range(0, 16, 4))
+        self.assertEqual(pixels, expected)
+
+    def test_every_image_the_views_name_is_packed(self):
+        names = {path.stem for path in (ROOT / "art").glob("*.png")}
+        source = (ROOT / "recovery/big.py").read_text() + (ROOT / "recovery/mici.py").read_text()
+        for name in ("slider_bg", "circle_red", "keyboard", "key_enter_disabled", "big_shift_fill", "small_button"):
+            self.assertIn(name, names)
+            self.assertIn(name.removesuffix("_disabled"), source)
+        with tempfile.TemporaryDirectory() as work:
+            art.pack(ROOT / "art", Path(work))
+            for name in names:
+                width, height, pixels = art.load(Path(work, f"{name}.gci"))
+                self.assertEqual(len(pixels), width * height * 4)
+
+    def test_touchscreen_is_found_by_name_then_by_multitouch(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+
+            def device(name, label, capabilities):
+                path = root / name / "device/capabilities"
+                path.mkdir(parents=True)
+                (path.parent / "name").write_text(label + "\n")
+                (path / "abs").write_text(capabilities + "\n")
+
+            self.assertIsNone(find_touchscreen(root))
+            device("event0", "gpio-keys", "0")
+            device("event1", "other panel", "260800000000003")
+            self.assertEqual(find_touchscreen(root), "event1")
+            device("event2", "fts_ts", "260800000000003")
+            self.assertEqual(find_touchscreen(root), "event2")
 
 
 if __name__ == "__main__":

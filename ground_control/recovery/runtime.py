@@ -11,6 +11,7 @@ from pathlib import Path
 from ground_control.build_resume import build as build_resume
 from ground_control.release import require
 
+from .assets import UI_MODULES, build_display
 from .boot_image import ABCTL_ENTRY, MAX_ABCTL_BYTES, verify_slot_tool
 
 EXES = (
@@ -88,15 +89,9 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
             copy(library, runtime)
     for config in ("/etc/ssl/certs/ca-certificates.crt", "/etc/mke2fs.conf", "/etc/nsswitch.conf"):
         copy(Path(config), runtime)
-    screen = PROJECT / "recovery" / "screen.c"
-    library = payload / "screen.so"
-    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libdrm", "freetype2"], text=True).split()
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared", screen,
-                    "-o", library, *flags], check=True)
-    for dependency in dependencies(library):
+    build_display(payload)
+    for dependency in dependencies(payload / "screen.so"):
         copy(dependency, runtime)
-    shutil.copy2(PROJECT.parent / "assets/sora.ttf", payload / "sora.ttf")
-    shutil.copy2(PROJECT.parent / "assets/Sora-LICENSE.txt", payload / "Sora-LICENSE.txt")
     (runtime / "etc").mkdir(exist_ok=True)
     (runtime / "etc/hosts").write_text("127.0.0.1 localhost\n")
     (runtime / "firmware").mkdir()
@@ -109,7 +104,8 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
         shutil.copy2(PROJECT / filename, package / filename)
     recovery = package / "recovery"
     recovery.mkdir()
-    for filename in ("clock.py", "install.py", "network.py", "provision.py", "service.py", "storage.py", "ui.py"):
+    for filename in ("assets.py", "clock.py", "install.py", "network.py", "provision.py", "service.py", "storage.py",
+                     *UI_MODULES):
         shutil.copy2(PROJECT / "recovery" / filename, recovery / filename)
     for executable in ("start", "dhcp"):
         shutil.copy2(PROJECT / "recovery" / executable, payload / executable)

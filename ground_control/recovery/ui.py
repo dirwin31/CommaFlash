@@ -1,200 +1,150 @@
-"""The recovery touchscreen flow for Wi-Fi and release selection."""
+"""The touchscreen flow for Wi-Fi, release selection and installation.
 
-import array
-import ctypes
-import os
-import pwd
-import socket
-import struct
+The layouts live in big.py (comma 3 and 3X) and mici.py (comma four), which follow openpilot's two UIs.
+"""
+
+import math
 import signal
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-from ground_control.release import require
-from ground_control.recovery.install import Cancellation, InstallCancelled
+from ground_control.recovery.big import BigView
+from ground_control.recovery.cancel import Cancellation, InstallCancelled
+from ground_control.recovery.mici import MiciView
 
-BACKGROUND = 0x111B22
-CARD = 0x24343F
-PRIMARY = 0x3B635E
-TEXT = 0xF2F7F4
-MUTED = 0xB6CAC7
-# Layouts use the comma four's screen and scale up to the comma 3 and 3X.
-DESIGN_WIDTH, DESIGN_HEIGHT = 536, 240
-MARGIN = 16
-CONTENT = DESIGN_WIDTH - 2 * MARGIN
-BACKLIGHT = Path("/sys/class/backlight/panel0-backlight")
-KEY_ROWS = (
-    ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
-    ("QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"),
-    ("1234567890", "!@#$%^&*()", "-_=+[]{};:"),
-    ("'\"\\|,.<>/?", "`~"),
-)
-KEY_LABELS = ("ABC", "123", "More", "abc")  # Each names the keyboard that follows.
+BIG_WIDTH = 1000
+MAX_PASSWORD = 64
+HOLD_DELAY, HOLD_REPEAT = 0.5, 0.06
+FRICTION = 0.3  # seconds for scroll momentum to fall by e
 
 
-def wake_panel(backlight=BACKLIGHT):
-    """Light the panel as comma's UI does. Nothing else does this in the recovery ramdisk."""
-    try:
-        (backlight / "bl_power").write_text("0")
-        maximum = int((backlight / "max_brightness").read_text().strip())
-        (backlight / "brightness").write_text(str(maximum * 65 // 100))
-    except (OSError, ValueError):
-        pass
-
-
-def borrow_drm_card():
-    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    descriptors = array.array("i")
-    try:
-        connection.settimeout(3)
-        connection.connect("/tmp/drmfd.sock")
-        _, uid, _ = struct.unpack("=iii", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        require(uid in (0, pwd.getpwnam("comma").pw_uid), "Unexpected AGNOS display owner")
-        _, ancillary, flags, _ = connection.recvmsg(1, socket.CMSG_SPACE(descriptors.itemsize), socket.MSG_CMSG_CLOEXEC)
-        for level, kind, message in ancillary:
-            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                descriptors.frombytes(message[:len(message) - len(message) % descriptors.itemsize])
-        require(not flags & socket.MSG_CTRUNC and len(descriptors) == 1, "AGNOS did not provide its display")
-        return connection, descriptors.pop()
-    except BaseException:
-        connection.close()
-        for fd in descriptors:
-            os.close(fd)
-        raise
-
-
-class Display:
-    def __init__(self, root, use_agnos_display=False):
-        self.lib = ctypes.CDLL(str(root / "screen.so"))
-        self.lib.gc_touch.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-        self.lib.gc_rect.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
-        self.lib.gc_text.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
-        self.lib.gc_open.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
-        self.lib.gc_measure.argtypes = (ctypes.c_int, ctypes.c_char_p)
-        touchscreen = next((event for event in sorted(Path("/sys/class/input").glob("event*"))
-                            if (event / "device/name").read_text().strip() == "fts_ts"), None)
-        require(touchscreen is not None, "Recovery touchscreen was not detected")
-        self.display_connection, card = borrow_drm_card() if use_agnos_display else (None, -1)
-        try:
-            result = self.lib.gc_open(b"/dev/dri/card0", f"/dev/input/{touchscreen.name}".encode(),
-                                      bytes(root / "sora.ttf"), card)
-        finally:
-            if card >= 0:
-                os.close(card)
-        if result:
-            self.close()
-            raise ValueError(f"Recovery could not open the built-in display ({result})")
-        self.width, self.height = self.lib.gc_width(), self.lib.gc_height()
-        wake_panel()
-
-    def close(self):
-        self.lib.gc_close()
-        if self.display_connection is not None:
-            self.display_connection.close()
-
-    def rect(self, x, y, width, height, color):
-        self.lib.gc_rect(x, y, width, height, color)
-
-    def text(self, x, baseline, size, text, color=TEXT):
-        self.lib.gc_text(x, baseline, size, text.encode("ascii", "replace"), color)
-
-    def measure(self, size, text):
-        return self.lib.gc_measure(size, text.encode("ascii", "replace"))
-
-    def present(self):
-        self.lib.gc_present()
-
-    def poll(self):
-        x, y = ctypes.c_int(), ctypes.c_int()
-        event = self.lib.gc_touch(ctypes.byref(x), ctypes.byref(y))
-        return event, x.value, y.value
+def clamp(value, low, high):
+    return max(low, min(value, high))
 
 
 class Slide:
-    def __init__(self):
-        self.start = None
-        self.position = None
+    """Consent by dragging a knob the length of its track, left to right or right to left."""
 
-    def update(self, event, x, y, track):
+    def __init__(self, direction=1):
+        self.direction = direction
+        self.start = None
+        self.offset = 0
+
+    def cancel(self):
+        self.start = None
+        self.offset = 0
+
+    def update(self, event, x, y, track, handle=None):
         left, top, right, bottom = track
-        inside = top <= y < bottom and left <= x < right
-        handle = (bottom - top)
+        handle = bottom - top if handle is None else handle
+        travel = right - left - handle
         if event == 1:
-            self.start = x if inside and x <= left + handle else None
-            self.position = self.start
+            knob = left if self.direction > 0 else right - handle
+            self.start = x if knob <= x < knob + handle and top <= y < bottom else None
+            self.offset = 0
         elif event in (2, 3) and self.start is not None:
-            if not inside:
-                self.start = self.position = None
+            margin = (bottom - top) // 2
+            if not top - margin <= y < bottom + margin:
+                self.cancel()
                 return False
+            offset = clamp((x - self.start) * self.direction, 0, travel)
             if event == 2:
-                self.position = x
-            else:
-                confirmed = self.position is not None and x >= right - handle // 2 and self.position >= right - handle
-                self.start = self.position = None
-                return confirmed
+                self.offset = offset
+                return False
+            # A release far from the last move is a touch glitch, not a slide.
+            confirmed = travel > 0 and offset >= travel * 0.85 and self.offset >= travel * 0.7
+            self.cancel()
+            return confirmed
         return False
 
 
 class Screen:
-    def __init__(self, display, recovery, reason):
+    def __init__(self, display, recovery, reason, clock=time.monotonic):
         self.display = display
         self.recovery = recovery
         self.reason = reason
+        self.clock = clock
         self.executor = ThreadPoolExecutor(max_workers=1)
-        self.stage = "startup"
         self.running = True
         self.networks = []
         self.network = None
         self.offline = False
-        self.page = 0
         self.password = ""
-        self.keys = 0
-        self.press = None
-        self.buttons = []
+        self.keys = "lower"
+        self.caps_lock = False
+        self.reveal = False
+        self.candidate = None
+        self.choice = "stable"
         self.task = None
         self.result = None
+        self.retry = None
         self.error = ""
-        self.slider = Slide()
+        self.detail = ""
+        self.message = ""
         self.cancellation = None
-        self.track = None
         self.transfer = ("", 0, 0)
-        self.scale = min(display.width / DESIGN_WIDTH, display.height / DESIGN_HEIGHT)
-        self.left = int((display.width - DESIGN_WIDTH * self.scale) / 2)
-        self.top = int((display.height - DESIGN_HEIGHT * self.scale) / 2)
         self.installing = False
+        self.drawn = 0.0
+        self.view = (BigView if display.width >= BIG_WIDTH else MiciView)(self)
+        self.slider = Slide(self.view.slide_direction)
+        self.buttons, self.repeats, self.items = [], [], []
+        self.track, self.handle = None, 0
+        self.scroll_axis, self.scroll_max = "x", 0
+        self.stage = None
+        self.show("startup")
+
+    # Flow
+
+    def show(self, stage):
+        """Change pages. A touch in progress never carries over to the new one."""
+        if stage != self.stage:
+            self.scroll = 0
+        self.stage = stage
+        self.press = self.point = self.gesture = self.candidate = None
+        self.velocity = 0.0
+        self.slider.cancel()
+        self.buttons, self.repeats = [], []
+        self.track = None
+        self.dirty = True
+
+    @property
+    def can_exit(self):
+        """Opened from a running AGNOS, where leaving returns to whatever started Ground Control."""
+        return self.reason in ("agnos", "preview")
 
     def submit(self, message, job, result, after_error, *, retry=None):
-        self.press = None
-        self.slider = Slide()
         self.transfer = ("", 0, 0)
         self.installing = False
-        self.stage = "wait"
         self.message = message
         self.result = result
         self.after_error = after_error
         self.retry = retry
         self.task = self.executor.submit(job)
+        self.show("wait")
 
     def poll_job(self):
         if self.task is None or not self.task.done():
             return
         task, self.task = self.task, None
         self.cancellation = None
-        self.error = ""
+        self.error = self.detail = ""
         try:
             result = task.result()
         except InstallCancelled:
-            self.stage = "review"
-        except Exception:
+            self.show("review")
+        except Exception as error:
+            traceback.print_exc()
             self.error = self.after_error
-            self.stage = "error"
+            self.detail = " ".join(str(error).split())[:160]
+            self.show("error")
         else:
             self.result(result)
+        self.dirty = True
 
     def begin(self):
         self.offline = False
-        if self.reason == "agnos":
+        if self.can_exit:
             self.start_wifi()
         else:
             self.submit("Checking saved installation", self.recovery.saved_install, self.open_saved,
@@ -212,7 +162,11 @@ class Screen:
             self.recovery.start()
             return self.recovery.wifi.scan()
 
-        self.submit("Starting Wi-Fi", start, self.show_networks, "Wi-Fi could not start.")
+        if self.can_exit:
+            self.submit("Checking Wi-Fi", start, self.show_networks,
+                        "Connect to Wi-Fi first, then open Ground Control again.", retry=self.start_wifi)
+        else:
+            self.submit("Starting Wi-Fi", start, self.show_networks, "Wi-Fi could not start. Use USB recovery.")
 
     def scan(self):
         self.submit("Scanning for Wi-Fi", self.recovery.wifi.scan, self.show_networks,
@@ -220,17 +174,20 @@ class Screen:
 
     def show_networks(self, networks):
         self.networks = networks
-        self.page = 0
-        self.stage = "networks"
+        self.show("networks")
 
     def choose(self, network):
         self.network = network
         self.password = ""
-        self.keys = 0
+        self.keys, self.caps_lock, self.reveal = "lower", False, False
         if network.security in ("Open", "Saved"):
             self.connect()
         else:
-            self.stage = "password"
+            self.show("password")
+
+    @property
+    def password_ready(self):
+        return len(self.password) >= 8
 
     def connect(self):
         network, password = self.network, self.password
@@ -239,18 +196,20 @@ class Screen:
                     self.joined, "Could not join Wi-Fi. Check the password and try again.")
 
     def joined(self, _):
-        self.stage = "channel"
+        self.show("channel")
 
     def channel(self, name):
+        self.choice = name
         self.submit(f"Checking {name.title()}", lambda: self.recovery.select(name), self.review,
                     "Could not verify the release. Check Wi-Fi and try again.")
 
     def review(self, result):
         self.selected, self.plan, self.admission_error = result
-        self.stage = "review"
+        self.show("review")
 
     def report(self, message, done=0, total=0):
         self.transfer = (message, done, total)
+        self.dirty = True
 
     def install(self):
         plan = self.plan
@@ -261,231 +220,164 @@ class Screen:
         self.installing = True
 
     def ready_to_reboot(self, _):
-        self.stage = "reboot"
-
-    def box(self, x, y, width, height):
-        """Convert a design rectangle to screen edges."""
-        return (self.left + int(x * self.scale), self.top + int(y * self.scale),
-                self.left + int((x + width) * self.scale), self.top + int((y + height) * self.scale))
-
-    def fill(self, x, y, width, height, color):
-        left, top, right, bottom = self.box(x, y, width, height)
-        self.display.rect(left, top, right - left, bottom - top, color)
-
-    def fit(self, text, size, width):
-        """Shorten text that would run past its space."""
-        pixels, limit = int(size * self.scale), int(width * self.scale)
-        if self.display.measure(pixels, text) <= limit:
-            return text
-        while text and self.display.measure(pixels, text + "...") > limit:
-            text = text[:-1]
-        return text + "..."
-
-    def label(self, x, baseline, text, size=16, color=TEXT, width=None):
-        text = self.fit(text, size, DESIGN_WIDTH - MARGIN - x if width is None else width)
-        self.display.text(self.left + int(x * self.scale), self.top + int(baseline * self.scale),
-                          int(size * self.scale), text, color)
-
-    def centered(self, x, y, width, height, text, size, color=TEXT):
-        text = self.fit(text, size, width - 8)
-        left, top, right, bottom = self.box(x, y, width, height)
-        pixels = int(size * self.scale)
-        self.display.text((left + right - self.display.measure(pixels, text)) // 2,
-                          (top + bottom) // 2 + pixels * 3 // 8, pixels, text, color)
-
-    def paragraph(self, x, baseline, text, size=16, color=MUTED, width=None, lines=4):
-        width = DESIGN_WIDTH - MARGIN - x if width is None else width
-        pixels = int(size * self.scale)
-        rows = []
-        for word in text.split():
-            joined = f"{rows[-1]} {word}" if rows else word
-            if rows and self.display.measure(pixels, joined) <= int(width * self.scale):
-                rows[-1] = joined
-            else:
-                rows.append(word)
-        for index, row in enumerate(rows[:lines]):
-            self.label(x, baseline + index * (size + 6), row, size, color, width)
-
-    def button(self, x, y, width, height, label, action, primary=False, size=16):
-        self.fill(x, y, width, height, PRIMARY if primary else CARD)
-        self.centered(x, y, width, height, label, size)
-        self.buttons.append((self.box(x, y, width, height), action))
-
-    def row(self, y, height, entries, size=16):
-        """Lay out equal-width buttons from (label, action, primary) entries."""
-        gap = 8
-        width = (CONTENT - gap * (len(entries) - 1)) / len(entries)
-        for index, (label, action, primary) in enumerate(entries):
-            self.button(MARGIN + index * (width + gap), y, width, height, label, action, primary, size)
-
-    def header(self, text):
-        self.label(MARGIN, 26, text, 20, width=380)
-        if self.stage == "password":
-            self.button(424, 4, 96, 32, "Back", lambda: self.show_networks(self.networks), size=14)
-        elif self.reason == "agnos" and self.stage in ("networks", "channel", "review", "error"):
-            self.button(424, 4, 96, 32, "Exit", self.stop, size=14)
-
-    def draw(self):
-        self.buttons.clear()
-        self.track = None
-        self.display.rect(0, 0, self.display.width, self.display.height, BACKGROUND)
-        draw = getattr(self, f"draw_{self.stage}", None)
-        if draw is None:
-            self.header("Ground Control")
-        else:
-            draw()
-        self.display.present()
-
-    def draw_wait(self):
-        self.header("Ground Control")
-        message, done, total = self.transfer
-        self.label(MARGIN, 76, message or self.message, 18)
-        if total > 0:
-            done = max(0, min(done, total))
-            self.fill(MARGIN, 94, CONTENT, 14, CARD)
-            self.fill(MARGIN, 94, CONTENT * done / total, 14, PRIMARY)
-            self.label(MARGIN, 134, f"{done * 100 // total}%", 16, MUTED)
-        if self.installing:
-            self.label(MARGIN, 162, "Keep external power connected.", 16, MUTED)
-        if self.cancellation and self.cancellation.available():
-            self.row(182, 46, [("Cancel", self.cancellation.cancel, False)])
-
-    def draw_error(self):
-        self.header("Ground Control")
-        self.paragraph(MARGIN, 72, self.error, 18)
-        if self.retry is not None:
-            self.row(182, 46, [("Try again", self.retry, False)])
-        elif self.error.startswith("Wi-Fi could not start"):
-            self.label(MARGIN, 212, "Use USB recovery", 18, MUTED)
-        else:
-            self.row(182, 46, [("Scan Wi-Fi", self.scan, False)])
-
-    def draw_networks(self):
-        self.header("Connect to Wi-Fi")
-        for index, network in enumerate(self.networks[self.page:self.page + 3]):
-            self.button(MARGIN, 42 + 46 * index, CONTENT, 40, network.name,
-                        lambda selected=network: self.choose(selected))
-        if not self.networks:
-            self.label(MARGIN, 90, "No supported networks found", 16, MUTED)
-        entries = []
-        if self.page:
-            entries.append(("Previous", lambda: self.change_page(-3), False))
-        if len(self.networks) > self.page + 3:
-            entries.append(("More networks", lambda: self.change_page(3), False))
-        entries.append(("Scan again", self.scan, False))
-        self.row(188, 44, entries)
-
-    def draw_password(self):
-        self.header(self.network.name)
-        self.label(MARGIN, 54, "Password  " + "*" * len(self.password), 16, MUTED)
-        rows = KEY_ROWS[self.keys]
-        pitch = 126 / len(rows)
-        for index, row in enumerate(rows):
-            cell = CONTENT / len(rows[0])
-            for column, key in enumerate(row):
-                self.button(MARGIN + cell * column, 62 + pitch * index, cell - 3, pitch - 4, key,
-                            lambda value=key: self.enter(value), size=18)
-        self.row(192, 44, [(KEY_LABELS[self.keys], self.cycle_keys, False),
-                           ("Space", lambda: self.enter(" "), False), ("Delete", self.backspace, False),
-                           ("Join", self.connect, True)])
-
-    def draw_channel(self):
-        self.header("Choose a StarPilot release")
-        self.row(60, 100, [("Stable", lambda: self.channel("stable"), True),
-                           ("Testing", lambda: self.channel("testing"), False)], size=24)
-        self.row(182, 46, [("Change Wi-Fi", self.scan, False)])
-
-    def draw_review(self):
-        release, plan = self.selected, self.plan
-        self.header("Verified " + release.channel.title())
-        facts = [release.model, f"AGNOS {release.agnos_version}", f"Revision {release.revision[:12]}"]
-        if plan is not None:
-            facts.append(f"Slot {plan.original.upper()} to {plan.target.upper()}")
-        for index, fact in enumerate(facts):
-            self.label(MARGIN, 54 + 21 * index, fact, 14, width=204)
-        column = 228
-        if plan is None:
-            self.paragraph(column, 54, self.admission_error, 15, lines=5)
-        else:
-            if self.offline:
-                self.paragraph(column, 54, "Resume the saved installation with its saved Wi-Fi profile.", 15)
-            else:
-                self.label(column, 54, "Erases software, settings,", 15)
-                self.label(column, 75, "recordings, accounts, SSH keys", 15)
-                self.label(column, 96, "and other saved Wi-Fi.", 15)
-                self.label(column, 117, "Keeps Wi-Fi: " + self.network.name, 15, MUTED)
-            extra = {(True, True): "Reformats userdata, erases recording drive.",
-                     (True, False): "Userdata will be reformatted.",
-                     (False, True): "Also erases the recording drive."}.get((plan.reformat, plan.media))
-            if extra:
-                self.label(column, 138, extra, 13, MUTED)
-            self.draw_slider("Slide to resume" if self.offline else
-                             "Slide to reformat and install" if plan.reformat else "Slide to erase and install")
-        if not self.offline:
-            self.row(200, 36, [("Choose another release", lambda: self.joined(None), False)], size=14)
-        elif plan is None:
-            self.row(200, 36, [("Check again", self.begin, False)], size=14)
-
-    def draw_slider(self, text):
-        top, height = 146, 48
-        self.track = self.box(MARGIN, top, CONTENT, height)
-        left, upper, right, lower = self.track
-        handle = lower - upper
-        self.display.rect(left, upper, right - left, handle, PRIMARY)
-        self.centered(MARGIN + height, top, CONTENT - height, height, text, 18)
-        start = left if self.slider.position is None else max(left, min(self.slider.position - handle // 2, right - handle))
-        self.display.rect(start, upper, handle, handle, TEXT)
-        self.display.text(start + handle // 3, upper + handle * 2 // 3, int(22 * self.scale), ">", BACKGROUND)
-
-    def draw_reboot(self):
-        self.header("Installation staged")
-        self.label(MARGIN, 80, "StarPilot checks its first boot after restart.", 18)
-        self.label(MARGIN, 108, "Keep external power connected.", 18, MUTED)
-        self.row(164, 60, [("Reboot into StarPilot", self.recovery.reboot, True)], size=20)
+        self.show("reboot")
 
     def stop(self):
         self.running = False
 
-    def change_page(self, delta):
-        self.page += delta
+    # Keyboard
 
-    def enter(self, value):
-        if len(self.password) < 64:
+    def type_key(self, value):
+        if len(self.password) < MAX_PASSWORD:
             self.password += value
+        if self.keys == "upper" and not self.caps_lock:
+            self.keys = "lower"
+        self.dirty = True
 
     def backspace(self):
         self.password = self.password[:-1]
+        self.dirty = True
 
-    def cycle_keys(self):
-        self.keys = (self.keys + 1) % len(KEY_ROWS)
+    def set_keys(self, layout):
+        self.keys, self.caps_lock = layout, False
+        self.dirty = True
+
+    def shift(self):
+        """Capitals for one letter, then caps lock, then lowercase again."""
+        if self.keys == "lower":
+            self.keys, self.caps_lock = "upper", False
+        elif not self.caps_lock:
+            self.caps_lock = True
+        else:
+            self.keys, self.caps_lock = "lower", False
+        self.dirty = True
+
+    def toggle_reveal(self):
+        self.reveal = not self.reveal
+        self.dirty = True
+
+    # Touch
+
+    def pressed(self, box):
+        if self.press is None or self.gesture not in (None, "held"):
+            return False
+        left, top, right, bottom = box
+        x, y = self.press
+        return left <= x < right and top <= y < bottom
+
+    def button_at(self, x, y):
+        return next(((box, action) for box, action in self.buttons
+                     if box[0] <= x < box[2] and box[1] <= y < box[3]), None)
+
+    def touch(self, event, x, y):
+        self.dirty = True
+        if event == 1:
+            self.press = self.point = (x, y)
+            self.gesture, self.velocity = None, 0.0
+            self.pressed_at = self.repeated_at = self.clock()
+            self.scrolled_from = self.scroll
+            self.samples = [(self.pressed_at, x, y)]
+            if self.track:
+                self.slider.update(1, x, y, self.track, self.handle)
+                if self.slider.start is not None:
+                    self.gesture = "slide"
+            if self.gesture is None and self.view.key_event(1, x, y):
+                self.gesture = "keys"
+            return
+        if self.press is None:
+            return
+        self.point = (x, y)
+        if self.gesture == "slide":
+            if self.track and self.slider.update(event, x, y, self.track, self.handle):
+                self.install()
+                return
+        elif self.gesture == "keys":
+            self.view.key_event(event, x, y)
+        else:
+            self.drag(event, x, y)
+        if event == 3:
+            self.press = self.point = self.gesture = None
+
+    def drag(self, event, x, y):
+        dx, dy = x - self.press[0], y - self.press[1]
+        if self.gesture is None and max(abs(dx), abs(dy)) > self.view.slop:
+            horizontal = abs(dx) >= abs(dy)
+            if self.scroll_max > 0 and self.scroll_axis == ("x" if horizontal else "y"):
+                self.gesture = "scroll"
+            elif not horizontal and dy > 0 and self.view.back_action() is not None and self.view.can_swipe_back(self.press):
+                self.gesture = "back"
+            else:
+                self.gesture = "drag"
+        if self.gesture == "scroll":
+            moved = dx if self.scroll_axis == "x" else dy
+            self.scroll = clamp(self.scrolled_from - moved, 0, self.scroll_max)
+            self.samples = self.samples[-3:] + [(self.clock(), x, y)]
+        if event != 3:
+            return
+        if self.gesture == "scroll":
+            (start, from_x, from_y), (end, to_x, to_y) = self.samples[0], self.samples[-1]
+            if end > start and self.clock() - end < 0.1:
+                moved = to_x - from_x if self.scroll_axis == "x" else to_y - from_y
+                self.velocity = -moved / (end - start)
+        elif self.gesture == "back":
+            action = self.view.back_action()
+            if dy > self.view.back_distance and action:
+                action()
+        elif self.gesture is None:
+            hit = self.button_at(*self.press)
+            if hit and hit == self.button_at(x, y):
+                hit[1]()
+
+    def tick(self, elapsed):
+        now = self.clock()
+        if self.velocity:
+            self.scroll = clamp(self.scroll + self.velocity * elapsed, 0, self.scroll_max)
+            self.velocity *= math.exp(-elapsed / FRICTION)
+            if abs(self.velocity) < 20 or self.scroll in (0, self.scroll_max):
+                self.velocity = 0.0
+            self.dirty = True
+        if self.press is not None and self.gesture in (None, "held") and now - self.pressed_at > HOLD_DELAY:
+            hit = self.button_at(*self.press)
+            if hit and hit[0] in self.repeats and now - self.repeated_at > HOLD_REPEAT:
+                self.repeated_at, self.gesture = now, "held"
+                hit[1]()
+
+    # Drawing
+
+    def draw(self):
+        self.dirty = False
+        self.drawn = self.clock()
+        self.buttons, self.repeats, self.items = [], [], []
+        self.track = None
+        self.scroll_max = 0
+        self.display.clip()
+        self.display.rect(0, 0, self.display.width, self.display.height, 0x000000)
+        self.view.draw()
+        self.display.present()
 
     def run(self):
         self.begin()
+        last = self.clock()
         try:
             while self.running:
                 self.poll_job()
-                self.draw()
-                event, x, y = self.display.poll()
-                if event and self.track and self.slider.update(event, x, y, self.track):
-                    self.install()
-                elif event == 1:
-                    self.press = (x, y)
-                elif event == 3:
-                    self.release(x, y)
-                time.sleep(0.04)
+                while self.running:
+                    event, x, y = self.display.poll()
+                    if not event:
+                        break
+                    self.touch(event, x, y)
+                    if self.dirty and event != 2:
+                        self.draw()  # Later events must hit what is on screen now.
+                now = self.clock()
+                self.tick(now - last)
+                last = now
+                if self.running and (self.dirty or now - self.drawn > self.view.refresh):
+                    self.draw()
+                time.sleep(0.01)
         finally:
             self.executor.shutdown(wait=True)
             self.recovery.wifi.stop()
             self.display.close()
-
-    def release(self, x, y):
-        if self.press is not None:
-            start_x, start_y = self.press
-            for (left, top, right, bottom), action in self.buttons:
-                if left <= x < right and top <= y < bottom and left <= start_x < right and top <= start_y < bottom:
-                    action()
-                    break
-        self.press = None
 
 
 def hold():

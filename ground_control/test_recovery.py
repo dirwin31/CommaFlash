@@ -202,7 +202,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(slider.update(1, 15, 120, track))
         self.assertFalse(slider.update(3, 220, 120, track))
         self.assertFalse(slider.update(1, 15, 120, track))
-        self.assertFalse(slider.update(2, 195, 98, track))
+        self.assertFalse(slider.update(2, 195, 60, track))
         self.assertFalse(slider.update(3, 220, 120, track))
         self.assertFalse(slider.update(1, 15, 120, track))
         self.assertFalse(slider.update(2, 200, 120, track))

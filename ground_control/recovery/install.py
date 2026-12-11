@@ -7,7 +7,6 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
 from uuid import uuid4
 
 from ground_control import slots, userdata, wifi
@@ -19,6 +18,7 @@ from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
 from ground_control.transaction import Phase, Transaction
 from ground_control.trial import verify_trial_support
+from ground_control.recovery.cancel import Cancellation, InstallCancelled
 from ground_control.recovery.provision import Phase as PreparationPhase, PinnedRelease, RecoveryPreparation
 from ground_control.recovery.storage import (
     RecoveryStorage, mount_recordings, recording_identity, recoverable_cache, verify_recording_mount,
@@ -41,37 +41,6 @@ class Review:
     @property
     def media(self):
         return bool(self.media_id)
-
-
-class InstallCancelled(Exception):
-    pass
-
-
-class Cancellation:
-    def __init__(self):
-        self.lock = Lock()
-        self.cancelled = False
-        self.committed = False
-
-    def cancel(self):
-        with self.lock:
-            if not self.committed:
-                self.cancelled = True
-
-    def check(self):
-        with self.lock:
-            if self.cancelled:
-                raise InstallCancelled()
-
-    def commit(self):
-        with self.lock:
-            if self.cancelled:
-                raise InstallCancelled()
-            self.committed = True
-
-    def available(self):
-        with self.lock:
-            return not self.committed and not self.cancelled
 
 
 def profile_for(ssid, psk):
