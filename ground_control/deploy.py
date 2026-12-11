@@ -117,6 +117,29 @@ def collect(directory, public_key, channel, base):
                        recovery_boots)
 
 
+def qualification_template(publication):
+    require(digest(publication.pointer.get("installer_sha256")),
+            "A hardware qualification report requires a signed factory installer")
+    if publication.recovery:
+        models = {
+            model: {
+                "installs": {
+                    entry: {slot: dict.fromkeys(INSTALL_CHECKS) for slot in TARGET_SLOTS}
+                    for entry in ENTRY_POINTS
+                },
+                "power_cuts": dict.fromkeys(POWER_CUTS),
+                "checks": dict.fromkeys(RECOVERY_CHECKS),
+            }
+            for model in MODELS
+        }
+    else:
+        models = {
+            model: {"slots": list(TARGET_SLOTS), "entry_points": list(ENTRY_POINTS), "checks": dict.fromkeys(COMMON_CHECKS)}
+            for model in MODELS
+        }
+    return {**publication.pointer, "models": models}
+
+
 def qualify(publication, evidence):
     installer = publication.pointer.get("installer_sha256")
     require(type(evidence) is dict and digest(installer) and evidence.get("descriptor_sha256") == publication.descriptor
@@ -291,12 +314,15 @@ def main():
     parser.add_argument("--verify-serving", action="store_true", help="check staged public assets and AGNOS mirrors")
     parser.add_argument("--verify-recovery-tools", action="store_true",
                         help="check for recovery admission and slot tools in the signed boot images")
-    parser.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
+    report = parser.add_mutually_exclusive_group()
+    report.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
+    report.add_argument("--qualification-template", action="store_true", help="print an empty report for the signed candidate")
     args = parser.parse_args()
     try:
         bundle = collect(args.directory, args.public_key, args.channel, args.base)
         require(not args.activate or args.upload and args.qualification is not None,
                 "Channel activation requires upload and hardware qualification")
+        require(not args.qualification_template or not args.upload, "Hardware report generation cannot upload a release")
         if args.qualification is not None:
             qualify(bundle, read_json(args.qualification, MAX_DESCRIPTOR))
         if args.verify_recovery_tools or (args.activate and bundle.recovery):
@@ -315,7 +341,8 @@ def main():
         if args.activate:
             verify_current_revision(args.channel, bundle.revision)
             github.activate(args.channel, bundle.pointer)
-        print(json.dumps(bundle.pointer, sort_keys=True))
+        result = qualification_template(bundle) if args.qualification_template else bundle.pointer
+        print(json.dumps(result, sort_keys=True, indent=2 if args.qualification_template else None))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
 

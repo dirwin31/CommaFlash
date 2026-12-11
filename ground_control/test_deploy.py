@@ -83,7 +83,13 @@ class DeploymentTests(unittest.TestCase):
                         "checks": {check: True for check in COMMON_CHECKS | RECOVERY_CHECKS}}
                 for model in MODELS
             }}
-            qualify(replace(publication, recovery=False), legacy)
+            legacy_publication = replace(publication, recovery=False)
+            qualify(legacy_publication, legacy)
+            legacy_template = deploy.qualification_template(legacy_publication)
+            for model, result in legacy_template["models"].items():
+                self.assertEqual(result["slots"], legacy["models"][model]["slots"])
+                self.assertEqual(result["entry_points"], legacy["models"][model]["entry_points"])
+                self.assertEqual(result["checks"], dict.fromkeys(COMMON_CHECKS))
             with self.assertRaisesRegex(ValueError, "both entry points for comma tici"):
                 qualify(publication, legacy)
             evidence = {**pointer, "models": {
@@ -114,8 +120,24 @@ class DeploymentTests(unittest.TestCase):
             four["power_cuts"]["after_format"] = True
 
             report = directory / "qualification.json"
-            command = [sys.executable, "-m", "ground_control.deploy", directory, "--channel", "stable",
-                       "--base", BASE, "--public-key", public, "--qualification", report]
+            base_command = [sys.executable, "-m", "ground_control.deploy", directory, "--channel", "stable",
+                            "--base", BASE, "--public-key", public]
+            template = subprocess.run([*base_command, "--qualification-template"], text=True, capture_output=True,
+                                      check=True)
+
+            def pending(value):
+                return {key: pending(child) for key, child in value.items()} if isinstance(value, dict) else None
+
+            draft = json.loads(template.stdout)
+            self.assertEqual(draft, {**pointer, "models": pending(evidence["models"])})
+            report.write_text(template.stdout)
+            command = [*base_command, "--qualification", report]
+            unfinished = subprocess.run(command, text=True, capture_output=True)
+            self.assertEqual(unfinished.returncode, 1)
+            self.assertIn("Hardware qualification is incomplete", unfinished.stderr)
+            with self.assertRaisesRegex(ValueError, "qualification must match"):
+                qualify(replace(publication, descriptor="0" * 64), draft)
+
             report.write_text(json.dumps(evidence))
             validated = subprocess.run(command, text=True, capture_output=True, check=True)
             self.assertEqual(json.loads(validated.stdout), pointer)
@@ -211,6 +233,13 @@ class DeploymentTests(unittest.TestCase):
             serving.assert_called_once_with(BASE, publication)
             upstream.assert_called_once_with(publication)
             prerequisites.assert_not_called()
+            github.assert_not_called()
+            with (
+                patch.object(sys, "argv", [*args, "--qualification-template", "--upload", "--repo", "StarPilotHQ/flash"]),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                deploy.main()
+            self.assertEqual(stopped.exception.code, 1)
             github.assert_not_called()
             activation = [*args, "--upload", "--activate", "--qualification", "report.json",
                           "--repo", "StarPilotHQ/flash"]

@@ -192,7 +192,14 @@ The VM uses a generic Linux kernel and shuts down cleanly after terminating the 
 - Show a distinct **Slide to reformat and install** confirmation for an unusable filesystem and allow fresh Wi-Fi entry. Reuse model checks, image verification and first-boot acceptance. Install recovery to the inactive slot, verify and boot it before updating the other slot. Preserve a bootable fallback throughout and retain the existing partition layout.
 - Qualify missing and corrupt userdata, unusable system root, interrupted recovery update, failed download after reformat, repeated cold boots and return to normal startup. Record bootloader acceptance, memory use, display, touch and network results on each model. Devices lacking a runnable recovery image use USB.
 
-Use one qualification report per signed channel candidate. Copy the candidate's `descriptor_sha256` and `installer_sha256` into the report. Under `models`, record results for `comma tici`, `comma tizi`, and `comma mici`. Keep measurements, partition hashes, and observed outcomes in the bench record. Mark a result `true` in the report only after it passes on hardware with that candidate.
+Generate one qualification report per signed channel candidate. The command binds the report to the signed descriptor and factory installer and fills in the bench matrix for `comma tici`, `comma tizi`, and `comma mici`.
+
+```sh
+python3 -m ground_control.deploy <output-directory> --channel stable \
+  --public-key <key> --base <https-endpoint> --qualification-template > qualification.stable.json
+```
+
+Keep measurements, before-and-after partition hashes, and observed outcomes in the bench record. Leave a test `null` until the bench runs it, record a failure as `false`, and record `true` only after it passes on hardware with that exact candidate. Use `--qualification qualification.stable.json` to check the completed report locally. A read-only probe can establish geometry and capacity before testing starts.
 
 | Field under each model | Required results |
 | --- | --- |
