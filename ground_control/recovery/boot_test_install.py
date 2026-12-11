@@ -30,6 +30,7 @@ DATA = Path("/data")
 SLOT_LABELS = tuple(f"{image}_{slot}" for slot in ("a", "b") for image in PARTITIONS if image != "system")
 LABELS = ("system_a", "system_b", "userdata", "cache", *SLOT_LABELS, "persist")
 PROMOTION_SENTINEL = DATA / "fixture-resume-sentinel"
+UPDATE_RECEIPT = Path("/run/ground-control-fixture/normal-updates")
 FIXTURE_INSTALLER_SHA256 = hashlib.sha256(b"fixture installer").hexdigest()
 
 
@@ -578,7 +579,7 @@ def finish_trial(*, cut="", restarted=False):
             if (journal.phase != Phase.CONFIRM or slots.successful(inactive)
                     or files.launcher.read_bytes() != install.STAGE_LAUNCHER
                     or (cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
-                    or (files.checkout / "fixture-normal-updates").exists()
+                    or UPDATE_RECEIPT.exists()
                     or wifi.read_keyfile(files.profile) != staged_profile or protected_digests() != before):
                 raise RuntimeError(f"The {fault} fault did not leave a resumable trial")
             print(f"GROUND-CONTROL-BOOT install {fault}-held", flush=True)
@@ -587,7 +588,7 @@ def finish_trial(*, cut="", restarted=False):
             atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
     resume.resume_install(stage, pinned.release, files)
     if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
-            or files.launcher.read_bytes() != install.NORMAL_LAUNCHER or not (files.checkout / "fixture-normal-updates").is_file()):
+            or files.launcher.read_bytes() != install.NORMAL_LAUNCHER or not UPDATE_RECEIPT.is_file()):
         raise RuntimeError("The successful trial did not finalize its handoff")
     if fixture_cut() in ("promotion", "activation") and PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
         raise RuntimeError("The trial removed data written after the interrupted promotion")

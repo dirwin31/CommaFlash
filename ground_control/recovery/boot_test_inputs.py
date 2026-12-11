@@ -35,6 +35,8 @@ export PYTHONDONTWRITEBYTECODE=1
 test "$(/bin/busybox tr -d '\\000' </sys/firmware/devicetree/base/model)" = linux,dummy-virt
 /bin/busybox mount -t ext4 /dev/vda3 /data
 /bin/busybox mount -t ext4 /dev/vda4 /cache
+/bin/busybox mkdir -m 0700 /run/ground-control-fixture
+/bin/busybox chown 1000:1000 /run/ground-control-fixture
 if /bin/busybox grep -qw ground_control.test_recordings=1 /proc/cmdline; then
   for attempt in $(/bin/busybox seq 1 10); do
     [ -b /dev/nvme0n1 ] && break
@@ -65,7 +67,7 @@ while not marker.exists() and time.monotonic() < deadline:
 status = marker.lstat()
 assert stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022
 assert b"/data/.ground-control/resume.pyz" not in Path("/data/continue.sh").read_bytes()
-Path("/data/openpilot/fixture-normal-updates").touch()
+Path("/run/ground-control-fixture/normal-updates").touch()
 """
 
 
