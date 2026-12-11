@@ -60,7 +60,8 @@ class ReleaseTests(unittest.TestCase):
             return "".join(line[1:] + "\n" for line in lines[start:])
 
         current = settings("starpilot-settings.patch")
-        restore = '"--property=ExecStopPost=-/usr/bin/systemctl --no-block --job-mode=fail start comma.service",'
+        restore = ('"--property=ExecStopPost=-/bin/sh -c \'/usr/bin/systemctl reset-failed comma.service; '
+                   'exec /usr/bin/systemctl --no-block --job-mode=fail start comma.service\'",')
         self.assertIn(restore, current)
         self.assertEqual(settings("starpilot-settings-testing.patch"), current)
         cases = {
@@ -69,6 +70,7 @@ class ReleaseTests(unittest.TestCase):
             current.replace(restore, ""): "restore StarPilot",
             current.replace(restore, '"--property=OnSuccess=comma.service", "--property=OnFailure=comma.service",'):
                 "restore StarPilot",
+            current.replace("/usr/bin/systemctl reset-failed comma.service; ", ""): "restore StarPilot",
         }
         files = {
             "launch_chffrplus.sh": 'function ground_control_trial {\n}\n'

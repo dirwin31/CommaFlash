@@ -248,8 +248,6 @@ class Lab:
 
     def launch(self, mode):
         """Press the Settings button from inside comma.service."""
-        # These cases run far faster than a person can, so clear systemd's five-starts-per-ten-seconds counter.
-        self.shell("systemctl reset-failed comma.service", check=False)
         self.shell(f"echo {mode} > {LAB}/mode; : > {LAB}/events")
         self.shell("touch /tmp/gc-launch", user="comma")
 
@@ -275,6 +273,10 @@ def check_exits(image, channel):
     with Lab(image, channel) as lab:
         magic = lab.property("magic.service", "MainPID")
         require(magic != "0", "magic.service did not start")
+        # Keep every case in the start-limit window without depending on lab speed.
+        lab.shell("mkdir -p /run/systemd/system/comma.service.d; "
+                  "printf '[Unit]\\nStartLimitIntervalSec=10min\\n' > /run/systemd/system/comma.service.d/limit.conf; "
+                  "systemctl daemon-reload")
         # Running the same unit name again after a failure proves --collect leaves no stale state.
         for mode in ("exit0", "exit1", "exit1", "exit0"):
             lab.launch(mode)

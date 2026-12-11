@@ -12,6 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from ground_control.install import blkid
 from ground_control.release import require
 
 SYSTEM = Path("/run/ground-control-system")
@@ -120,7 +121,12 @@ def prepare_kernel(partitions):
     persist = Path("/persist")
     persist.mkdir(exist_ok=True)
     if "persist" in partitions and not os.path.ismount(persist):
-        mount("-t", "ext4", "-o", "ro,noload,nosuid,nodev,noexec", partitions["persist"], persist)
+        filesystem = blkid(partitions["persist"], "TYPE")
+        require(filesystem in ("ext4", "squashfs"), "Unsupported persist filesystem")
+        options = "ro,nosuid,nodev,noexec"
+        if filesystem == "ext4":
+            options += ",noload"
+        mount("-t", filesystem, "-o", options, partitions["persist"], persist)
     # The kernel loads firmware from this root, not from the one wifi.sh runs in.
     firmware = Path("/lib/firmware")
     if not os.path.lexists(firmware):

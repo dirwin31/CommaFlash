@@ -122,7 +122,8 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
         settings = git(repo, "show", f"{revision}:openpilot/starpilot/ground_control.py")
         settings_handoff = (b"trial_updates_allowed()", b'"--property=Conflicts=comma.service"',
                             b'"--property=After=comma.service"',
-                            b'"--property=ExecStopPost=-/usr/bin/systemctl --no-block --job-mode=fail start comma.service"')
+                            b'"--property=ExecStopPost=-/bin/sh -c ', b"systemctl reset-failed comma.service",
+                            b"systemctl --no-block --job-mode=fail start comma.service")
         require(all(check in settings for check in settings_handoff),
                 "Recovery releases require Settings to restore StarPilot after the installer exits")
         installer_entry = git(repo, "ls-tree", revision, "--", CHECKOUT_INSTALLER)

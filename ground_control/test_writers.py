@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from .writers import require_writers_stopped, userdata_writers
 
@@ -49,5 +50,14 @@ class WriterTests(unittest.TestCase):
         self.process(23, "stranger", files=[log])
         self.assertEqual(self.found(), ["stranger (23)"])
 
+    def test_a_closed_descriptor_does_not_hide_another_open_write(self):
+        self.process(11, "loggerd", files=[(self.data / "media/closed", os.O_WRONLY),
+                                          (self.data / "media/open", os.O_WRONLY)])
+        (self.proc / "11/fdinfo/0").unlink()
+        self.assertEqual(self.found(), ["loggerd (11)"])
+
     def test_names_what_to_stop(self):
-        require_writers_stopped(self.data)
+        self.process(11, "loggerd", files=[(self.data / "media/log", os.O_WRONLY)])
+        with patch("ground_control.writers.userdata_writers", return_value=self.found()):
+            with self.assertRaisesRegex(ValueError, r"Stop what is still writing userdata: loggerd \(11\)"):
+                require_writers_stopped(self.data)

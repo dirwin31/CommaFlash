@@ -21,6 +21,10 @@ from ground_control.recovery import modem
 
 stack = Path("/tmp/stack")
 modem.copy_stack(Path("/"), stack)
+# Record when the loader hands control to each real daemon. Some exit before a /proc poll sees them.
+(stack / "usr/bin/systemd-cat").write_text(
+    '#!/bin/bash\nshift 2\nexport LD_DEBUG=libs LD_DEBUG_OUTPUT=/tmp/wifi-loader\nexec "$@"\n'
+)
 size = sum(path.lstat().st_size for path in stack.rglob("*") if not path.is_dir())
 print(f"copied {size // 1024} KiB")
 for program in modem.PROGRAMS:
@@ -34,27 +38,23 @@ for name in ("dev/ipa", "dev/subsys_modem", "sys/kernel/boot_wlan/boot_wlan",
     (stack / name).parent.mkdir(parents=True, exist_ok=True)
     (stack / name).touch()
 log = Path("/tmp/wifi.log")
-seen = set()
 with log.open("wb") as output:
     process = subprocess.Popen(["chroot", stack, modem.SCRIPT], stdout=output, stderr=output,
                                env={"PATH": "/usr/sbin:/usr/bin"}, start_new_session=True)
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        for entry in Path("/proc").glob("[0-9]*"):
-            try:
-                seen.add(Path(os.fsdecode((entry / "cmdline").read_bytes().split(b"\0")[0])).name)
-            except OSError:
-                pass
-        time.sleep(0.01)
+    time.sleep(5)
     assert process.poll() is None, "wifi.sh exited"
     os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
 text = log.read_text(errors="replace")
 print(text[:3000])
 for broken in ("command not found", "error while loading shared libraries", "systemd-cat:", "bad interpreter"):
     assert broken not in text, broken
 for line in ("ipa: booted", "wlan: booted", "modem: booted"):
     assert line in text, line
-missing = [name for name in sys.argv[1:] if name not in seen]
+started = {Path(line.split("transferring control:", 1)[1].strip()).name
+           for trace in (stack / "tmp").glob("wifi-loader.*") for line in trace.read_text().splitlines()
+           if "transferring control:" in line}
+missing = [name for name in sys.argv[1:] if name not in started]
 assert not missing, f"never started: {missing}"
 print("PASS: wifi.sh runs from the copied files and starts " + ", ".join(sys.argv[1:]))
 """

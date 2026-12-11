@@ -54,6 +54,18 @@ class BootImageTests(unittest.TestCase):
 
 
 class SystemPathTests(unittest.TestCase):
+    def test_persist_mount_supports_the_stock_squashfs_without_replaying_ext4(self):
+        device = Path("/dev/sda2")
+        for filesystem, options in (("squashfs", "ro,nosuid,nodev,noexec"),
+                                    ("ext4", "ro,nosuid,nodev,noexec,noload")):
+            with (self.subTest(filesystem=filesystem), patch.object(modem, "EFS", ()),
+                  patch.object(modem.Path, "mkdir"), patch.object(modem.Path, "exists", return_value=False),
+                  patch.object(modem.os.path, "ismount", return_value=False),
+                  patch.object(modem.os.path, "lexists", return_value=True),
+                  patch.object(modem, "blkid", return_value=filesystem), patch.object(modem, "mount") as mount):
+                modem.prepare_kernel({"persist": device})
+                mount.assert_called_once_with("-t", filesystem, "-o", options, device, Path("/persist"))
+
     def test_links_resolve_inside_the_mounted_system(self):
         with tempfile.TemporaryDirectory() as work:
             system = Path(work)

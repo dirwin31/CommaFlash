@@ -49,11 +49,14 @@ def writes(process, data):
         if (process / "comm").read_text().strip() not in SHELLS:
             return True
     for descriptor in (process / "fd").iterdir():
-        target = os.readlink(descriptor)
-        if not inside(target, str(data)) or inside(target, f"{data}/{WORKER}"):
-            continue
-        flags = next(line.split()[1] for line in (process / "fdinfo" / descriptor.name).read_text().splitlines()
-                     if line.startswith("flags:"))
+        try:
+            target = os.readlink(descriptor)
+            if not inside(target, str(data)) or inside(target, f"{data}/{WORKER}"):
+                continue
+            flags = next(line.split()[1] for line in (process / "fdinfo" / descriptor.name).read_text().splitlines()
+                         if line.startswith("flags:"))
+        except (FileNotFoundError, ProcessLookupError, StopIteration):
+            continue  # The descriptor closed. Other descriptors may still be active.
         if int(flags, 8) & os.O_ACCMODE != os.O_RDONLY:
             return True
     return False
@@ -68,7 +71,7 @@ def userdata_writers(data=DATA, proc=PROC):
         try:
             if writes(entry, data):
                 found.append(f"{(entry / 'comm').read_text().strip()} ({entry.name})")
-        except (FileNotFoundError, ProcessLookupError, PermissionError, StopIteration):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue  # It exited, or is a kernel thread.
     return found
 
