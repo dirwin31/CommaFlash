@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -138,11 +139,11 @@ def fixture_release():
                                 "stable", MODEL)
 
 
-def reviewed_install(pinned):
+def reviewed_install(pinned, *, reformat=True, media_id=""):
     worker = RecoveryInstaller(MODEL)
     review = worker.review(pinned)
-    if not review.reformat or review.target != "b":
-        raise RuntimeError("The virtual recovery install did not require reformat into slot B")
+    if (review.reformat, review.target, review.media_id) != (reformat, "b", media_id):
+        raise RuntimeError("The review did not match the fixture's userdata, target slot and recording volume")
     return worker, review
 
 
@@ -167,13 +168,24 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     print("GROUND-CONTROL-BOOT install ready-for-trial", flush=True)
 
 
-def install_from_recovery(cut=""):
+def install_from_recovery(cut="", *, recordings=False):
     if fixture_slot() != "a":
         raise RuntimeError("The recovery install must start in slot A")
     controller = configure_platform(RUNTIME / "cache")
     pinned = fixture_release()
     before = protected_digests()
-    worker, review = reviewed_install(pinned)
+    media_id = ""
+    if recordings:
+        deadline = time.monotonic() + 10
+        device = Path("/dev/nvme0n1")
+        while not device.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        media_id = install.blkid(device, "UUID")
+        if not media_id:
+            raise RuntimeError("The test recording volume did not appear")
+        userdata_device = partitions.partition_named("userdata").path
+        filesystem = install.blkid(userdata_device, "UUID")
+    worker, review = reviewed_install(pinned, reformat=not recordings, media_id=media_id)
     profile = profile_for(b"Fixture Wi-Fi", None)
     if cut:
         {"write": install_write_cut, "promotion": install_promotion_cut}[cut]()
@@ -183,6 +195,21 @@ def install_from_recovery(cut=""):
         outcome = worker.run(pinned, review, profile, lambda *_: None, Cancellation())
     if not requested:
         raise RuntimeError("The first boot did not download its signed release")
+    if recordings:
+        with recoverable_cache(readonly=True) as cache:
+            if (cache / "recovery.json").exists() or (cache / "recording-volume").read_text().strip() != media_id:
+                raise RuntimeError("File-level recovery did not retain the reviewed recording scope")
+        media = DATA / "media"
+        if (not media.is_mount() or media.stat().st_dev != device.stat().st_rdev
+                or list(media.iterdir()) or install.blkid(device, "UUID") != media_id):
+            raise RuntimeError("Recovery did not erase the separate recording volume in place")
+        subprocess.run(["/bin/busybox", "umount", media], check=True, timeout=15)
+        if not filesystem or install.blkid(userdata_device, "UUID") != filesystem:
+            raise RuntimeError("Recovery replaced the userdata filesystem")
+        if list(media.iterdir()):
+            raise RuntimeError("Recovery left old userdata files beneath the recording mount")
+        if any(Path("/run").glob("ground-control-userdata-*")):
+            raise RuntimeError("Recovery left its temporary userdata bind mount")
     verify_ready_for_trial(controller, pinned, before, profile, outcome)
 
 
@@ -399,6 +426,8 @@ if __name__ == "__main__":
             install_from_recovery()
     elif sys.argv[1:] == ["interrupted-install"]:
         resume_interrupted_install()
+    elif sys.argv[1:] == ["requested"] and "ground_control.test_recordings=1" in Path("/proc/cmdline").read_text().split():
+        install_from_recovery(recordings=True)
     elif sys.argv[1:] == ["trial", "--finish-worker"] and cut == "finish":
         finish_trial(interrupt=True)
     elif sys.argv[1:] == ["trial"]:

@@ -3,6 +3,8 @@
 import os
 import re
 import stat
+import subprocess
+import tempfile
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -108,6 +110,24 @@ def clean_userdata(expected_mounts, interlock):
                 "Ground Control staging or launcher is unsafe")
         preserve = (WORKER, LAUNCHER)
         if MEDIA in volumes:
+            # A nonrecursive bind exposes the userdata directory beneath the mounted recording volume.
+            private = Path(tempfile.mkdtemp(prefix="ground-control-userdata-", dir="/run"))
+            stack.callback(private.rmdir)
+            view = private / "userdata"
+            view.mkdir()
+            stack.callback(view.rmdir)
+            subprocess.run(["/bin/mount", "--bind", DATA, view], check=True, timeout=15)
+            stack.callback(subprocess.run, ["/bin/umount", view], check=True, timeout=15)
+            subprocess.run(["/bin/mount", "--make-private", view], check=True, timeout=15)
+            view_fd = os.open(view, DIRECTORY)
+            stack.callback(os.close, view_fd)
+            view_mount = fd_mount(view_fd)
+            original, bound = os.fstat(data_fd), os.fstat(view_fd)
+            require((original.st_dev, original.st_ino) == (bound.st_dev, bound.st_ino)
+                    and view_mount != expected_mounts[DATA].mount_id, "Could not verify the userdata bind mount")
+            underlying = os.open(MEDIA.name, DIRECTORY, dir_fd=view_fd)
+            stack.callback(os.close, underlying)
+            empty_tree(underlying, view_mount, check=check)
             empty_tree(volumes[MEDIA], expected_mounts[MEDIA].mount_id, check=check)
             preserve += ("media",)
         empty_tree(data_fd, expected_mounts[DATA].mount_id, preserve, check)

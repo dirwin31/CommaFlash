@@ -17,7 +17,7 @@ BUSYBOX = Path("/usr/local/bin/ground-control-busybox")
 VM_KERNEL = Path("/boot/vmlinuz-virt")
 VOLUME_SIZE = 8 * 1024**2
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
-                 "install-finish-cut": "finish"}
+                 "install-finish-cut": "finish", "install-recordings": ""}
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -57,6 +57,7 @@ taps=
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     ground_control.test_taps=*) taps="${arg#*=}" ;;
+    ground_control.test_recordings=1) modprobe nvme ;;
   esac
 done
 umount /proc
@@ -119,6 +120,8 @@ SCENARIOS = (
     Scenario("provision after completing an image download", "recovery provision-cache-resumed",
              userdata="corrupt", provision="cache"),
     Scenario("install and confirm trial boot", "install trial-complete", userdata="corrupt", provision="install"),
+    Scenario("install with existing userdata and a recording drive", "install trial-complete",
+             explicit=True, provision="install-recordings"),
     Scenario("resume an interrupted inactive-slot write", "install trial-complete",
              userdata="corrupt", provision="install-write-cut"),
     Scenario("resume after checkout promotion", "install trial-complete",
@@ -154,9 +157,9 @@ def kernel_image(output):
     raise ValueError("Could not extract the ARM64 test kernel Image")
 
 
-def ext4(path, tree):
+def ext4(path, tree, size=VOLUME_SIZE):
     with path.open("wb") as volume:
-        volume.truncate(VOLUME_SIZE)
+        volume.truncate(size)
     subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", tree, path], check=True)
 
 
@@ -205,23 +208,21 @@ def fixture_disk(directory, scenario):
         (cache / "ground-control/pending").write_text(scenario.marker + "\n")
     volumes["cache"] = directory / "cache.ext4"
     ext4(volumes["cache"], cache)
-    if scenario.userdata == "valid":
+    if scenario.userdata == "valid" or install_test:
         tree = directory / "userdata"
         tree.mkdir()
-        volumes["userdata"] = directory / "userdata.ext4"
-        ext4(volumes["userdata"], tree)
-    elif install_test:
-        tree = directory / "userdata"
-        for name in ("media/old-recording", ".ssh/authorized_keys", "etc/NetworkManager/system-connections/old.nmconnection"):
-            old = tree / name
-            old.parent.mkdir(parents=True, exist_ok=True)
-            old.write_text("fixture old userdata\n")
+        if install_test:
+            for name in ("media/old-recording", ".ssh/authorized_keys", "etc/NetworkManager/system-connections/old.nmconnection"):
+                old = tree / name
+                old.parent.mkdir(parents=True, exist_ok=True)
+                old.write_text("fixture old userdata\n")
         volume = volumes["userdata"] = directory / "userdata.ext4"
-        ext4(volume, tree)
-        with volume.open("r+b") as userdata:
-            # Damage the primary ext4 superblock signature in this disposable image.
-            userdata.seek(1024 + 0x38)
-            userdata.write(bytes(2))
+        ext4(volume, tree, sizes[2] * 1024**2 if scenario.userdata == "valid" else VOLUME_SIZE)
+        if scenario.userdata == "corrupt":
+            with volume.open("r+b") as userdata:
+                # Damage the primary ext4 superblock signature in this disposable image.
+                userdata.seek(1024 + 0x38)
+                userdata.write(bytes(2))
     with image.open("r+b") as drive:
         if install_test:
             drive.seek(partitions["persist"])
@@ -239,6 +240,9 @@ def run(scenario, kernel, ramdisk, workspace):
     directory.mkdir()
     disk = fixture_disk(directory, scenario)
     common = "console=ttyAMA0 rdinit=/lab-init quiet panic=1"
+    recordings_test = scenario.provision == "install-recordings"
+    if recordings_test:
+        common += " ground_control.test_recordings=1"
     root = "/dev/vda1" if scenario.slot == "a" else "/dev/vda2"
     arguments = f"{common} root={root} androidboot.slot_suffix=_{scenario.slot}"
     if scenario.explicit:
@@ -252,6 +256,14 @@ def run(scenario, kernel, ramdisk, workspace):
         "-no-reboot", "-kernel", str(kernel), "-initrd", str(ramdisk),
         "-drive", f"file={disk},format=raw,id=fixture,if=none,snapshot={snapshot}", "-device", "virtio-blk-device,drive=fixture",
     ]
+    if recordings_test:
+        tree = directory / "recordings"
+        tree.mkdir()
+        (tree / "nvme-recording").write_text("fixture recording on the separate disk\n")
+        recordings = directory / "recordings.raw"
+        ext4(recordings, tree)
+        command += ["-drive", f"file={recordings},format=raw,id=recordings,if=none",
+                    "-device", "nvme,drive=recordings,serial=ground-control-fixture"]
     install_test = scenario.provision in INSTALL_CASES
     if install_test:
         arguments += " ground_control.test_install=1"

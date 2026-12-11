@@ -23,6 +23,13 @@ export PYTHONDONTWRITEBYTECODE=1
 test "$(/bin/busybox tr -d '\\000' </sys/firmware/devicetree/base/model)" = linux,dummy-virt
 /bin/busybox mount -t ext4 /dev/vda3 /data
 /bin/busybox mount -t ext4 /dev/vda4 /cache
+if /bin/busybox grep -qw ground_control.test_recordings=1 /proc/cmdline; then
+  for attempt in $(/bin/busybox seq 1 10); do
+    [ -b /dev/nvme0n1 ] && break
+    /bin/busybox sleep 1
+  done
+  /bin/busybox mount -t ext4 /dev/nvme0n1 /data/media
+fi
 cd /recovery
 /usr/bin/python3 /recovery/test_install.py trial || printf 'GROUND-CONTROL-BOOT install trial-failed\\n'
 exec /bin/busybox poweroff -f
