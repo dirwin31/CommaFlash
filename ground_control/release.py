@@ -234,25 +234,28 @@ def atomic_file(path, write):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def transfer_verified(opener, url, artifact, write=lambda _: None, progress=lambda *_: None):
+    """Stream a response while enforcing its declared byte count and digest."""
+    count = 0
+    hasher = hashlib.sha256()
+    with opener.open(url, timeout=30) as response:
+        while block := response.read(CHUNK):
+            count += len(block)
+            require(count <= artifact.size, "Artifact exceeds declared size")
+            hasher.update(block)
+            write(block)
+            progress(count, artifact.size)
+    require(count == artifact.size and hasher.hexdigest() == artifact.sha256, "Artifact checksum or size mismatch")
+
+
 def download(artifact, path, progress=lambda *_: None):
     if file_matches(path, artifact.size, artifact.sha256):
         return
     opener = urllib.request.build_opener(HTTPSRedirect())
     errors = []
     for url in artifact.urls:
-        def transfer(target):
-            count = 0
-            hasher = hashlib.sha256()
-            with opener.open(url, timeout=30) as response:
-                while block := response.read(CHUNK):
-                    count += len(block)
-                    require(count <= artifact.size, "Artifact exceeds declared size")
-                    hasher.update(block)
-                    target.write(block)
-                    progress(count, artifact.size)
-            require(count == artifact.size and hasher.hexdigest() == artifact.sha256, "Artifact checksum or size mismatch")
         try:
-            atomic_file(path, transfer)
+            atomic_file(path, lambda target: transfer_verified(opener, url, artifact, target.write, progress))
             return
         except (urllib.error.URLError, TimeoutError, IncompleteRead, ValueError) as error:
             errors.append(f"{urlsplit(url).hostname}: {error}")

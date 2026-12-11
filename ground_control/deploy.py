@@ -11,11 +11,12 @@ import subprocess
 import tempfile
 import urllib.request
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path
 
 from .build_installer import verify_installer
 from .release import (
-    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, digest, https, require, verify_descriptor,
+    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, digest, https, require, transfer_verified, verify_descriptor,
 )
 
 CHANNEL_BRANCH = "ground-control-channels"
@@ -56,6 +57,7 @@ class Publication:
     releases: dict
     pointer: dict
     recovery: bool
+    upstream: dict[Artifact, str]
 
 
 def read_json(path, limit=4096):
@@ -89,10 +91,13 @@ def collect(directory, public_key, channel, base):
         releases[tag] = (asset,)
 
     include("checkout.pack", "checkout.pack", release.checkout)
-    if release.recovery:
-        for variant in variants:
-            boot = next(image for image in variant.images if image.name == "boot")
-            include(f"boot-recovery-{boot.raw_sha256}.xz", "boot.xz", boot.artifact)
+    upstream = {}
+    for model, variant in zip(MODELS, variants, strict=True):
+        for image in variant.images:
+            if release.recovery and image.name == "boot":
+                include(f"boot-recovery-{image.raw_sha256}.xz", "boot.xz", image.artifact)
+            else:
+                upstream.setdefault(image.artifact, f"{image.name} for {model}")
     record = json.loads(data)
     if "installer" in record:
         installer = Artifact.parse(record["installer"])
@@ -101,7 +106,7 @@ def collect(directory, public_key, channel, base):
         verify_installer((directory / "installer").read_bytes(), public_key, base)
         pointer["installer_sha256"] = installer.sha256
     require(read_json(directory / "channel.json") == pointer, "Channel pointer differs from signed metadata")
-    return Publication(release.revision, release.descriptor_sha256, releases, pointer, release.recovery)
+    return Publication(release.revision, release.descriptor_sha256, releases, pointer, release.recovery, upstream)
 
 
 def qualify(publication, evidence):
@@ -224,16 +229,25 @@ def verify_serving(base, publication):
             path = f"files/{files[0].sha256}"
         for asset in files:
             url = f"{base}/{path}/{asset.name}"
-            if tag.startswith("gc-release-"):
-                with opener.open(url, timeout=30) as response:
-                    require(response.read(asset.size + 1) == asset.path.read_bytes(),
-                            f"Public release metadata does not match: {asset.name}")
-            else:
-                if asset.name == "installer":
-                    url = f"{base}/{publication.revision}/{publication.descriptor}/installer"
-                with opener.open(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
-                    require(response.headers.get("Content-Length") == str(asset.size),
-                            f"Public asset is unavailable or has the wrong size: {asset.name}")
+            if asset.name == "installer":
+                url = f"{base}/{publication.revision}/{publication.descriptor}/installer"
+            try:
+                transfer_verified(opener, url, asset)
+            except (OSError, IncompleteRead, ValueError) as error:
+                raise ValueError(f"Could not verify public release bytes for {asset.name}: {error}") from error
+
+
+def verify_upstream(publication):
+    opener = urllib.request.build_opener(HTTPSRedirect())
+    for artifact, label in publication.upstream.items():
+        for url in artifact.urls:
+            try:
+                transfer_verified(opener, url, artifact)
+                break
+            except (OSError, IncompleteRead, ValueError):
+                continue
+        else:
+            raise ValueError(f"No AGNOS mirror served the signed bytes for {label}")
 
 
 def verify_current_revision(channel, revision):
@@ -252,6 +266,7 @@ def main():
     parser.add_argument("--target", default="main")
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--activate", action="store_true")
+    parser.add_argument("--verify-serving", action="store_true", help="check staged public assets and AGNOS mirrors")
     parser.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
     args = parser.parse_args()
     try:
@@ -267,10 +282,13 @@ def main():
             github = Github(args.repo, args.target)
             for tag, files in bundle.releases.items():
                 github.asset_release(tag, files)
+        if args.upload or args.verify_serving:
             verify_serving(args.base, bundle)
-            if args.activate:
-                verify_current_revision(args.channel, bundle.revision)
-                github.activate(args.channel, bundle.pointer)
+        if args.activate or args.verify_serving:
+            verify_upstream(bundle)
+        if args.activate:
+            verify_current_revision(args.channel, bundle.revision)
+            github.activate(args.channel, bundle.pointer)
         print(json.dumps(bundle.pointer, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")

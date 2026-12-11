@@ -8,9 +8,11 @@ import unittest
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock, patch
 
+from . import deploy
 from .deploy import COMMON_CHECKS, INSTALL_CHECKS, POWER_CUTS, RECOVERY_CHECKS, Github, collect, qualify
-from .release import MODELS, PARTITIONS
+from .release import Artifact, MODELS, PARTITIONS
 
 BASE = "https://flash.example.org/ground-control"
 
@@ -67,6 +69,7 @@ class DeploymentTests(unittest.TestCase):
             publication = collect(directory, public, "stable", BASE)
             self.assertEqual(publication.pointer, pointer)
             self.assertEqual(len(publication.releases), 5)
+            self.assertEqual(len(publication.upstream), 2 * (len(PARTITIONS) - 1))
             with self.assertRaisesRegex(ValueError, "qualification must match"):
                 qualify(publication, {})
             legacy = {**pointer, "models": {
@@ -118,6 +121,59 @@ class DeploymentTests(unittest.TestCase):
             (directory / "checkout.pack").write_bytes(b"different")
             with self.assertRaisesRegex(ValueError, "signed declaration"):
                 collect(directory, public, "stable", BASE)
+
+    def test_public_serving_checks_signed_bodies_and_retries_agnos_mirrors(self):
+        revision, descriptor = "a" * 40, "b" * 64
+        checkout = deploy.File(Path("checkout.pack"), "checkout.pack", 4, sha(b"pack"))
+        installer = deploy.File(Path("installer"), "installer", 3, sha(b"elf"))
+        stock = Artifact(("https://primary.example/stock", "https://mirror.example/stock"), 3, sha(b"img"))
+        publication = deploy.Publication(revision, descriptor, {
+            f"gc-file-{checkout.sha256}": (checkout,),
+            f"gc-file-{installer.sha256}": (installer,),
+        }, {}, True, {stock: "system for comma tici"})
+        checkout_url = f"{BASE}/files/{checkout.sha256}/checkout.pack"
+        installer_url = f"{BASE}/{revision}/{descriptor}/installer"
+        payloads = {checkout_url: b"pack", installer_url: b"elf", stock.urls[0]: b"bad", stock.urls[1]: b"img"}
+        opener = Mock()
+        opener.open.side_effect = lambda url, **_: io.BytesIO(payloads[url])
+        with patch.object(deploy.urllib.request, "build_opener", return_value=opener):
+            deploy.verify_serving(BASE, publication)
+            deploy.verify_upstream(publication)
+            self.assertEqual([call.args[0] for call in opener.open.call_args_list],
+                             [checkout_url, installer_url, *stock.urls])
+            payloads[checkout_url] = b"fake"
+            with self.assertRaisesRegex(ValueError, "public release bytes for checkout.pack"):
+                deploy.verify_serving(BASE, publication)
+            payloads[stock.urls[1]] = b"img with extra data"
+            with self.assertRaisesRegex(ValueError, "signed bytes for system for comma tici"):
+                deploy.verify_upstream(publication)
+
+    def test_serving_dry_run_and_activation_wait_for_upstream_bytes(self):
+        publication = deploy.Publication("a" * 40, "b" * 64, {}, {}, False, {})
+        args = ["deploy", "candidate", "--channel", "stable", "--base", BASE, "--public-key", "public.pem"]
+        with (
+            patch.object(deploy, "collect", return_value=publication),
+            patch.object(deploy, "verify_serving") as serving,
+            patch.object(deploy, "verify_upstream") as upstream,
+            patch.object(deploy, "verify_current_revision"),
+            patch.object(deploy, "qualify"),
+            patch.object(deploy, "read_json"),
+            patch.object(deploy, "Github") as github,
+            patch("sys.stdout", new_callable=io.StringIO),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            with patch.object(sys, "argv", [*args, "--verify-serving"]):
+                deploy.main()
+            serving.assert_called_once_with(BASE, publication)
+            upstream.assert_called_once_with(publication)
+            github.assert_not_called()
+            upstream.side_effect = ValueError("No AGNOS mirror served the signed bytes")
+            with patch.object(sys, "argv", [*args, "--upload", "--activate", "--qualification", "report.json",
+                                          "--repo", "StarPilotHQ/flash"]):
+                with self.assertRaises(SystemExit) as stopped:
+                    deploy.main()
+                self.assertEqual(stopped.exception.code, 1)
+            github.return_value.activate.assert_not_called()
 
     def test_immutable_release_verifies_existing_asset_and_pointer_uses_compare_and_swap(self):
         class FixtureGithub(Github):
