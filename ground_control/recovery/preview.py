@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ground_control.recovery.assets import extract
-from ground_control.recovery.display import Display
+from ground_control.recovery.display import Display, leave_background_group
 from ground_control.recovery.network import Network
 from ground_control.recovery.ui import Screen
 
@@ -95,6 +95,7 @@ def main():
     parser.add_argument("--blocked", action="store_true", help="show the page for a device that cannot install yet")
     parser.add_argument("--idle", type=int, default=300, help="seconds without a touch before leaving")
     arguments = parser.parse_args()
+    leave_background_group()
     with tempfile.TemporaryDirectory(prefix="ground-control-preview-") as directory:
         assets = Path(directory)
         extract(importlib.resources.files("ground_control") / "assets", assets)

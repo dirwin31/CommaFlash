@@ -3,8 +3,26 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from .userdata import fd_mount, empty_tree
+from .userdata import fd_mount, empty_tree, release_update_overlay
+
+
+class UpdateOverlayTests(unittest.TestCase):
+    def released(self, target, filesystem):
+        with tempfile.TemporaryDirectory() as directory:
+            mountinfo = Path(directory, "mountinfo")
+            mountinfo.write_text(f"30 1 8:1 / /data rw - ext4 /dev/sda12 rw\n"
+                                 f"41 30 0:50 / {target} rw shared:9 - {filesystem} none rw\n")
+            with patch("ground_control.userdata.subprocess.run") as run:
+                release_update_overlay(mountinfo)
+            return [call.args[0] for call in run.call_args_list]
+
+    def test_only_the_updater_overlay_is_unmounted(self):
+        self.assertEqual(self.released("/data/safe_staging/merged", "overlay"),
+                         [["/usr/bin/umount", "-l", "/data/safe_staging/merged"]])
+        self.assertEqual(self.released("/data/safe_staging/merged", "ext4"), [])
+        self.assertEqual(self.released("/data/other", "overlay"), [])
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux mount ID guard")

@@ -220,7 +220,12 @@ class InstallFiles:
         profile = trusted_file(self.profile, wifi.MAX_KEYFILE)
         guard()
         profile_dir = self.installed_profile.parent
-        profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        # StarPilot reads other things under etc, so a private umask must not close those parents.
+        for parent in (profile_dir.parent.parent, profile_dir.parent):
+            parent.mkdir(exist_ok=True)
+            require(parent.resolve(strict=True) == parent, "Unsafe Wi-Fi restore directory")
+            parent.chmod(0o755)
+        profile_dir.mkdir(mode=0o700, exist_ok=True)
         require(profile_dir.resolve(strict=True) == profile_dir, "Unsafe Wi-Fi restore directory")
         atomic_file(self.installed_profile, lambda target: target.write(profile))
         os.sync()

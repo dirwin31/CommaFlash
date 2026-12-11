@@ -182,8 +182,15 @@ esac
                 self.assertEqual(files.staged_checkout.exists(), boundary != "profile restoration")
                 profile = root / "etc/NetworkManager/system-connections/ground-control.nmconnection"
                 self.assertFalse(profile.exists())
-                with patch.object(install, "verify_trial_support"), patch.object(worker, "check_admission"):
-                    worker.install_checkout(None)
+                private = os.umask(0o077)
+                try:
+                    with patch.object(install, "verify_trial_support"), patch.object(worker, "check_admission"):
+                        worker.install_checkout(None)
+                finally:
+                    os.umask(private)
+                for parent, mode in (("etc", 0o755), ("etc/NetworkManager", 0o755),
+                                     ("etc/NetworkManager/system-connections", 0o700)):
+                    self.assertEqual((root / parent).stat().st_mode & 0o777, mode)
                 self.assertFalse(files.staged_checkout.exists())
                 self.assertEqual((files.checkout / "fixture").read_text(), "checkout fixture")
                 self.assertEqual(profile.read_bytes(), b"profile fixture")

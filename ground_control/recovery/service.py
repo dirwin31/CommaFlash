@@ -30,13 +30,10 @@ def partitions():
 
 def setup_firmware():
     parts = partitions()
-    slot = next((arg[-1] for arg in Path("/proc/cmdline").read_text().split()
-                 if arg in ("androidboot.slot_suffix=_a", "androidboot.slot_suffix=_b")), None)
-    require(slot in ("a", "b"), "Recovery could not identify its boot slot")
-    # The surveyed comma four uses modem and DSP sibling partitions.
+    # As AGNOS's boot.sh does, whichever slot is running: updates never write the _b copies.
     for label, directory, filesystem, options in (
-        (f"modem_{slot}", "/firmware", "vfat", "ro,nosuid,nodev,noexec"),
-        (f"dsp_{slot}", "/dsp", "ext4", "ro,noload,nosuid,nodev,noexec"),
+        ("modem_a", "/firmware", "vfat", "ro,nosuid,nodev,noexec"),
+        ("dsp_a", "/dsp", "ext4", "ro,noload,nosuid,nodev,noexec"),
     ):
         require(label in parts, f"Recovery firmware partition {label} is missing")
         subprocess.run([BUSYBOX, "mount", "-t", filesystem, "-o", options, parts[label], directory],

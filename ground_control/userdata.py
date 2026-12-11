@@ -17,6 +17,7 @@ DATA = Path("/data")
 MEDIA = DATA / "media"
 WORKER = ".ground-control"
 LAUNCHER = "continue.sh"
+UPDATE_OVERLAY = DATA / "safe_staging/merged"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -30,6 +31,15 @@ class Mount:
 
 def mount_path(value):
     return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
+
+
+def release_update_overlay(mountinfo=Path("/proc/self/mountinfo")):
+    """Unmount the overlay StarPilot's updater leaves behind. The updater rebuilds it when it next runs."""
+    for line in mountinfo.read_text().splitlines():
+        left, right = line.split(" - ", 1)
+        if mount_path(left.split()[4]) == UPDATE_OVERLAY and right.split()[0] == "overlay":
+            subprocess.run(["/usr/bin/umount", "-l", str(UPDATE_OVERLAY)], check=True, timeout=30)
+            return
 
 
 def mounts_at_userdata():

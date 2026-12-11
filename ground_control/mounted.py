@@ -19,7 +19,7 @@ from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_
 from .recovery.network import Network
 from .recovery.provision import PinnedRelease
 from .recovery.assets import extract
-from .recovery.display import Display
+from .recovery.display import Display, leave_background_group
 from .recovery.ui import Screen
 from .transaction import JOURNAL_FILE, Transaction
 from .trial import verify_trial_support
@@ -72,6 +72,7 @@ class MountedInstaller:
     def inspect(self, worker):
         worker.check_admission(operation="--protocol")
         worker.check_admission()
+        userdata.release_update_overlay()
         mounts = userdata.mounts_at_userdata()
         boot = slots.boot_state()
         require(boot.running == boot.selected, "A different AGNOS slot is already scheduled to boot")
@@ -153,6 +154,7 @@ class MountedInstaller:
 
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
+    leave_background_group()
     with tempfile.TemporaryDirectory(prefix="ground-control-ui-") as directory:
         assets = Path(directory)
         extract(importlib.resources.files("ground_control") / "assets", assets)

@@ -6,6 +6,7 @@ import os
 import pwd
 import socket
 import struct
+import subprocess
 from pathlib import Path
 
 from ground_control.release import require
@@ -82,6 +83,15 @@ def bind(lib):
     for name, arguments in signatures.items():
         getattr(lib, name).argtypes = arguments
     return lib
+
+
+def leave_background_group(cpusets=Path("/dev/cpusets/cgroup.procs")):
+    """AGNOS keeps what systemd starts on two cores at idle I/O priority. Move out, as comma's app does."""
+    try:
+        cpusets.write_text(str(os.getpid()))
+        subprocess.run(["/usr/bin/ionice", "-c", "best-effort", "-n", "4", "-p", str(os.getpid())], check=False)
+    except OSError:
+        pass  # Older AGNOS has no background group.
 
 
 def load_screen(root):
