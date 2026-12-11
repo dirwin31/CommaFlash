@@ -238,6 +238,20 @@ python3 -m ground_control.deploy <output-directory> --channel stable \
 
 Keep the raw capture with the generated JSON. The check selects the firmware for the observed model, verifies unique target labels and devices, checks capacity and overlapping extents in both slots, and rejects mounted inactive targets. The JSON records the signed candidate hashes, capture SHA‑256, running slot, and expected image digest and size for each partition. Hardware qualification results stay pending until the bench performs the corresponding tests.
 
+On a sacrificial bench unit, capture the inactive slot after the installer schedules the trial and while the original slot is still running. Use the recovery console or run the same module from the repository on normal AGNOS. Verify with the candidate's trusted release public key. Write the report to a bench workstation or a removable evidence volume. The capture reads all seven signed extents, including the system image, and can take several minutes.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/recovery TMPDIR=/run \
+  /usr/bin/python3 -m ground_control.bench_readback --public-key /recovery/release.pub.pem
+```
+
+Save the console output as `readback.json`. Verify it on the workstation before recording the `inactive_slot_readback` result. The workstation compares every byte count and digest to the signed images for the observed model and channel.
+
+```sh
+python3 -m ground_control.deploy <output-directory> --channel stable \
+  --public-key <key> --base <https-endpoint> --qualification-readback readback.json
+```
+
 | Field under each model | Required results |
 | --- | --- |
 | `installs.<entry point>.<target slot>` | Record slots `a` and `b` under both `factory` and `settings`. Each combination needs `power_and_offroad`, `inactive_slot_readback`, `userdata_and_recordings`, `wifi_reconnected`, and `trial_boot`. |

@@ -135,7 +135,7 @@ class InactivePartitions:
             devices.add(target.device)
             validate_target(target, image, table, mounts)
 
-    def image_matches(self, slot, image):
+    def image_digest(self, slot, image):
         require(slot == self.target and self.entries[image.name][0] == image, "Unexpected read-back request")
         partition = self.entries[image.name][1]
         hasher = hashlib.sha256()
@@ -144,10 +144,13 @@ class InactivePartitions:
             while count < image.raw_size:
                 block = source.read(min(CHUNK, image.raw_size - count))
                 if not block:
-                    return False
+                    return None
                 hasher.update(block)
                 count += len(block)
-        return hasher.hexdigest() == image.raw_sha256
+        return hasher.hexdigest()
+
+    def image_matches(self, slot, image):
+        return self.image_digest(slot, image) == image.raw_sha256
 
     def write_image(self, slot, image, raw, guard=lambda: None):
         require(slot == self.target and self.entries[image.name][0] == image, "Unexpected image write request")

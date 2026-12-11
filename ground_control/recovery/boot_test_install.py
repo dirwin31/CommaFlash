@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ground_control import install, partitions, slots, trial, wifi
+from ground_control.bench_readback import capture_readback
 from ground_control.install import InstallFiles, private_stage, trusted_file, verify_admission
 from ground_control.recovery import install as recovery_install
 from ground_control.recovery import service as recovery_service
@@ -189,7 +190,8 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
         raise RuntimeError("Recovery did not reach its trial boundary with the active slot intact")
     verify_written(pinned.release.images)
     stage = private_stage(DATA)
-    journal = Transaction(stage, pinned.release, None).load()
+    transaction = Transaction(stage, pinned.release, None)
+    journal = transaction.load()
     if (journal.phase, journal.original, journal.target, journal.model) != (
         Phase.TRIAL, original, inactive, pinned.release.model,
     ):
@@ -197,6 +199,10 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     channel = f"{pinned.release.channel}\n".encode()
     if trusted_file(stage / "channel", 16) != channel:
         raise RuntimeError("Recovery did not preserve the selected channel for the trial")
+    readback = capture_readback(pinned.release, hashlib.sha256(b"fixture installer").hexdigest(), transaction.path)
+    expected = {image.name: {"bytes": image.raw_size, "sha256": image.raw_sha256} for image in pinned.release.images}
+    if readback["images"] != expected or readback["transaction_id"] != journal.transaction_id:
+        raise RuntimeError("Bench read-back did not capture all signed extents from the pending transaction")
     connections = DATA / "etc/NetworkManager/system-connections"
     if ([path.name for path in connections.iterdir()] != ["ground-control.nmconnection"]
             or (connections / "ground-control.nmconnection").read_bytes() != profile):

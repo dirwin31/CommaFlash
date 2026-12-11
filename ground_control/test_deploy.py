@@ -172,6 +172,32 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(upload.returncode, 1)
             self.assertIn("Hardware report generation cannot upload a release", upload.stderr)
 
+            readback = directory / "readback.json"
+            captured = {
+                **pointer, "schema": 1, "channel": "stable", "model": "comma tici",
+                "transaction_id": "a" * 32, "running_slot": "a", "inactive_slot": "b",
+                "images": {
+                    image.name: {"bytes": image.raw_size, "sha256": image.raw_sha256}
+                    for image in publication.variants["comma tici"].images
+                },
+            }
+            readback.write_text(json.dumps(captured))
+            command = [*base_command, "--qualification-readback", readback]
+            compared = subprocess.run(command, text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(compared.stdout), {**captured, "readback_sha256": sha(readback.read_bytes())})
+            for key in ("bytes", "sha256"):
+                incorrect = {**captured, "images": {**captured["images"], "abl": {**captured["images"]["abl"], key: None}}}
+                readback.write_text(json.dumps(incorrect))
+                with self.subTest(readback=key), self.assertRaisesRegex(ValueError, "differs from the signed abl image"):
+                    deploy.qualification_readback(publication, readback)
+            readback.write_text(json.dumps({**captured, "descriptor_sha256": "e" * 64}))
+            with self.assertRaisesRegex(ValueError, "must match the exact signed release"):
+                deploy.qualification_readback(publication, readback)
+            readback.write_text(json.dumps(captured))
+            upload_readback = subprocess.run([*command, "--upload"], text=True, capture_output=True)
+            self.assertEqual(upload_readback.returncode, 1)
+            self.assertIn("Hardware report generation cannot upload a release", upload_readback.stderr)
+
             report.write_text(template.stdout)
             command = [*base_command, "--qualification", report]
             unfinished = subprocess.run(command, text=True, capture_output=True)

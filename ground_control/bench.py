@@ -1,12 +1,13 @@
 """Validate a read-only partition layout against a signed release candidate."""
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
 
 from .partitions import Partition, partition_named, validate_target
-from .release import MODELS, PARTITIONS, digest, require
+from .release import MODELS, PARTITIONS, digest, require, unique_object
 
 LAYOUT_HEADER = ["ground-control-layout", "1"]
 MAX_LAYOUT = 64 * 1024
@@ -68,3 +69,35 @@ def qualification_layout(publication, path):
         report[slot] = images
     return {**publication.pointer, "channel": release.channel, "model": model, "running_slot": running,
             "inactive_slot": "b" if running == "a" else "a", "layout_sha256": layout_sha256, "partitions": report}
+
+
+def qualification_readback(publication, path):
+    """Compare every captured extent with the selected signed release variant."""
+    with path.open("rb") as stream:
+        data = stream.read(MAX_LAYOUT + 1)
+    require(len(data) <= MAX_LAYOUT, "Bench read-back exceeds its size limit")
+    capture = json.loads(data, object_pairs_hook=unique_object)
+    required = set(publication.pointer) | {
+        "schema", "channel", "model", "transaction_id", "running_slot", "inactive_slot", "images",
+    }
+    require(type(capture) is dict and set(capture) == required and type(capture["schema"]) is int
+            and capture["schema"] == 1, "Invalid bench read-back report")
+    require(digest(publication.pointer.get("installer_sha256"))
+            and all(capture[key] == value for key, value in publication.pointer.items()),
+            "Bench read-back must match the exact signed release and installer")
+    model = capture["model"]
+    require(type(model) is str and model in publication.variants, "Invalid bench read-back model")
+    release = publication.variants[model]
+    require(capture["channel"] == release.channel, "Bench read-back channel mismatch")
+    require((capture["running_slot"], capture["inactive_slot"]) in (("a", "b"), ("b", "a")),
+            "Bench read-back requires an inactive target slot")
+    require(type(capture["transaction_id"]) is str and re.fullmatch(r"[a-f0-9]{32}", capture["transaction_id"]),
+            "Invalid bench transaction identifier")
+    images = capture["images"]
+    require(type(images) is dict and set(images) == set(PARTITIONS), "Bench read-back must cover all signed partitions")
+    for image in release.images:
+        match = images[image.name]
+        require(type(match) is dict and set(match) == {"bytes", "sha256"} and type(match["bytes"]) is int
+                and match["bytes"] == image.raw_size and match["sha256"] == image.raw_sha256,
+                f"Bench read-back differs from the signed {image.name} image")
+    return {**capture, "readback_sha256": hashlib.sha256(data).hexdigest()}

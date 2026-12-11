@@ -104,7 +104,8 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
 
     package = payload / "ground_control"
     package.mkdir()
-    for filename in ("__init__.py", "install.py", "release.py", "partitions.py", "slots.py", "transaction.py", "trial.py", "userdata.py", "wifi.py"):
+    for filename in ("__init__.py", "bench_readback.py", "install.py", "release.py", "partitions.py", "slots.py",
+                     "transaction.py", "trial.py", "userdata.py", "wifi.py"):
         shutil.copy2(PROJECT / filename, package / filename)
     recovery = package / "recovery"
     recovery.mkdir()
