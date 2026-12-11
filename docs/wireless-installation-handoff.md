@@ -88,11 +88,11 @@ Also unverified on hardware: the UFS boot-slot query on `/dev/sdb`, a clean chec
 
 | Area | Evidence |
 | --- | --- |
-| Automated tests | UNIT unit tests pass in `ground-control-builder`. A host without libdrm and FreeType headers skips the display tests. |
+| Automated tests | 78 unit tests pass in `ground-control-builder`. A host without libdrm and FreeType headers skips the display tests. |
 | AGNOS 20.8.3 | The built installer, preview and resume worker import and load their screen library and fonts on the real system image. Recovery's copied Wi-Fi files run AGNOS's `wifi.sh` and start every daemon. |
 | Recovery size | The ramdisk is 20,750,392 bytes, within its 21,407,744-byte partition budget and the bootloader's 22,020,096-byte limit. No signed boot image has been rebuilt. |
 | Settings lifecycle | The handoff check passes under systemd 255 for the Stable and Testing patches. |
-| Recovery and trial boot | QEMUROW |
+| Recovery and trial boot | All 36 QEMU boot, provisioning and install scenarios and the pinned slot tool check passed locally on 11 December 2026: 34 in one full run, then the last two after fixing a wrong assertion in one of them. These use virtual hardware and a generic kernel, so they do not test the kernel patch, the screens or Wi-Fi. The full suite takes about 15 minutes on this Mac. |
 | Companion patches | Both channel branches on the fork apply to Stable `8809f9fdffc48efffd4d386127d96e86489adcb0` and Testing `25cbeeff4a49ff8bc53d91429a966f3ac07b48f6`, the heads on 11 December 2026. Applying them is all that was checked at that Testing head. |
 | Release packaging | At `d2b05b1`, both local channel candidates passed offline checkout reconstruction, boot signatures, and layout checks. Those candidates are now stale. |
 | Owner's comma four | Read-only probes verified the `comma mici` partition layout and capacity, AGNOS identifiers, and the Wi-Fi profile format. |
@@ -111,12 +111,37 @@ The latest packaged candidates are in `.work/recovery/trial-panda-candidate/`. T
 - `.work/boot-lab/trial-updates-runtime-witness/boot-and-provision.log` and `qemu.log` contain the 20 boot/provisioning and 14 install results. `.work/recovery/trial-panda-candidate/qemu-trial.log` contains the three later trial checks.
 - These candidates pass `--verify-boot-signatures` and `--verify-checkout`. Their recovery images predate the kernel patch and would never run their ramdisk.
 
-## Remaining tests and work
+## Still to do
 
-1. **Prove recovery on a sacrificial unit.** Build a signed recovery boot image, flash it with USB recovery ready, and check `/proc/cmdline`, that normal boot still reaches StarPilot, five-tap entry, the screen and touch, and that `wlan0` appears. Everything else about recovery depends on this.
-2. **Publish a bench candidate.** Choose a release endpoint and key, rebuild both channels with the executable installer at `openpilot/starpilot/ground-control-installer`, and add a way to publish a candidate that has not completed qualification. Coordinate the upstream StarPilot merge of the companion changes with the maintainers.
-3. **Run the physical qualification matrix on sacrificial units.** Cover comma 3 (`tici`), 3X (`tizi`), and four (`mici`), both channels, Factory and Settings, and both slot directions. Confirm the writer check passes with StarPilot stopped. Measure cold-boot acceptance and peak RAM, verify reformat and separate recordings cleanup, and confirm exactly one restored Wi-Fi profile with automatic reconnection. Compare signed inactive-slot hashes and original-slot/`persist` preservation. Exercise interruption during partition write, userdata cleanup, checkout promotion, activation, first boot, and after format. Include failed-trial fallback, recovery re-entry, Panda startup after confirmation, and the USB fallback. Record each result against the exact signed candidate using the [device qualification procedure](wireless-installation-plan.md#device-qualification).
-4. **Review the final release evidence.** Leave hardware report fields `null` until observed on the signed candidate, and record failures as `false`. Recheck the upstream channel head, signatures, checkout installer, recovery tools, and serving bytes before an authorized activation. Verify the Pages release public key and release repository configuration. If the channel head moves or the candidate changes, regenerate the candidate and requalify it.
+Nothing below has run on a comma. In order:
+
+**Test on your own comma (changes nothing, ask before running)**
+
+1. Run the [screen preview](#try-the-screens-on-a-device). Check orientation, touch, keyboard, slider and that StarPilot returns.
+
+**Test on a sacrificial unit only, with USB recovery ready**
+
+2. **Recovery boot.** Build a signed recovery boot image and flash it. Check that normal boot passes through the ramdisk and still reaches StarPilot, that `/proc/cmdline` keeps `androidboot.slot_suffix`, and that five taps open recovery with a working screen and touch. Highest risk: early init now runs on every boot.
+3. **Recovery Wi-Fi.** Confirm `wlan0` appears, networks scan and join. The log is `/run/ground-control-wifi.log`.
+4. **Writer check.** With StarPilot stopped, confirm the review page is not blocked by an AGNOS service writing under `/data`.
+5. **A full install** from Factory and from Settings, then the interruptions: power pulled during partition write, userdata cleanup, checkout promotion, activation and first boot. Check the resume screen, **Try again**, **Cancel install**, the retained Wi-Fi, and that a long install is not powered off.
+6. The [qualification matrix](wireless-installation-plan.md#device-qualification) for comma 3, 3X and four, both channels and both slot directions.
+
+**Build and decide**
+
+7. Choose the release endpoint and signing key. Add the built installer to the fork's `ground-control-*` branches at `openpilot/starpilot/ground-control-installer`.
+8. Add a way to publish a candidate that has not completed qualification. Only `deploy.py --activate` writes a channel pointer today.
+9. Get the companion changes merged into StarPilot.
+
+**Known gaps in the code**
+
+- Recovery's copy of the resume worker has no screen, because the boot partition is nearly full. After an install started from recovery, a failed first boot only prints to the console.
+- The changes of 11 December 2026 (writer check, resume screen, activation retry, kernel patch, recovery Wi-Fi) have had no second code review.
+
+**On the owner's Mac, not pushed**
+
+- The `agnos` disk image (`agnos-build.sparsebundle`) would not mount, so it has not been checked for unpushed work. The `agnos-builder` checkout has nothing unpushed.
+- Other repositories hold local-only branches or stashes that were left alone: the `openpilot` checkouts, `StarPilotAndroid`, `sunnypilot_7_10` (mid merge conflict), and two telemetry server repositories with no remote.
 
 ## Local commands for the next session
 
