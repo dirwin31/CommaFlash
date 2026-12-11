@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from ground_control import slots, userdata, wifi, writers
 from ground_control.install import (
-    MAX_RESUME_CAPSULE, RESUME_CAPSULE, InstallFiles, NativePlatform, blkid, check_resume_capsule,
+    MAX_RESUME_CAPSULE, RESUME_CAPSULE, InstallFiles, NativePlatform, activation_intent, blkid, check_resume_capsule,
     discard_uncommitted_stage, private_stage, staging_lock, trusted_file,
 )
 from ground_control.partitions import InactivePartitions
@@ -156,13 +156,13 @@ class RecoveryInstaller:
         recovery = RecoveryPreparation(cache, storage, None)
         boot = slots.boot_state()
         expected = trusted_file(cache / "pending", 16).strip() if os.path.lexists(cache / "pending") else b""
-        require(expected != f"trial-{boot.running}".encode(), "The trial slot is running. Restart to continue first boot.")
-        if boot.running != boot.selected:
-            require(expected == f"trial-{boot.selected}".encode(),
-                    "Current boot and selected slot disagree. Use USB recovery.")
         target = "b" if boot.running == "a" else "a"
-        if expected == f"trial-{target}".encode() and boot.selected == boot.running:
-            # ACTIVATE may be retried only within the boot that started it.
+        intent, trial = activation_intent(target), f"trial-{target}".encode()
+        require(expected not in (f"trial-{boot.running}".encode(), activation_intent(boot.running)),
+                "The trial slot is running. Restart to continue first boot.")
+        if boot.running != boot.selected:
+            require(expected in (intent, trial), "Current boot and selected slot disagree. Use USB recovery.")
+        elif expected in (intent, trial):
             message = "The trial slot is no longer selected. Use USB recovery."
             with storage.probe_userdata() as root:
                 require(root is not None and os.path.lexists(root / userdata.WORKER), message)
@@ -172,7 +172,10 @@ class RecoveryInstaller:
                 journal = transaction.load()
                 require((journal.descriptor_sha256, journal.model, journal.original, journal.target)
                         == (pinned.release.descriptor_sha256, self.model, boot.running, target), message)
-                require(journal.phase == Phase.ACTIVATE and journal.boot_id == boot.boot_id, message)
+                require(journal.phase == Phase.ACTIVATE and (expected == intent or journal.boot_id == boot.boot_id),
+                        message)
+                if journal.boot_id != boot.boot_id:
+                    slots.verify_activation_retry(target)
         InactivePartitions(pinned.release.images, target)
         if os.path.lexists(recovery.path):
             plan = recovery.load()

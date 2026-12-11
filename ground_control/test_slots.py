@@ -32,6 +32,16 @@ class SlotFlagsTests(unittest.TestCase):
                 guard.assert_called_once_with()
                 abctl.assert_not_called()
 
+    def test_activation_retry_requires_disabled_or_fresh_flags_in_both_copies(self):
+        fresh = slots.PRIORITY | slots.ACTIVE | slots.RETRIES
+        for primary, backup in ((UNBOOTABLE, UNBOOTABLE), (UNBOOTABLE, fresh), (fresh, fresh)):
+            with patch.object(slots, "read_flags", return_value=({"b": primary}, {"b": backup})):
+                slots.verify_activation_retry("b")
+        for changed in (fresh & ~(1 << 51), fresh | SUCCESS, fresh | UNBOOTABLE, 0):
+            with patch.object(slots, "read_flags", return_value=({"b": fresh}, {"b": changed})):
+                with self.assertRaisesRegex(ValueError, "flags differ from the activation request"):
+                    slots.verify_activation_retry("b")
+
     def test_checked_gpt_reads_both_boot_flags(self):
         sector = 4096
         with tempfile.TemporaryFile() as disk:

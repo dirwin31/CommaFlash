@@ -55,6 +55,11 @@ def trusted_file(path, limit):
         return source.read(limit + 1)
 
 
+def activation_intent(target):
+    # Older recovery init checks only the first line before handing off to the target userspace.
+    return f"trial-{target}\nintent".encode()
+
+
 def check_resume_capsule(data):
     """Require a bounded zipapp that can verify the pinned release and resume it."""
     require(0 < len(data) <= MAX_RESUME_CAPSULE, "Ground Control resume capsule exceeds its size limit")
@@ -313,6 +318,13 @@ class NativePlatform:
     def verify_unbootable(self, target):
         slots.verify_unbootable(target)
 
+    def verify_activation_retry(self, target):
+        if self.marker:
+            pending = trusted_file(self.marker, 16).strip()
+            require(pending in (b"prepare", activation_intent(target)),
+                    "The trial slot is no longer selected. Use USB recovery.")
+        slots.verify_activation_retry(target)
+
     def image_matches(self, slot, image):
         self.progress(f"Verifying {image.name}")
         return self.layout.image_matches(slot, image)
@@ -335,14 +347,18 @@ class NativePlatform:
         self.progress("Selecting trial boot")
         if self.marker:
             self.check_writers()
-            atomic_file(self.marker, lambda output: output.write(f"trial-{target}\n".encode()))
+            atomic_file(self.marker, lambda output: output.write(activation_intent(target) + b"\n"))
         slots.select(target, self.check_writers)
+        if self.marker:
+            atomic_file(self.marker, lambda output: output.write(f"trial-{target}\n".encode()))
 
     def verify_selection(self, target):
         slots.verify_selection(target)
 
-    def launch_trial(self, release):
+    def launch_trial(self, release, target):
         if self.trial is None:
+            if self.marker and trusted_file(self.marker, 16).strip() == activation_intent(target):
+                atomic_file(self.marker, lambda output: output.write(f"trial-{target}\n".encode()))
             self.trial = TrialBoot(self.files.checkout, release)
             self.trial.start()
         require(self.trial.process.poll() is None, "StarPilot exited during first boot")

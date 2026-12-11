@@ -35,6 +35,7 @@ class SlotFixture:
         self.target = "b" if original == "a" else "a"
         self.lun = "ab".index(original) + 1
         self.fail_lun_write = False
+        self.fail_primary_write = False
         self.ufs = object()
         for device, names in DISKS.items():
             disk = self.disk_paths[device]
@@ -86,11 +87,17 @@ class SlotFixture:
 
     def configure(self, tool, stack):
         real_gpt = tool.GPT
+        real_write_copy = real_gpt.write_copy
         interfaces = SimpleNamespace(LOCK_EX=fcntl.LOCK_EX, LOCK_SH=fcntl.LOCK_SH,
                                      flock=fcntl.flock, ioctl=self.ioctl)
 
         def gpt(context, path, writable=False):
             return real_gpt(context, self.disk_paths[path], writable)
+
+        def write_copy(table, lba):
+            if self.fail_primary_write and lba == 1 and Path(table.f.name) == self.disk_paths["/dev/sde"]:
+                raise OSError("Fixture interrupted the primary boot GPT write")
+            real_write_copy(table, lba)
 
         def invoke(command, target=None):
             args = ["abctl", command]
@@ -102,12 +109,13 @@ class SlotFixture:
 
         for owner, changes in (
             (tool, dict(GPT=gpt, boot_slot=lambda: self.running, open_ufs_sg=lambda _: self.ufs, fcntl=interfaces)),
+            (real_gpt, dict(write_copy=write_copy)),
             (slots, dict(BOOT_DISK=self.disk_paths["/dev/sde"], UFS_BOOT_LUN=self.disk_paths["/dev/sdb"],
                          running_slot=lambda: self.running, fcntl=interfaces, abctl=invoke)),
         ):
             stack.enter_context(patch.multiple(owner, **changes))
 
-def exercise(code, sector_size, original, interrupt_lun=False):
+def exercise(code, sector_size, original, interruption=None):
     tool = ModuleType("agnos_abctl")
     exec(code, tool.__dict__)
     with tempfile.TemporaryDirectory(prefix="ground-control-gpt-") as directory, ExitStack() as stack:
@@ -117,23 +125,27 @@ def exercise(code, sector_size, original, interrupt_lun=False):
         slots.mark_successful(original)
         slots.make_unbootable(fixture.target, lambda: None)
         require(slots.successful(original) and slots.selected_slot() == original, "Initial slot lost boot success")
-        fixture.fail_lun_write = interrupt_lun
-        if interrupt_lun:
+        if interruption:
+            fixture.fail_primary_write = interruption == "gpt"
+            fixture.fail_lun_write = interruption == "lun"
             try:
                 slots.select(fixture.target, lambda: None)
             except ValueError as error:
                 if str(error) != "Inactive slot activation could not be verified":
                     raise
             else:
-                raise ValueError("Activation accepted GPT changes without the UFS LUN update")
+                raise ValueError("Activation accepted an incomplete slot update")
             require(slots.selected_slot() == original, "Interrupted activation changed the selected LUN")
-            require(all(flags[fixture.target] & slots.ACTIVE for flags in slots.read_flags()),
-                    "The interruption did not exercise the gap between GPT and UFS writes")
-        else:
-            slots.select(fixture.target, lambda: None)
-            fixture.running = fixture.target
-            slots.mark_successful(fixture.target)
-            require(slots.successful(fixture.target), "Target success did not survive GPT readback")
+            flags = [bool(copy[fixture.target] & slots.ACTIVE) for copy in slots.read_flags()]
+            require(flags == [interruption == "lun", True], "The interruption left unexpected GPT copies")
+            slots.verify_activation_retry(fixture.target)
+            fixture.fail_primary_write = False
+            fixture.fail_lun_write = False
+            slots.make_unbootable(fixture.target, lambda: None)
+        slots.select(fixture.target, lambda: None)
+        fixture.running = fixture.target
+        slots.mark_successful(fixture.target)
+        require(slots.successful(fixture.target), "Target success did not survive GPT readback")
         require(slots.successful(original), "Slot transition lost the original boot success")
         require(all(flags[original] & slots.PRIORITY == 1 << 48 for flags in slots.read_flags()),
                 "Slot transition changed the original fallback priority")
@@ -153,9 +165,9 @@ def main():
     code = compile(data, str(args.abctl), "exec")
     for sector_size in (512, 4096):
         for original in ("a", "b"):
-            exercise(code, sector_size, original)
-            exercise(code, sector_size, original, interrupt_lun=True)
-    print("Pinned AGNOS slot tool passed both slot directions, both sector sizes and interrupted UFS activation")
+            for interruption in (None, "gpt", "lun"):
+                exercise(code, sector_size, original, interruption)
+    print("Pinned AGNOS slot tool passed both slot directions, both sector sizes and interrupted GPT and UFS activation")
 
 
 if __name__ == "__main__":

@@ -90,6 +90,13 @@ def verify_unbootable(target):
                 for flags in read_flags()), "Inactive slot was not disabled")
 
 
+def verify_activation_retry(target):
+    """Require valid GPT copies showing the disabled slot or an unconsumed activation."""
+    mask = PRIORITY | ACTIVE | RETRIES | SUCCESS | UNBOOTABLE
+    require(all((flags[target] & mask) in (UNBOOTABLE, PRIORITY | ACTIVE | RETRIES) for flags in read_flags()),
+            "Inactive slot flags differ from the activation request. Use USB recovery.")
+
+
 def select(target, guard):
     require(target != running_slot(), "Cannot start a new trial on the running slot")
     guard()

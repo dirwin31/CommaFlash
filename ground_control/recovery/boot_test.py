@@ -25,7 +25,9 @@ INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-cleanup-c
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
                  "install-finish-cut": "finish", "install-confirm-cut": "confirm",
                  "install-recordings": "", "install-fallback": "fallback", "install-profile": "profile",
-                 "install-select-cut": "select", "install-marker-cut": "marker", "install-mounted": ""}
+                 "install-select-cut": "select", "install-marker-cut": "marker", "install-gpt-cut": "gpt",
+                 "install-lun-cut": "lun", "install-spent-cut": "spent", "install-mounted": ""}
+EARLY_INSTALL_CUTS = ("write", "cleanup", "promotion", "activation", "staging", "select", "marker", "gpt", "lun", "spent")
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -162,8 +164,14 @@ SCENARIOS = (
              userdata="corrupt", provision="install-profile"),
     Scenario("activate again after power was cut during the switch", "install trial-complete",
              userdata="corrupt", provision="install-select-cut"),
-    Scenario("hold recovery after a cut following the trial marker", "install trial-marker-held",
+    Scenario("resume after a cut following the activation marker", "install trial-complete",
              userdata="corrupt", provision="install-marker-cut"),
+    Scenario("recover the GPT-to-UFS activation interruption", "install trial-complete",
+             userdata="corrupt", provision="install-gpt-cut"),
+    Scenario("boot the selected target before committing the trial marker", "install trial-complete",
+             userdata="corrupt", provision="install-lun-cut"),
+    Scenario("hold recovery when an unconfirmed activation shows spent retries", "install trial-spent-held",
+             userdata="corrupt", provision="install-spent-cut"),
     Scenario("reclaim completed staging after interrupted handoff", "install handoff-reclaimed",
              userdata="corrupt", provision="install-finish-cut"),
 )
@@ -323,13 +331,13 @@ def run(scenario, kernel, ramdisk, workspace):
                     "-device", "nvme,drive=recordings,serial=ground-control-fixture"]
     if install_test:
         cut = INSTALL_CASES[scenario.provision]
-        if cut in ("write", "cleanup", "promotion", "activation", "staging", "select", "marker"):
+        if cut in EARLY_INSTALL_CUTS:
             boot(command, f"{arguments}{asked} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",
                  f"install {cut}-interrupted", timeout=90)
             asked = ""  # The unfinished install now brings recovery up by itself.
-        if cut != "marker":
+        if cut not in ("lun", "spent"):
             boot(command, arguments + asked, directory / "install.log", "install ready-for-trial", timeout=90)
-        if cut not in ("fallback", "marker"):
+        if cut not in ("fallback", "spent"):
             target = "b" if scenario.slot == "a" else "a"
             target_root = "/dev/vda2" if target == "b" else "/dev/vda1"
             arguments = f"{common} {BOOTLOADER} root={target_root} androidboot.slot_suffix=_{target}"

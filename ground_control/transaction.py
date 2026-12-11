@@ -77,6 +77,7 @@ class Platform(Protocol):
     def prepare_write(self, release: Release, journal: Journal) -> None: ...
     def make_unbootable(self, target: str) -> None: ...
     def verify_unbootable(self, target: str) -> None: ...
+    def verify_activation_retry(self, target: str) -> None: ...
     def image_matches(self, slot: str, image: Image) -> bool: ...
     def write_image(self, slot: str, image: Image) -> None: ...
     def clean(self) -> None:
@@ -87,7 +88,7 @@ class Platform(Protocol):
 
     def select(self, target: str) -> None: ...
     def verify_selection(self, target: str) -> None: ...
-    def launch_trial(self, release: Release) -> None:
+    def launch_trial(self, release: Release, target: str) -> None:
         """Start StarPilot without its normal early slot success marking."""
 
     def healthy(self, release: Release) -> bool: ...
@@ -143,9 +144,11 @@ class Transaction:
         require(journal.retries < 3, "Activation was interrupted too many times. Recovery required")
         platform = self.platform
         platform.preflight(self.release, journal)
+        platform.verify_activation_retry(journal.target)
         require(all(platform.image_matches(journal.target, image) for image in self.release.images),
                 "Inactive slot changed before activation")
         platform.preflight(self.release, journal)
+        platform.verify_activation_retry(journal.target)
         platform.make_unbootable(journal.target)
         return self.save(journal, phase=Phase.ACTIVATION_READY, retries=journal.retries + 1,
                          boot_id=platform.boot_state().boot_id)
@@ -220,7 +223,7 @@ class Transaction:
                 require(journal.attempts < 3, "Target boot attempts exhausted. Recovery required")
                 journal = self.save(journal, trial_boot_id=boot.boot_id, attempts=journal.attempts + 1)
             if not platform.healthy(release):
-                platform.launch_trial(release)
+                platform.launch_trial(release, journal.target)
                 return "waiting-for-health"
             journal = self.save(journal, phase=Phase.CONFIRM)
         if journal.phase == Phase.CONFIRM:

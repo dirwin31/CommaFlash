@@ -34,6 +34,9 @@ LABELS = ("system_a", "system_b", "userdata", "cache", *SLOT_LABELS, "persist")
 PROMOTION_SENTINEL = DATA / "fixture-resume-sentinel"
 UPDATE_RECEIPT = Path("/run/ground-control-fixture/normal-updates")
 FIXTURE_INSTALLER_SHA256 = hashlib.sha256(b"fixture installer").hexdigest()
+ACTIVATED_FLAGS = slots.PRIORITY | slots.ACTIVE | slots.RETRIES
+SPENT_FLAGS = ACTIVATED_FLAGS & ~(1 << 51)
+SLOT_WRITE_CUTS = ("marker", "gpt", "lun", "spent")
 
 
 def fixture_cut():
@@ -109,7 +112,7 @@ class FixtureSlotController:
         elif command == "--set_active" and running == state["selected"] == original and target == inactive:
             if flags[target] != slots.UNBOOTABLE:
                 raise RuntimeError("The virtual target must be disabled before activation")
-            flags[target] = slots.ACTIVE | slots.RETRIES
+            flags[target] = ACTIVATED_FLAGS
             state["selected"] = target
         elif command == "--set_success" and running == state["selected"] == inactive:
             flags[running] = slots.ACTIVE | slots.SUCCESS
@@ -301,9 +304,12 @@ def install_from_recovery(cut="", *, recordings=False):
     worker, review = reviewed_install(pinned, reformat=not recordings and cut != "cleanup", media_id=media_id)
     profile = profile_for(b"Fixture Wi-Fi", None)
     if cut:
-        {"write": install_write_cut, "cleanup": install_cleanup_cut,
-         "promotion": install_promotion_cut, "activation": install_activation_cut,
-         "select": install_select_cut, "marker": install_marker_cut, "staging": install_staging_cut}[cut]()
+        if cut in SLOT_WRITE_CUTS:
+            install_slot_write_cut(cut, controller)
+        else:
+            {"write": install_write_cut, "cleanup": install_cleanup_cut,
+             "promotion": install_promotion_cut, "activation": install_activation_cut,
+             "select": install_select_cut, "staging": install_staging_cut}[cut]()
         worker.run(pinned, review, profile, lambda *_: None, Cancellation())
         raise RuntimeError(f"The fixture did not reach the {cut} interruption")
     preservation = capture_preservation(pinned.release, FIXTURE_INSTALLER_SHA256)
@@ -414,17 +420,26 @@ def install_select_cut():
     Transaction.save = interrupt_before_selection
 
 
-def install_marker_cut():
-    """Stop at the slot adapter, after recovery has persisted its trial marker."""
+def install_slot_write_cut(cut, controller):
+    """Stop before slot writes, between GPT and UFS, or before recording verified activation."""
     fixture_interlock()
+    select = slots.select
 
-    def interrupt_before_slot_write(target, guard):
+    def interrupt_slot_write(target, guard):
         marker = RUNTIME / "cache/ground-control/pending"
-        if marker.read_bytes() != f"trial-{target}\n".encode():
+        if marker.read_bytes() != f"trial-{target}\nintent\n".encode():
             raise RuntimeError("The cache marker must be durable before the slot request")
+        if cut == "lun":
+            select(target, guard)
+        elif cut in ("gpt", "spent"):
+            guard()
+            state = controller.read()
+            # The LUN remains on the original slot. Model complete GPT writes and a prior boot attempt separately.
+            state["flags"][target] = SPENT_FLAGS if cut == "spent" else ACTIVATED_FLAGS
+            atomic_file(controller.path, lambda destination: destination.write(json.dumps(state).encode()))
         os.kill(os.getpid(), signal.SIGKILL)
 
-    slots.select = interrupt_before_slot_write
+    slots.select = interrupt_slot_write
 
 
 def install_staging_cut():
@@ -480,7 +495,7 @@ def interrupt_and_check_install(cut):
     else:
         journal = transaction.load()
         expected_phase = {"write": Phase.WRITE, "cleanup": Phase.CLEAN, "promotion": Phase.INSTALL,
-                          "activation": Phase.ACTIVATION_READY, "select": Phase.ACTIVATE, "marker": Phase.ACTIVATE}[cut]
+                          "activation": Phase.ACTIVATION_READY}.get(cut, Phase.ACTIVATE)
         if (journal.phase, journal.original, journal.target) != (expected_phase, original, inactive):
             raise RuntimeError("The interrupted install did not retain its original journal phase")
         if cut == "write":
@@ -490,17 +505,19 @@ def interrupt_and_check_install(cut):
             if (DATA / "media/old-recording").exists() or (DATA / "openpilot").exists():
                 raise RuntimeError("The worker did not stop in the middle of userdata cleanup")
         else:
-            verify_promoted_checkout(stage, pinned, profile_restored=cut in ("activation", "select", "marker"))
+            verify_promoted_checkout(stage, pinned, profile_restored=cut != "promotion")
     cache_root = RUNTIME / "cache"
     if not cache_root.is_mount() or cache_root.stat().st_dev != partitions.partition_named("cache").device:
         raise RuntimeError("The interrupted worker left an unexpected cache mount")
     cache = cache_root / "ground-control"
     controller = FixtureSlotController(cache_root)
-    expected_target_flags = 0 if cut == "staging" else slots.UNBOOTABLE
-    expected_marker = f"trial-{inactive}\n".encode() if cut == "marker" else b"prepare\n"
-    if ((cache / "pending").read_bytes() != expected_marker or controller.selected() != original
+    expected_target_flags = {"staging": 0, "gpt": ACTIVATED_FLAGS, "lun": ACTIVATED_FLAGS,
+                             "spent": SPENT_FLAGS}.get(cut, slots.UNBOOTABLE)
+    expected_marker = f"trial-{inactive}\nintent\n".encode() if cut in SLOT_WRITE_CUTS else b"prepare\n"
+    selected = inactive if cut == "lun" else original
+    if ((cache / "pending").read_bytes() != expected_marker or controller.selected() != selected
             or controller.read_flags()[0][inactive] != expected_target_flags):
-        raise RuntimeError("The target slot became selectable before the interrupted install finished")
+        raise RuntimeError("The interrupted install did not retain the expected slot state")
     atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
     print(f"GROUND-CONTROL-BOOT install {cut}-interrupted", flush=True)
 
@@ -571,7 +588,7 @@ def resume_interrupted_install():
     verify_ready_for_trial(controller, pinned, before, profile, outcome)
 
 
-def verify_failed_trial(marker_cut=False):
+def verify_failed_trial(spent=False):
     running, original, inactive = fixture_slots()
     if running != original:
         raise RuntimeError("Failed-trial recovery must boot the original slot")
@@ -579,12 +596,14 @@ def verify_failed_trial(marker_cut=False):
     with recoverable_cache() as cache:
         marker = cache / "pending"
         expected_marker = f"trial-{inactive}\n".encode()
+        if spent:
+            expected_marker += b"intent\n"
         state = controller.read()
-        expected_selection = original if marker_cut else inactive
+        expected_selection = original if spent else inactive
         if marker.read_bytes() != expected_marker or state["selected"] != expected_selection:
             raise RuntimeError("The fixture did not retain the expected slot selection and trial marker")
         before = json.loads((cache / "fixture-protected").read_bytes())
-        if not marker_cut:
+        if not spent:
             # Model the bootloader exhausting the target's retries and selecting the old slot.
             state["selected"] = original
             state["flags"][inactive] = slots.UNBOOTABLE
@@ -596,7 +615,9 @@ def verify_failed_trial(marker_cut=False):
         journal_path = Transaction(private_stage(root, create=False), pinned.release, None).path
         journal = journal_path.read_bytes()
     saved = recovery_service.Recovery(partitions.hardware_model()).saved_install()
-    if saved != (pinned.release, None, "The trial slot is no longer selected. Use USB recovery."):
+    message = ("Inactive slot flags differ from the activation request. Use USB recovery." if spent
+               else "The trial slot is no longer selected. Use USB recovery.")
+    if saved != (pinned.release, None, message):
         raise RuntimeError("The recovery review did not report the failed trial")
     with storage.probe_userdata() as root:
         if (root / ".ground-control" / journal_path.name).read_bytes() != journal:
@@ -607,7 +628,7 @@ def verify_failed_trial(marker_cut=False):
     if protected_digests() != before:
         raise RuntimeError("Checking the failed trial changed a protected partition")
     verify_written(pinned.release.images)
-    result = "trial-marker-held" if marker_cut else "trial-fallback-held"
+    result = "trial-spent-held" if spent else "trial-fallback-held"
     print(f"GROUND-CONTROL-BOOT install {result}", flush=True)
 
 
@@ -626,15 +647,21 @@ def finish_trial(*, cut="", restarted=False):
                                 fixture_channel(), partitions.hardware_model())
     if trusted_file(stage / "pinned-release", MAX_DESCRIPTOR + 64) != pinned.signature + pinned.descriptor:
         raise RuntimeError("The staged install and cache disagree")
+    fault = fixture_cut()
+    marker = cache / "pending"
+    trial_marker = f"trial-{inactive}\n".encode()
+    if fault == "lun" and marker.read_bytes() != trial_marker + b"intent\n":
+        raise RuntimeError("The selected target lost the durable activation intent")
 
     def fixture_launcher(command, **kwargs):
         if command != ["/usr/sbin/runuser", "-u", "comma", "--", "/data/openpilot/launch_openpilot.sh"]:
             raise RuntimeError("Unexpected trial launcher")
+        if fault == "lun" and marker.read_bytes() != trial_marker:
+            raise RuntimeError("The activation intent was not committed before launching the trial")
         return subprocess.Popen(command[-1:], user=1000, group=1000, **kwargs)
 
     trial.subprocess = SimpleNamespace(Popen=fixture_launcher)
     files = InstallFiles(DATA, stage)
-    fault = fixture_cut()
     if fault == "confirm":
         first_frame = False
         healthy = trial.TrialBoot.healthy
@@ -764,7 +791,7 @@ if __name__ == "__main__":
     if Path("/usr/sbin/abctl").is_file():
         slots.abctl("--version")
     cut = fixture_cut()
-    early_cuts = ("write", "cleanup", "promotion", "activation", "staging", "select", "marker")
+    early_cuts = ("write", "cleanup", "promotion", "activation", "staging", "select", *SLOT_WRITE_CUTS)
     arguments = Path("/proc/cmdline").read_text().split()
     recordings = "ground_control.test_recordings=1" in arguments
     if sys.argv[1:] == ["requested", "--cut-worker"] and cut in early_cuts:
@@ -778,8 +805,8 @@ if __name__ == "__main__":
             interrupt_and_check_install(cut)
         else:
             install_from_recovery()
-    elif sys.argv[1:] == ["interrupted-install"] and cut in ("fallback", "marker"):
-        verify_failed_trial(marker_cut=cut == "marker")
+    elif sys.argv[1:] == ["interrupted-install"] and cut in ("fallback", "spent"):
+        verify_failed_trial(spent=cut == "spent")
     elif sys.argv[1:] == ["interrupted-install"]:
         resume_interrupted_install()
     elif cut in ("confirm", "finish") and sys.argv[1:] == ["trial", f"--{cut}-worker"]:

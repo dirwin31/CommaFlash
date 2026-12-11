@@ -57,6 +57,9 @@ class FixturePlatform:
     def verify_unbootable(self, target):
         assert target == "b" and target != self.boot.selected
 
+    def verify_activation_retry(self, target):
+        self.verify_unbootable(target)
+
     def image_matches(self, slot, image):
         path = self.root / f"{image.name}_{slot}"
         return path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == image.raw_sha256
@@ -85,7 +88,7 @@ class FixturePlatform:
     def verify_selection(self, target):
         assert self.boot.selected == target
 
-    def launch_trial(self, release):
+    def launch_trial(self, release, target):
         self.launches += 1
         self.interrupt("launch")
 
