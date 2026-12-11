@@ -20,6 +20,7 @@ VOLUME_SIZE = 8 * 1024**2
 # What comma's bootloader adds on a normal boot. Recovery images rename the kernel's skip_initramfs option.
 BOOTLOADER = "skip_initramfs rootwait ro init=/sbin/init"
 EXT4_INCOMPAT_OFFSET = 1024 + 0x60
+EXT4_MAGIC_OFFSET = 1024 + 0x38
 EXT4_NEEDS_RECOVERY = 0x4
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-cleanup-cut": "cleanup", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
@@ -68,6 +69,7 @@ for arg in $(cat /proc/cmdline); do
   case "$arg" in
     ground_control.test_taps=*) taps="${arg#*=}" ;;
     ground_control.test_recordings=1) modprobe nvme ;;
+    ground_control.test_mounted=1) modprobe overlay ;;
   esac
 done
 umount /proc
@@ -98,6 +100,7 @@ class Scenario:
     slot: str = "a"
     userdata: str = "valid"
     system: str = "valid"
+    cache: str = "valid"
     marker: str = ""
     explicit: bool = False
     provision: str = ""
@@ -119,6 +122,10 @@ SCENARIOS = (
     Scenario("missing mountpoint", "recovery normal-root-unavailable", system="no-run"),
     Scenario("symlinked mountpoint", "recovery normal-root-unavailable", system="linked-run"),
     Scenario("pending format", "recovery interrupted-install", marker="prepare"),
+    Scenario("unreadable cache with a pending install stays in recovery", "recovery cache-unavailable",
+             cache="corrupt", marker="prepare"),
+    Scenario("missing cache stays in recovery", "recovery cache-unavailable", cache="missing"),
+    Scenario("invalid pending marker stays in recovery", "recovery cache-unavailable", cache="invalid-marker"),
     Scenario("trial target", "normal b", slot="b", marker="trial-b"),
     Scenario("failed trial fallback", "recovery interrupted-install", marker="trial-b"),
     Scenario("explicit recovery", "recovery requested", explicit=True),
@@ -242,7 +249,8 @@ def system_volume(directory, slot, state):
 def fixture_disk(directory, scenario):
     image = directory / "disk.raw"
     install_test = scenario.provision in INSTALL_CASES
-    labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata", "cache")
+    labels = ("system_a", "system_b", "unused" if scenario.userdata == "missing" else "userdata",
+              "unused_cache" if scenario.cache == "missing" else "cache")
     large_userdata = scenario.provision in ("download", "kill", "checkout", "archive", "cache")
     sizes = (8, 8, 256 if large_userdata else 8, 8)
     if install_test:
@@ -260,11 +268,18 @@ def fixture_disk(directory, scenario):
                for slot in ("a", "b")}
     cache = directory / "cache"
     cache.mkdir()
-    if scenario.marker:
+    if scenario.cache == "invalid-marker":
+        (cache / "ground-control/pending").mkdir(parents=True)
+    elif scenario.marker:
         (cache / "ground-control").mkdir()
         (cache / "ground-control/pending").write_text(scenario.marker + "\n")
-    volumes["cache"] = directory / "cache.ext4"
-    ext4(volumes["cache"], cache)
+    if scenario.cache != "missing":
+        volume = volumes["cache"] = directory / "cache.ext4"
+        ext4(volume, cache)
+        if scenario.cache == "corrupt":
+            with volume.open("r+b") as damaged:
+                damaged.seek(EXT4_MAGIC_OFFSET)
+                damaged.write(bytes(2))
     if scenario.userdata == "valid" or install_test:
         tree = directory / "userdata"
         tree.mkdir()
@@ -278,7 +293,7 @@ def fixture_disk(directory, scenario):
         if scenario.userdata == "corrupt":
             with volume.open("r+b") as userdata:
                 # Damage the primary ext4 superblock signature in this disposable image.
-                userdata.seek(1024 + 0x38)
+                userdata.seek(EXT4_MAGIC_OFFSET)
                 userdata.write(bytes(2))
     with image.open("r+b") as drive:
         if install_test:
@@ -301,7 +316,7 @@ def run(scenario, kernel, ramdisk, workspace):
     if install_test:
         common += (f" ground_control.test_install=1 ground_control.test_original_slot={scenario.slot}"
                    f" ground_control.test_model={scenario.model} ground_control.test_channel={scenario.channel}")
-    recordings_test = scenario.provision == "install-recordings"
+    recordings_test = scenario.provision in ("install-recordings", "install-mounted")
     if recordings_test:
         common += " ground_control.test_recordings=1"
     if scenario.provision == "install-mounted":

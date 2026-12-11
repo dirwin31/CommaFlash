@@ -15,6 +15,7 @@ from .release import require
 
 DATA = Path("/data")
 MEDIA = DATA / "media"
+RECORDINGS = Path("/dev/nvme0n1")
 WORKER = ".ground-control"
 LAUNCHER = "continue.sh"
 UPDATE_OVERLAY = DATA / "safe_staging/merged"
@@ -42,23 +43,33 @@ def release_update_overlay(mountinfo=Path("/proc/self/mountinfo")):
             return
 
 
-def mounts_at_userdata():
+def mounts_at_userdata(*, allow_update_overlay=False, mountinfo=Path("/proc/self/mountinfo")):
     mounts = {}
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+    for line in mountinfo.read_text().splitlines():
         left, right = line.split(" - ", 1)
         identity, _, device, root, target, *_ = left.split()
         path = mount_path(target)
         if path != DATA and DATA not in path.parents:
             continue
-        require(path in (DATA, MEDIA) and path not in mounts and root == "/", "Unexpected mount in userdata")
         filesystem, source, _ = right.split()
+        if allow_update_overlay and path == UPDATE_OVERLAY and filesystem == "overlay" and root == "/":
+            continue
+        require(path in (DATA, MEDIA) and path not in mounts and root == "/", "Unexpected mount in userdata")
         mounts[path] = Mount(int(identity), device, filesystem, source)
     require(DATA in mounts and mounts[DATA].fs_type == "ext4", "No mounted ext4 userdata filesystem")
     source = partition_named("userdata")
     require(mounts[DATA].device == f"{os.major(source.device)}:{os.minor(source.device)}",
             "Mounted userdata differs from its partition label")
-    if MEDIA in mounts:
-        require(mounts[MEDIA].device != mounts[DATA].device and mounts[MEDIA].source == "/dev/nvme0n1",
+    try:
+        recordings = RECORDINGS.stat()
+    except FileNotFoundError:
+        require(MEDIA not in mounts and not Path("/sys/class/block", RECORDINGS.name).exists(),
+                "Recording drive is unavailable. Use USB recovery.")
+    else:
+        require(MEDIA in mounts, "Recording drive is present but not mounted. Use USB recovery.")
+        require(stat.S_ISBLK(recordings.st_mode) and mounts[MEDIA].source == str(RECORDINGS)
+                and mounts[MEDIA].device == f"{os.major(recordings.st_rdev)}:{os.minor(recordings.st_rdev)}"
+                and mounts[MEDIA].device != mounts[DATA].device,
                 "Unexpected recording volume")
     return mounts
 

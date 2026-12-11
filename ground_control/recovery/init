@@ -94,25 +94,34 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
       recovery=requested
       break
     fi
-    if [ "$system" = "$root" ] && [ -b "$system" ] && [ -b "$userdata" ]; then break; fi
+    if [ "$system" = "$root" ] && [ -b "$system" ] && [ -b "$userdata" ] && [ -b "$cache" ]; then break; fi
     sleep 1
   done
 
   if recovery_taps 0; then recovery=requested; fi
 
   # Replay the cache journal so an interrupted install cannot hide its committed marker.
-  if [ -b "$cache" ] && mount -t ext4 -o ro,nosuid,nodev,noexec "$cache" /run/ground-control-cache; then
-    if [ -f /run/ground-control-cache/ground-control/pending ]; then
-      marker="$(sed -n '1p' /run/ground-control-cache/ground-control/pending)"
-      if [ "$marker" != "trial-$slot" ]; then
-        recovery=interrupted-install
+  if [ -z "$recovery" ]; then
+    if [ -b "$cache" ] && mount -t ext4 -o ro,nosuid,nodev,noexec "$cache" /run/ground-control-cache; then
+      state=/run/ground-control-cache/ground-control
+      pending="$state/pending"
+      if [ -L "$state" ] || { [ -e "$state" ] && [ ! -d "$state" ]; }; then
+        recovery=cache-unavailable
+      elif [ -e "$pending" ] || [ -L "$pending" ]; then
+        if [ -L "$pending" ] || [ ! -f "$pending" ] || ! marker="$(sed -n '1p' "$pending")"; then
+          recovery=cache-unavailable
+        elif [ "$marker" != "trial-$slot" ]; then
+          recovery=interrupted-install
+        fi
       fi
+      umount /run/ground-control-cache || recovery=cache-unavailable
+    else
+      recovery=cache-unavailable
     fi
-    umount /run/ground-control-cache
   fi
 
   if [ -b "$userdata" ] && mount -t ext4 -o ro,noload "$userdata" /run/ground-control-data; then
-    if [ -f /run/ground-control-data/.ground-control-recovery/pending ]; then
+    if [ -z "$recovery" ] && [ -f /run/ground-control-data/.ground-control-recovery/pending ]; then
       recovery=interrupted-install
     fi
     umount /run/ground-control-data

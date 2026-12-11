@@ -12,10 +12,10 @@ from pathlib import Path
 from ground_control.install import blkid
 from ground_control.partitions import independent_recovery, mount_devices, partition_named
 from ground_control.release import atomic_file, require
+from ground_control.userdata import RECORDINGS
 
 BUSYBOX = "/bin/busybox"
 RUNTIME = Path("/run/ground-control")
-RECORDINGS = Path("/dev/nvme0n1")
 MKFS = "/usr/sbin/mke2fs"
 FSCK = "/usr/sbin/e2fsck"
 
@@ -30,11 +30,16 @@ def mounted(volume, target, options):
         subprocess.run([BUSYBOX, "umount", target], check=True, timeout=15)
 
 
-@contextmanager
-def recoverable_cache(readonly=False):
+def cache_partition():
     cache = partition_named("cache")
     require(cache.size >= 8 * 1024**2 and cache.size <= 512 * 1024**2, "Unexpected recovery cache geometry")
     require(blkid(cache.path, "TYPE") == "ext4", "Recovery cache is unavailable")
+    return cache
+
+
+@contextmanager
+def recoverable_cache(readonly=False):
+    cache = cache_partition()
     # Replay committed journal records even for inspection of the pending install.
     options = ("ro" if readonly else "rw") + ",nosuid,nodev,noexec"
     with mounted(cache.path, RUNTIME / "cache", options) as root:

@@ -3,6 +3,7 @@
 import configparser
 import io
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -53,13 +54,45 @@ def read_keyfile(filename):
     return keyfile
 
 
+def keyfile_value(text, section, key):
+    """Read a key without dropping trailing whitespace from its value."""
+    current = ""
+    for line in text.split("\n"):
+        line = line.removesuffix("\r").lstrip(" \t")
+        if line.startswith("["):
+            current = line.rstrip(" \t")
+        elif current == f"[{section}]":
+            name, sep, value = line.partition("=")
+            if sep and name.rstrip(" \t") == key:
+                return value.lstrip(" \t")
+    return ""
+
+
+def unescape_value(value):
+    escapes = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+    return re.sub(r"\\(.)|\\$", lambda match: escapes[match[1]], value)
+
+
+def ssid_bytes(value):
+    """Read NetworkManager's text and legacy byte-list encodings of SSIDs."""
+    value = unescape_value(value)
+    if re.fullmatch(r"(?:\s*[0-9]{1,3}\s*;)+\s*", value, re.ASCII):
+        numbers = [int(number) for number in value.rstrip().split(";")[:-1]]
+        if all(number <= 255 for number in numbers):
+            return bytes(numbers)
+    return value.replace(r"\;", ";").encode("utf-8")
+
+
 def credentials(keyfile):
     """What identifies a saved network and lets the device join it."""
     config = configparser.ConfigParser(interpolation=None)
     try:
-        config.read_string(keyfile.decode("utf-8"))
-        return (config["connection"]["uuid"], config["wifi"]["ssid"],
-                config.get("wifi-security", "key-mgmt", fallback=""), config.get("wifi-security", "psk", fallback=""))
+        text = keyfile.decode("utf-8")
+        config.read_string(text)
+        ssid = ssid_bytes(keyfile_value(text, "wifi", "ssid"))
+        require(1 <= len(ssid) <= 32, "Invalid Wi-Fi network name")
+        return (config["connection"]["uuid"], ssid, config.get("wifi-security", "key-mgmt", fallback=""),
+                unescape_value(keyfile_value(text, "wifi-security", "psk")))
     except (ValueError, KeyError, configparser.Error):
         return None
 
@@ -88,7 +121,8 @@ def sanitize(keyfile, identity):
     require(0 < len(keyfile) <= MAX_KEYFILE, "Active Wi-Fi profile is invalid")
     source = configparser.ConfigParser(interpolation=None)
     try:
-        source.read_string(keyfile.decode("utf-8"))
+        text = keyfile.decode("utf-8")
+        source.read_string(text)
     except (ValueError, configparser.Error):
         raise ValueError("Active Wi-Fi profile is invalid") from None
     require(not source.defaults() and set(source) <= {
@@ -111,7 +145,8 @@ def sanitize(keyfile, identity):
         "id": source["connection"].get("id", "Ground Control Wi-Fi"), "uuid": identity,
         "type": "wifi", "autoconnect": "true",
     }
-    result["wifi"] = {name: wifi[name] for name in ("ssid", "hidden", "bssid") if name in wifi}
+    result["wifi"] = {name: wifi[name] for name in ("hidden", "bssid") if name in wifi}
+    result["wifi"]["ssid"] = keyfile_value(text, "wifi", "ssid")
     result["wifi"]["mode"] = "infrastructure"
 
     if source.has_section("wifi-security"):
@@ -120,6 +155,7 @@ def sanitize(keyfile, identity):
                 and bool(security.get("psk")), "Wi-Fi retention requires a saved WPA2 Personal key")
         result["wifi-security"] = {name: security[name] for name in ("key-mgmt", "psk", "pmf", "proto", "pairwise", "group")
                                    if name in security}
+        result["wifi-security"]["psk"] = keyfile_value(text, "wifi-security", "psk")
     result["ipv4"] = {"method": "auto"}
     result["ipv6"] = {"method": ipv6_method}
 

@@ -1,10 +1,13 @@
 import os
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from . import userdata
 from .userdata import fd_mount, empty_tree, release_update_overlay
 
 
@@ -23,6 +26,48 @@ class UpdateOverlayTests(unittest.TestCase):
                          [["/usr/bin/umount", "-l", "/data/safe_staging/merged"]])
         self.assertEqual(self.released("/data/safe_staging/merged", "ext4"), [])
         self.assertEqual(self.released("/data/other", "overlay"), [])
+
+
+class MountReviewTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.mountinfo = Path(directory.name, "mountinfo")
+        self.mountinfo.write_text("30 1 8:1 / /data rw - ext4 /dev/sda1 rw\n")
+        partition = patch.object(userdata, "partition_named", return_value=SimpleNamespace(device=os.makedev(8, 1)))
+        partition.start()
+        self.addCleanup(partition.stop)
+        recordings = patch.object(userdata, "RECORDINGS")
+        self.recordings = recordings.start()
+        self.addCleanup(recordings.stop)
+        self.recordings.name = "ground-control-fixture-recordings"
+        self.recordings.__str__.return_value = "/dev/nvme0n1"
+        self.recordings.stat.side_effect = FileNotFoundError
+
+    def test_only_the_known_overlay_is_ignored_during_review(self):
+        base = self.mountinfo.read_text()
+        entry = "41 30 0:50 / /data/safe_staging/merged rw - overlay none rw\n"
+        self.mountinfo.write_text(base + entry)
+        self.assertEqual(set(userdata.mounts_at_userdata(allow_update_overlay=True, mountinfo=self.mountinfo)),
+                         {userdata.DATA})
+        with self.assertRaisesRegex(ValueError, "Unexpected mount"):
+            userdata.mounts_at_userdata(mountinfo=self.mountinfo)
+        self.mountinfo.write_text(base + entry.replace(" - overlay ", " - ext4 "))
+        with self.assertRaisesRegex(ValueError, "Unexpected mount"):
+            userdata.mounts_at_userdata(allow_update_overlay=True, mountinfo=self.mountinfo)
+
+    def test_a_present_recording_drive_must_be_mounted_at_its_verified_device(self):
+        self.recordings.stat.side_effect = None
+        self.recordings.stat.return_value = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(259, 0))
+        with self.assertRaisesRegex(ValueError, "present but not mounted"):
+            userdata.mounts_at_userdata(mountinfo=self.mountinfo)
+        base = self.mountinfo.read_text()
+        entry = "42 30 259:0 / /data/media rw - ext4 /dev/nvme0n1 rw\n"
+        self.mountinfo.write_text(base + entry)
+        self.assertIn(userdata.MEDIA, userdata.mounts_at_userdata(mountinfo=self.mountinfo))
+        self.mountinfo.write_text(base + entry.replace("259:0", "259:1"))
+        with self.assertRaisesRegex(ValueError, "Unexpected recording volume"):
+            userdata.mounts_at_userdata(mountinfo=self.mountinfo)
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux mount ID guard")

@@ -95,6 +95,36 @@ class WiFiTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Could not read"):
                 wifi.verify_retained(installed, expected, (saved, runtime))
 
+    def test_rewritten_network_name_preserves_exact_ssid_and_credentials(self):
+        cases = (
+            (b"Private Wi-Fi", b"Private Wi-Fi"),
+            (b"65;66;", rb"65\\;66\\;"),
+            (b" Wi-Fi ", rb"\sWi-Fi "),
+            (b"Wi-Fi\xff", b"87;105;45;70;105;255;"),
+        )
+        for ssid, networkmanager_value in cases:
+            with self.subTest(ssid=ssid):
+                numeric = b";".join(str(byte).encode() for byte in ssid) + b";"
+                original = PROFILE.encode().replace(b"ssid=Private Wi-Fi", b"ssid=" + numeric)
+                rewritten = original.replace(b"ssid=" + numeric, b"ssid=" + networkmanager_value)
+                with tempfile.TemporaryDirectory() as directory:
+                    installed = Path(directory, "profile.nmconnection")
+                    installed.write_bytes(rewritten)
+                    installed.chmod(0o600)
+                    wifi.verify_retained(installed, original, ())
+                    installed.write_bytes(rewritten.replace(b"psk=private-secret", b"psk=private-secret "))
+                    with self.assertRaisesRegex(ValueError, "Retained Wi-Fi profile changed"):
+                        wifi.verify_retained(installed, original, ())
+
+    def test_trailing_space_changes_the_network_name(self):
+        original = PROFILE.encode()
+        with tempfile.TemporaryDirectory() as directory:
+            installed = Path(directory, "profile.nmconnection")
+            installed.write_bytes(original.replace(b"ssid=Private Wi-Fi\n", b"ssid=Private Wi-Fi \n"))
+            installed.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "Retained Wi-Fi profile changed"):
+                wifi.verify_retained(installed, original, ())
+
     def test_parse_errors_keep_profile_contents_private(self):
         with self.assertRaisesRegex(ValueError, "^Active Wi-Fi profile is invalid$"):
             sanitize(b"credential-without-section", UUID)

@@ -272,8 +272,9 @@ class NativePlatform:
     def model(self):
         return hardware_model()
 
-    def filesystem_id(self):
-        mounts = userdata.mounts_at_userdata()
+    def filesystem_id(self, *, mounts=None):
+        if mounts is None:
+            mounts = userdata.mounts_at_userdata()
         partition = partition_named("userdata")
         identity = []
         for path, mount in sorted(mounts.items()):

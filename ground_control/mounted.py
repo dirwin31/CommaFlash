@@ -20,6 +20,7 @@ from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_
 from .recovery.cancel import InstallCancelled
 from .recovery.network import Network
 from .recovery.provision import PinnedRelease
+from .recovery.storage import cache_partition
 from .recovery.assets import extract
 from .recovery.display import Display, leave_background_group
 from .recovery.ui import Screen
@@ -80,13 +81,19 @@ class MountedInstaller:
 
     def inspect(self, worker):
         worker.check_writers()
-        userdata.release_update_overlay()
-        mounts = userdata.mounts_at_userdata()
+        mounts = userdata.mounts_at_userdata(allow_update_overlay=True)
+        if self.pinned.release.recovery:
+            cache = Path("/cache")
+            require(cache.is_mount() and cache.stat().st_dev == cache_partition().device,
+                    "Recovery cache is unavailable. Use USB recovery.")
+            require(not os.path.lexists(cache / "ground-control/pending"),
+                    "An independent recovery install is pending. Restart to continue it.")
         boot = slots.boot_state()
         require(boot.running == boot.selected, "A different AGNOS slot is already scheduled to boot")
         target = "b" if boot.running == "a" else "a"
         InactivePartitions(self.pinned.release.images, target)
-        return MountedReview(self.model, boot.running, target, worker.filesystem_id(), userdata.MEDIA in mounts)
+        return MountedReview(self.model, boot.running, target, worker.filesystem_id(mounts=mounts),
+                             userdata.MEDIA in mounts)
 
     def select(self, channel):
         base = (self.assets / "release-url").read_text().strip()
@@ -118,7 +125,7 @@ class MountedInstaller:
         require(self.pinned.release.model == hardware_model(), "Release is selected for a different comma model")
         root = userdata.DATA
         require(wifi.active_profile() == self.profile, "The active Wi-Fi profile changed")
-        userdata.mounts_at_userdata()
+        userdata.mounts_at_userdata(allow_update_overlay=True)
         stage = private_stage(root)
         if self.stage is None:
             # Held until this process exits: factory setup runs the resume worker while we are still open.
@@ -140,9 +147,16 @@ class MountedInstaller:
         transaction = Transaction(stage, release, worker)
         if files.completed_handoff():
             files.cleanup_completed()
-        if os.path.lexists(transaction.path):
-            cancellation.commit()
-            return transaction.run()
+        if not os.path.lexists(transaction.path):
+            self.stage_install(files, release, progress, cancellation)
+        require(review == self.inspect(worker), "The reviewed install target changed")
+        cancellation.commit()
+        userdata.release_update_overlay()
+        consent = (release.descriptor_sha256, self.model, review.filesystem)
+        return transaction.run(consent=consent)
+
+    def stage_install(self, files, release, progress, cancellation):
+        stage = files.directory
         pin_file = stage / "pinned-release"
         if os.path.lexists(pin_file):
             previous = trusted_file(pin_file, MAX_DESCRIPTOR + 64)
@@ -160,9 +174,6 @@ class MountedInstaller:
 
         stage_release(stage, release, downloaded)
         verify_trial_support(stage / "checkout", release)
-        cancellation.commit()
-        consent = (release.descriptor_sha256, self.model, review.filesystem)
-        return transaction.run(consent=consent)
 
     def reboot(self):
         os.sync()

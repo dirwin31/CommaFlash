@@ -239,10 +239,23 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome, *, pres
 def install_from_mounted_agnos():
     from ground_control import mounted
 
+    umount = Path("/usr/bin/umount")
+    if not umount.exists():
+        umount.symlink_to("/bin/busybox")
+
     userdata_device = partitions.partition_named("userdata").path
     filesystem = install.blkid(userdata_device, "UUID")
     DATA.mkdir(exist_ok=True)
     subprocess.run(["/bin/busybox", "mount", "-t", "ext4", userdata_device, DATA], check=True, timeout=15)
+    overlay = userdata.UPDATE_OVERLAY
+    overlay.mkdir(parents=True)
+    lower, upper, work = (overlay.parent / name for name in ("lower", "upper", "work"))
+    for directory in (lower, upper, work):
+        directory.mkdir()
+    (lower / "update").write_text("fixture update")
+    subprocess.run(["/bin/busybox", "mount", "-t", "overlay", "-o",
+                    f"lowerdir={lower},upperdir={upper},workdir={work}", "overlay", overlay],
+                   check=True, timeout=15)
     Path("/AGNOS").touch()
     Path("/etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\ncomma:x:1000:1000:comma:/data:/bin/sh\n")
     cache = Path("/cache")
@@ -270,10 +283,33 @@ def install_from_mounted_agnos():
         worker.start()
         worker.connect(worker.wifi.scan()[0], "")
         with serve_assets((), routes) as requested:
+            deadline = time.monotonic() + 10
+            while not userdata.RECORDINGS.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not userdata.RECORDINGS.exists():
+                raise RuntimeError("The test recording volume did not appear")
             selected, review, blocked = worker.select(release.channel)
-            if selected != release or blocked or review is None:
+            if review is not None or "present but not mounted" not in blocked or not overlay.is_mount():
+                raise RuntimeError("The installer did not hold the unmounted recording drive for review")
+            subprocess.run(["/bin/busybox", "mount", "-t", "ext4", userdata.RECORDINGS, userdata.MEDIA],
+                           check=True, timeout=15)
+            subprocess.run(["/bin/busybox", "umount", cache], check=True, timeout=15)
+            selected, review, blocked = worker.select(release.channel)
+            if review is not None or "Recovery cache is unavailable" not in blocked or not overlay.is_mount():
+                raise RuntimeError("The installer did not detect the unavailable recovery cache")
+            subprocess.run(["/bin/busybox", "mount", "-t", "ext4", partitions.partition_named("cache").path, cache],
+                           check=True, timeout=15)
+            selected, review, blocked = worker.select(release.channel)
+            if selected != release or blocked or review is None or not review.media or not overlay.is_mount():
                 raise RuntimeError(f"Mounted install could not review the signed channel ({blocked})")
-            outcome = worker.install(review, lambda *_: None, Cancellation())
+
+            def check_download(message, *_):
+                if message.startswith("Downloading") and not overlay.is_mount():
+                    raise RuntimeError("The installer detached the update overlay before installation was committed")
+
+            outcome = worker.install(review, check_download, Cancellation())
+        if overlay.is_mount() or (userdata.MEDIA / "nvme-recording").exists():
+            raise RuntimeError("The mounted install left the update overlay or old recording behind")
         if requested[:3] != list(routes) or len(requested) <= len(routes):
             raise RuntimeError("Mounted installation did not fetch signed metadata and images")
     finally:
@@ -718,6 +754,10 @@ def finish_trial(*, cut="", restarted=False):
             print("GROUND-CONTROL-BOOT install profile-held", flush=True)
             return
         atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
+    if mounted:
+        staged = wifi.read_keyfile(files.profile)
+        numeric_ssid = b";".join(str(byte).encode() for byte in b"Fixture Wi-Fi") + b";"
+        atomic_file(files.installed_profile, lambda output: output.write(staged.replace(numeric_ssid, b"Fixture Wi-Fi")))
     resume.resume_install(stage, pinned.release, files)
     locks = set(install.LOCKS) if mounted else {install.STAGING_LOCK}
     if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != locks
@@ -796,10 +836,10 @@ if __name__ == "__main__":
     recordings = "ground_control.test_recordings=1" in arguments
     if sys.argv[1:] == ["requested", "--cut-worker"] and cut in early_cuts:
         install_from_recovery(cut)
-    elif sys.argv[1:] == ["requested"] and recordings:
-        install_from_recovery(recordings=True)
     elif sys.argv[1:] == ["requested"] and "ground_control.test_mounted=1" in arguments:
         install_from_mounted_agnos()
+    elif sys.argv[1:] == ["requested"] and recordings:
+        install_from_recovery(recordings=True)
     elif sys.argv[1:] == ["requested"]:
         if cut in early_cuts:
             interrupt_and_check_install(cut)
