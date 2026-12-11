@@ -1,7 +1,11 @@
 """Build a local recovery candidate from an AGNOS boot image v0."""
 
 import argparse
+import gzip
 import hashlib
+import io
+import re
+import stat
 import struct
 import subprocess
 import tempfile
@@ -12,6 +16,7 @@ from ground_control.release import atomic_file, require
 HEADER = struct.Struct("<8s10I")
 ID_OFFSET = 576
 SIGNATURE_BYTES = 2048
+BOOT_PARTITION_BYTES = 64 * 1024**2
 
 
 def align(size, page_size):
@@ -57,6 +62,54 @@ def build(base, expected_sha256, ramdisk, address, signing_key, output, partitio
         )
         require(0 < len(signature) <= SIGNATURE_BYTES, "Invalid AGNOS boot signature size")
     atomic_file(output, lambda target: target.write(unsigned + signature.ljust(SIGNATURE_BYTES, b"\0")))
+
+
+def verify_recovery_tools(boot):
+    """Inspect the canonical initramfs without installing or executing its files."""
+    with boot.open("rb") as source:
+        header = source.read(HEADER.size)
+        require(len(header) == HEADER.size, "Recovery boot header is truncated")
+        magic, kernel, _, ramdisk, _, second, _, _, page, version, _ = HEADER.unpack(header)
+        require(magic == b"ANDROID!" and page == 4096 and version == second == 0 and kernel > 0 and ramdisk > 0,
+                "Expected a recovery ramdisk in an AGNOS boot v0 image")
+        start = page + align(kernel, page)
+        require(start + align(ramdisk, page) + SIGNATURE_BYTES == boot.stat().st_size,
+                "Unexpected recovery boot image length")
+        source.seek(start)
+        payload = source.read(ramdisk)
+
+    tools = (b"usr/libexec/ground-control-admission", b"usr/sbin/abctl")
+    parents = (b"usr", b"usr/libexec", b"usr/sbin")
+    members = {}
+    with gzip.GzipFile(fileobj=io.BytesIO(payload)) as archive:
+        while True:
+            header = archive.read(110)
+            require(re.fullmatch(rb"070701[0-9a-fA-F]{104}", header), "Invalid recovery newc header")
+            fields = [int(header[index:index + 8], 16) for index in range(6, 110, 8)]
+            mode, uid, links, size, name_size = (fields[index] for index in (1, 2, 4, 6, 11))
+            require(1 <= name_size <= 4096, "Invalid recovery archive path length")
+            padded_name = align(110 + name_size, 4) - 110
+            encoded = archive.read(padded_name)
+            require(len(encoded) == padded_name and encoded[name_size - 1] == 0, "Invalid recovery archive path")
+            name = encoded[:name_size - 1]
+            if name == b"TRAILER!!!":
+                require(size == 0 and not archive.read(1), "Unexpected data after the recovery archive")
+                break
+            require(b"\0" not in name and not {b"", b".", b".."} & set(name.split(b"/")),
+                    "Noncanonical recovery archive path")
+            if name in (*tools, *parents):
+                require(name not in members, "Duplicate recovery tool or parent directory")
+                members[name] = mode, uid, links, size
+            end = archive.tell() + align(size, 4)
+            require(archive.seek(end) == end, "Truncated recovery archive member")
+    for name in tools:
+        mode, uid, links, size = members.get(name, (0, -1, 0, 0))
+        require(stat.S_ISREG(mode) and uid == 0 and links == 1 and size > 0 and mode & 0o100 and not mode & 0o022,
+                f"Recovery ramdisk needs a root-owned executable /{name.decode()}")
+    for name in parents:
+        mode, uid, _, _ = members.get(name, (0, -1, 0, 0))
+        require(stat.S_ISDIR(mode) and uid == 0 and mode & 0o100 and not mode & 0o022,
+                f"Unsafe recovery tool directory /{name.decode()}")
 
 
 if __name__ == "__main__":

@@ -4,19 +4,23 @@ import argparse
 import base64
 import hashlib
 import json
+import lzma
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import urllib.request
-from dataclasses import dataclass
+import zlib
+from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from pathlib import Path
 
 from .build_installer import verify_installer
+from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_recovery_tools
 from .release import (
-    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, digest, https, require, transfer_verified, verify_descriptor,
+    MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, digest, expand_image, https, require, transfer_verified,
+    verify_descriptor,
 )
 
 CHANNEL_BRANCH = "ground-control-channels"
@@ -58,6 +62,7 @@ class Publication:
     pointer: dict
     recovery: bool
     upstream: dict[Artifact, str]
+    recovery_boots: dict[Image, str] = field(default_factory=dict)
 
 
 def read_json(path, limit=4096):
@@ -92,10 +97,12 @@ def collect(directory, public_key, channel, base):
 
     include("checkout.pack", "checkout.pack", release.checkout)
     upstream = {}
+    recovery_boots = {}
     for model, variant in zip(MODELS, variants, strict=True):
         for image in variant.images:
             if release.recovery and image.name == "boot":
                 include(f"boot-recovery-{image.raw_sha256}.xz", "boot.xz", image.artifact)
+                recovery_boots.setdefault(image, model)
             else:
                 upstream.setdefault(image.artifact, f"{image.name} for {model}")
     record = json.loads(data)
@@ -106,7 +113,8 @@ def collect(directory, public_key, channel, base):
         verify_installer((directory / "installer").read_bytes(), public_key, base)
         pointer["installer_sha256"] = installer.sha256
     require(read_json(directory / "channel.json") == pointer, "Channel pointer differs from signed metadata")
-    return Publication(release.revision, release.descriptor_sha256, releases, pointer, release.recovery, upstream)
+    return Publication(release.revision, release.descriptor_sha256, releases, pointer, release.recovery, upstream,
+                       recovery_boots)
 
 
 def qualify(publication, evidence):
@@ -250,6 +258,20 @@ def verify_upstream(publication):
             raise ValueError(f"No AGNOS mirror served the signed bytes for {label}")
 
 
+def verify_recovery_prerequisites(publication):
+    require(publication.recovery_boots, "The signed candidate has no recovery boot image")
+    with tempfile.TemporaryDirectory() as work:
+        raw = Path(work, "boot.img")
+        for image, model in publication.recovery_boots.items():
+            require(image.raw_size <= BOOT_PARTITION_BYTES, f"Recovery boot image exceeds the {model} boot partition")
+            asset, = publication.releases[f"gc-file-{image.artifact.sha256}"]
+            try:
+                expand_image(asset.path, image, raw)
+                verify_recovery_tools(raw)
+            except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error) as error:
+                raise ValueError(f"{model} recovery boot image: {error}") from error
+
+
 def verify_current_revision(channel, revision):
     live = subprocess.check_output(["git", "ls-remote", "--exit-code", STAR_PILOT,
                                     f"refs/heads/{channel}"], text=True, timeout=30)
@@ -267,6 +289,8 @@ def main():
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--activate", action="store_true")
     parser.add_argument("--verify-serving", action="store_true", help="check staged public assets and AGNOS mirrors")
+    parser.add_argument("--verify-recovery-tools", action="store_true",
+                        help="check for recovery admission and slot tools in the signed boot images")
     parser.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
     args = parser.parse_args()
     try:
@@ -275,6 +299,8 @@ def main():
                 "Channel activation requires upload and hardware qualification")
         if args.qualification is not None:
             qualify(bundle, read_json(args.qualification, MAX_DESCRIPTOR))
+        if args.verify_recovery_tools or (args.activate and bundle.recovery):
+            verify_recovery_prerequisites(bundle)
         if args.activate:
             verify_current_revision(args.channel, bundle.revision)
         if args.upload:

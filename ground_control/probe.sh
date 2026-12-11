@@ -57,10 +57,30 @@ for port in /sys/class/typec/port*; do
     printf '%s %s=%s\n' "${port##*/}" "$attribute" "$value"
   done
 done
+printf '\nINA power monitors\n'
+for monitor in /sys/class/hwmon/hwmon*; do
+  [ -r "$monitor/name" ] || continue
+  name=$(cat "$monitor/name") || continue
+  case "$name" in ina2*) ;; *) continue ;; esac
+  printf '%s name=%s' "${monitor##*/}" "$name"
+  for attribute in in1_input curr1_input power1_input update_interval; do
+    [ -r "$monitor/$attribute" ] || continue
+    value=$(cat "$monitor/$attribute" 2>/dev/null) || continue
+    printf ' %s=%s' "$attribute" "$value"
+  done
+  printf '\n'
+done
+printf '\nPanda SPI binding\n'
+for spi in /sys/bus/spi/devices/*; do
+  [ -r "$spi/modalias" ] || continue
+  [ "$(cat "$spi/modalias")" = "spi:panda" ] || continue
+  printf '%s\n' "${spi##*/}"
+done
 printf '\nAGNOS service state\n'
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl show --property=Id,LoadState,ActiveState,SubState,MainPID,ControlGroup comma.service power_monitor.service || true
-  for unit in comma.service power_monitor.service; do
+  systemctl show --property=Id,LoadState,ActiveState,SubState,MainPID,ControlGroup \
+    comma.service power_monitor.service power_drop_monitor.service || true
+  for unit in comma.service power_monitor.service power_drop_monitor.service; do
     group=$(systemctl show --property=ControlGroup --value "$unit") || continue
     case "$group" in ""|/) continue ;; esac
     for tree in /sys/fs/cgroup /sys/fs/cgroup/systemd; do

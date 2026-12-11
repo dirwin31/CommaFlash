@@ -1,6 +1,9 @@
+import gzip
 import hashlib
 import io
 import json
+import lzma
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,7 +15,9 @@ from unittest.mock import Mock, patch
 
 from . import deploy
 from .deploy import COMMON_CHECKS, INSTALL_CHECKS, POWER_CUTS, RECOVERY_CHECKS, Github, collect, qualify
-from .release import Artifact, MODELS, PARTITIONS
+from .recovery.boot_image import HEADER, SIGNATURE_BYTES, align
+from .recovery.build import Newc
+from .release import Artifact, Image, MODELS, PARTITIONS
 
 BASE = "https://flash.example.org/ground-control"
 
@@ -70,6 +75,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(publication.pointer, pointer)
             self.assertEqual(len(publication.releases), 5)
             self.assertEqual(len(publication.upstream), 2 * (len(PARTITIONS) - 1))
+            self.assertEqual(len(publication.recovery_boots), 2)
             with self.assertRaisesRegex(ValueError, "qualification must match"):
                 qualify(publication, {})
             legacy = {**pointer, "models": {
@@ -148,14 +154,52 @@ class DeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "signed bytes for system for comma tici"):
                 deploy.verify_upstream(publication)
 
-    def test_serving_dry_run_and_activation_wait_for_upstream_bytes(self):
-        publication = deploy.Publication("a" * 40, "b" * 64, {}, {}, False, {})
+    def test_verifies_required_recovery_tools_in_the_signed_boot_image(self):
+        with tempfile.TemporaryDirectory() as work:
+            packed = Path(work, "boot.xz")
+            tools = {"usr/libexec/ground-control-admission": 0o755, "usr/sbin/abctl": 0o755}
+            for case, path, mode in (("valid", None, None), ("missing helper", next(iter(tools)), None),
+                                     ("writable executable", "usr/sbin/abctl", 0o777)):
+                with self.subTest(case=case):
+                    entries = tools.copy()
+                    if path is not None:
+                        if mode is None:
+                            entries.pop(path)
+                        else:
+                            entries[path] = mode
+                    content = io.BytesIO()
+                    cpio = Newc(content)
+                    for parent in ("usr", "usr/libexec", "usr/sbin"):
+                        cpio.entry(parent, stat.S_IFDIR | 0o755)
+                    for name, perms in entries.items():
+                        cpio.entry(name, stat.S_IFREG | perms, 4)
+                        content.write(b"test")
+                    cpio.entry("TRAILER!!!")
+                    ramdisk = gzip.compress(content.getvalue())
+                    page = 4096
+                    header = HEADER.pack(b"ANDROID!", 1, 0, len(ramdisk), 0, 0, 0, 0, page, 0, 0)
+                    raw = header.ljust(2 * page, b"\0") + ramdisk.ljust(align(len(ramdisk), page), b"\0")
+                    raw += bytes(SIGNATURE_BYTES)
+                    packed.write_bytes(lzma.compress(raw))
+                    asset = deploy.File.from_path(packed)
+                    image = Image("boot", Artifact((BASE,), asset.size, asset.sha256), False, sha(raw), len(raw), sha(raw))
+                    bundle = deploy.Publication("a" * 40, "b" * 64, {f"gc-file-{asset.sha256}": (asset,)}, {},
+                                                True, {}, {image: "comma mici"})
+                    if path is None:
+                        deploy.verify_recovery_prerequisites(bundle)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f"root-owned executable /{path}"):
+                            deploy.verify_recovery_prerequisites(bundle)
+
+    def test_serving_dry_run_and_activation_wait_for_recovery_tools_and_upstream_bytes(self):
+        publication = deploy.Publication("a" * 40, "b" * 64, {}, {}, True, {})
         args = ["deploy", "candidate", "--channel", "stable", "--base", BASE, "--public-key", "public.pem"]
         with (
             patch.object(deploy, "collect", return_value=publication),
             patch.object(deploy, "verify_serving") as serving,
             patch.object(deploy, "verify_upstream") as upstream,
             patch.object(deploy, "verify_current_revision"),
+            patch.object(deploy, "verify_recovery_prerequisites") as prerequisites,
             patch.object(deploy, "qualify"),
             patch.object(deploy, "read_json"),
             patch.object(deploy, "Github") as github,
@@ -166,13 +210,20 @@ class DeploymentTests(unittest.TestCase):
                 deploy.main()
             serving.assert_called_once_with(BASE, publication)
             upstream.assert_called_once_with(publication)
+            prerequisites.assert_not_called()
             github.assert_not_called()
+            activation = [*args, "--upload", "--activate", "--qualification", "report.json",
+                          "--repo", "StarPilotHQ/flash"]
+            prerequisites.side_effect = ValueError("Missing recovery tool")
+            with patch.object(sys, "argv", activation), self.assertRaises(SystemExit) as stopped:
+                deploy.main()
+            self.assertEqual(stopped.exception.code, 1)
+            github.assert_not_called()
+            prerequisites.side_effect = None
             upstream.side_effect = ValueError("No AGNOS mirror served the signed bytes")
-            with patch.object(sys, "argv", [*args, "--upload", "--activate", "--qualification", "report.json",
-                                          "--repo", "StarPilotHQ/flash"]):
-                with self.assertRaises(SystemExit) as stopped:
-                    deploy.main()
-                self.assertEqual(stopped.exception.code, 1)
+            with patch.object(sys, "argv", activation), self.assertRaises(SystemExit) as stopped:
+                deploy.main()
+            self.assertEqual(stopped.exception.code, 1)
             github.return_value.activate.assert_not_called()
 
     def test_immutable_release_verifies_existing_asset_and_pointer_uses_compare_and_swap(self):
