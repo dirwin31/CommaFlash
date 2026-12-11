@@ -2,11 +2,36 @@ import struct
 import tempfile
 import unittest
 import zlib
+from unittest.mock import Mock, patch
 
+from . import slots
 from .slots import SUCCESS, UNBOOTABLE, boot_flags
 
 
 class SlotFlagsTests(unittest.TestCase):
+    def test_slot_success_must_be_recorded_in_both_gpt_copies(self):
+        with patch.object(slots, "read_flags") as read:
+            read.return_value = ({"b": SUCCESS}, {"b": 0})
+            self.assertFalse(slots.successful("b"))
+            read.return_value = ({"b": SUCCESS}, {"b": SUCCESS | UNBOOTABLE})
+            self.assertFalse(slots.successful("b"))
+            read.return_value = ({"b": SUCCESS}, {"b": SUCCESS})
+            self.assertTrue(slots.successful("b"))
+
+    def test_admission_loss_stops_slot_flag_changes(self):
+        for write in (slots.make_unbootable, slots.select):
+            with (
+                self.subTest(operation=write.__name__),
+                patch.object(slots, "running_slot", return_value="a"),
+                patch.object(slots, "selected_slot", return_value="a"),
+                patch.object(slots, "abctl") as abctl,
+            ):
+                guard = Mock(side_effect=ValueError("External power was lost"))
+                with self.assertRaisesRegex(ValueError, "External power was lost"):
+                    write("b", guard)
+                guard.assert_called_once_with()
+                abctl.assert_not_called()
+
     def test_checked_gpt_reads_both_boot_flags(self):
         sector = 4096
         with tempfile.TemporaryFile() as disk:

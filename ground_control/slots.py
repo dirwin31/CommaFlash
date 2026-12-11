@@ -78,8 +78,9 @@ def abctl(command, slot=None):
     return subprocess.run(args, capture_output=True, text=True, timeout=30, check=True)
 
 
-def make_unbootable(target):
+def make_unbootable(target, guard):
     require(target != running_slot() and target != selected_slot(), "Cannot disable the running or selected slot")
+    guard()
     abctl("--set_unbootable", target)
     verify_unbootable(target)
 
@@ -89,8 +90,9 @@ def verify_unbootable(target):
                 for flags in read_flags()), "Inactive slot was not disabled")
 
 
-def select(target):
+def select(target, guard):
     require(target != running_slot(), "Cannot start a new trial on the running slot")
+    guard()
     abctl("--set_active", target)
     verify_selection(target)
 
@@ -104,5 +106,8 @@ def verify_selection(target):
 def mark_successful(target):
     require(running_slot() == selected_slot() == target, "Target trial is not running")
     abctl("--set_success")
-    require(all(flags[target] & SUCCESS and not flags[target] & UNBOOTABLE for flags in read_flags()),
-            "Could not verify slot success")
+    require(successful(target), "Could not verify slot success")
+
+
+def successful(target):
+    return all(flags[target] & SUCCESS and not flags[target] & UNBOOTABLE for flags in read_flags())

@@ -228,12 +228,14 @@ class NativePlatform:
     def prepare_write(self, release, journal):
         self.progress("Verifying files")
         self.files.verify_staged(release)
+        self.check_admission()
         self.files.install_handoff()
         if self.marker:
+            self.check_admission()
             atomic_file(self.marker, lambda target: target.write(b"prepare\n"))
 
     def make_unbootable(self, target):
-        slots.make_unbootable(target)
+        slots.make_unbootable(target, self.check_admission)
 
     def verify_unbootable(self, target):
         slots.verify_unbootable(target)
@@ -259,8 +261,9 @@ class NativePlatform:
     def select(self, target):
         self.progress("Selecting trial boot")
         if self.marker:
+            self.check_admission()
             atomic_file(self.marker, lambda output: output.write(f"trial-{target}\n".encode()))
-        slots.select(target)
+        slots.select(target, self.check_admission)
 
     def verify_selection(self, target):
         slots.verify_selection(target)
@@ -273,6 +276,9 @@ class NativePlatform:
 
     def healthy(self, release):
         return self.trial is not None and self.trial.healthy()
+
+    def slot_successful(self, target):
+        return slots.successful(target)
 
     def mark_successful(self, target):
         slots.mark_successful(target)

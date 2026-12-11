@@ -34,6 +34,29 @@ class FixturePartitions:
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root ownership and mount boundary checks")
 class InstallTests(unittest.TestCase):
+    def test_lost_admission_after_input_verification_preserves_the_launcher_and_marker(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            files = InstallFiles(root, install.private_stage(root))
+            files.launcher.write_bytes(install.NORMAL_LAUNCHER)
+            marker = root / "pending"
+            worker = NativePlatform(files, marker)
+            admitted = True
+
+            def verify(_):
+                nonlocal admitted
+                admitted = False
+
+            def check():
+                if not admitted:
+                    raise ValueError("Power admission was lost")
+
+            with patch.object(files, "verify_staged", side_effect=verify), patch.object(worker, "check_admission", check):
+                with self.assertRaisesRegex(ValueError, "Power admission was lost"):
+                    worker.prepare_write(None, None)
+            self.assertEqual(files.launcher.read_bytes(), install.NORMAL_LAUNCHER)
+            self.assertFalse(marker.exists())
+
     def test_promotion_stops_on_lost_admission_and_resumes_from_the_same_stage(self):
         for boundary in ("ownership walk", "rename", "profile restoration"):
             with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as work:
@@ -186,7 +209,7 @@ class InstallTests(unittest.TestCase):
                 patch.object(install.slots, "boot_state", side_effect=lambda: BootState(**slot)),
                 patch.object(install.slots, "make_unbootable") as disable,
                 patch.object(install.slots, "verify_unbootable") as verify_disabled,
-                patch.object(install.slots, "select", side_effect=lambda target: slot.update(selected=target)),
+                patch.object(install.slots, "select", side_effect=lambda target, guard: slot.update(selected=target)),
                 patch.object(install.slots, "verify_selection"),
                 patch.object(install.slots, "mark_successful") as mark,
                 patch.object(install.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1000, pw_gid=1000)),
@@ -195,7 +218,7 @@ class InstallTests(unittest.TestCase):
                 transaction = Transaction(stage, release, worker)
                 consent = (release.descriptor_sha256, "comma mici", worker.filesystem_id())
                 self.assertEqual(transaction.run(consent=consent), "reboot")
-                disable.assert_called_once_with("b")
+                disable.assert_called_once_with("b", worker.check_admission)
                 verify_disabled.assert_called_once_with("b")
                 self.assertEqual(slot["running"], "a")
                 self.assertFalse((root / "old-recording").exists())

@@ -92,8 +92,13 @@ class FixturePlatform:
     def healthy(self, release):
         return self.ready
 
+    def slot_successful(self, target):
+        assert target == "b"
+        return (self.root / "success").exists()
+
     def mark_successful(self, target):
         assert self.ready and target == "b"
+        self.interrupt("before-success")
         (self.root / "success").touch()
         self.interrupt("success")
 
@@ -108,6 +113,38 @@ def fixture_release():
 
 
 class TransactionTests(unittest.TestCase):
+    def test_cold_confirmation_requires_fresh_health_unless_slot_success_is_durable(self):
+        for cut in ("before-success", "success"):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                platform = FixturePlatform(root, cut)
+                release = fixture_release()
+                worker = Transaction(root, release, platform)
+                consent = (release.descriptor_sha256, platform.model(), platform.filesystem_id())
+                self.assertEqual(worker.run(consent=consent), "reboot")
+                platform.boot = BootState("b", "b", "first-trial")
+                self.assertEqual(worker.run(), "waiting-for-health")
+                platform.ready = True
+                with self.assertRaises(PowerCut):
+                    worker.run()
+                self.assertEqual(worker.load().phase, Phase.CONFIRM)
+
+                resumed = FixturePlatform(root, existing=True)
+                resumed.boot = BootState("b", "b", "second-trial")
+                worker = Transaction(root, release, resumed)
+                if cut == "before-success":
+                    self.assertEqual(worker.run(), "waiting-for-health")
+                    self.assertEqual(resumed.launches, 1)
+                    self.assertFalse(resumed.slot_successful("b"))
+                    self.assertEqual(worker.load().trial_boot_id, "second-trial")
+                    self.assertEqual(worker.load().attempts, 2)
+                    resumed.ready = True
+                self.assertEqual(worker.run(), "complete")
+                self.assertTrue(resumed.slot_successful("b"))
+                if cut == "success":
+                    self.assertEqual(resumed.launches, 0)
+                    self.assertEqual(worker.load().attempts, 1)
+
     def test_cold_boot_can_retry_before_any_activation_attempt(self):
         class InterruptedTransaction(Transaction):
             def save(self, journal, **changes):

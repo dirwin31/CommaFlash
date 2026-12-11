@@ -88,6 +88,8 @@ Persist intent *before* each irreversible transition. Replace the journal atomic
 
 Checkout promotion checks live admission after verifying the staged tree, during the ownership walk, immediately before the atomic rename, and before restoring Wi-Fi. If the last check fails after the rename, the next admitted run uses the already promoted checkout and resumes profile restoration.
 
+The installer rechecks admission after verifying the staged images, before writing the launcher or recovery marker, and just before requesting a pre-trial slot change. If the original trial boot ended before recording slot success, require a fresh UI acknowledgement on the next boot. If both boot GPT copies already record success, resume completion from that durable state. [Android A/B post-reboot checks](https://source.android.com/docs/core/ota/ab) · [AGNOS slot control](https://github.com/StarPilotHQ/agnos-builder/blob/5b193a45b93a1587517b08ade4a3e915121ed3e0/userspace/root/usr/sbin/abctl)
+
 When a separate recording drive covers `/data/media`, file-level cleanup clears both the drive and the original userdata directory beneath it. The worker verifies a private nonrecursive bind of userdata before clearing the hidden files and keeps the mountpoint directory available for the next boot. [Linux bind mount semantics](https://man7.org/linux/man-pages/man8/mount.8.html#Bind_mount_operation)
 
 After durable boot success, remove staged images and temporary Wi-Fi credentials while the resume program and its signed inputs still support a restart. Switch to the normal launcher, then reclaim the remaining metadata and remove the completed journal last. If cleanup stops after the launcher switch, the next installer can choose a new release and reclaim the completed staging under its lock.
@@ -167,6 +169,8 @@ The reverse interrupted-write scenario starts in slot B, resumes offline, verifi
 The interrupted-promotion variant kills the worker after it syncs the checkout rename and before it restores Wi-Fi or advances the journal. The next guest uses the original transaction and promoted checkout, restores the saved profile, and schedules the trial offline. The test checks for zero repeated partition writes or userdata cleanup and preserves a file created after the interruption through trial confirmation.
 
 The activation variant kills the worker after it records that checkout and Wi-Fi installation finished and before it requests a slot change. A cold guest verifies the same transaction, the disabled target and all seven target images. It activates the trial without repeating partition writes or userdata cleanup.
+
+The confirmation variant kills the resume worker after recording the first trial's UI acknowledgement and before marking the slot successful. A cold guest boots the same target and waits for a new UI acknowledgement before confirming it.
 
 The final handoff variant kills the worker immediately after it restores the normal launcher. It checks that the staged credentials and raw images were already removed. A cold guest reclaims the completed journal even when some signed staging metadata has already been deleted. The installed launcher and the confirmed slot retain their state.
 

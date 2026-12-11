@@ -90,6 +90,7 @@ class Platform(Protocol):
         """Start StarPilot without its normal early slot success marking."""
 
     def healthy(self, release: Release) -> bool: ...
+    def slot_successful(self, target: str) -> bool: ...
     def mark_successful(self, target: str) -> None: ...
     def finish(self) -> None:
         """Remove temporary data, leaving a restart path until the journal is complete."""
@@ -186,6 +187,11 @@ class Transaction:
                 self.save(journal, phase=Phase.TRIAL)
                 return "reboot"
             journal = self.save(journal, phase=Phase.TRIAL)
+        if journal.phase == Phase.CONFIRM and boot.boot_id != journal.trial_boot_id:
+            require(boot.running == boot.selected == journal.target, "Trial slot changed before confirmation")
+            # Acknowledgement belongs to its boot. Only verified slot success survives that boot.
+            phase = Phase.FINISH if platform.slot_successful(journal.target) else Phase.TRIAL
+            journal = self.save(journal, phase=phase)
         if journal.phase == Phase.TRIAL:
             require(boot.selected == journal.target, "Target trial failed. Recovery required")
             if boot.running == journal.original and boot.boot_id == journal.boot_id:

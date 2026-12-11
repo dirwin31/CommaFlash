@@ -449,7 +449,7 @@ def verify_failed_trial():
     print("GROUND-CONTROL-BOOT install trial-fallback-held", flush=True)
 
 
-def finish_trial(*, interrupt=False):
+def finish_trial(*, cut=""):
     from ground_control import resume
 
     running, _, inactive = fixture_slots()
@@ -470,7 +470,33 @@ def finish_trial(*, interrupt=False):
 
     trial.subprocess = SimpleNamespace(Popen=fixture_launcher)
     files = InstallFiles(DATA, stage)
-    if interrupt:
+    if fixture_cut() == "confirm":
+        first_frame = False
+        healthy = trial.TrialBoot.healthy
+
+        def observe_frame(trial_boot):
+            nonlocal first_frame
+            first_frame = healthy(trial_boot)
+            return first_frame
+
+        def confirm_after_frame(command, target=None):
+            if command == "--set_success" and not first_frame:
+                raise RuntimeError("The worker attempted slot confirmation before a fresh UI frame")
+            return controller.abctl(command, target)
+
+        trial.TrialBoot.healthy = observe_frame
+        slots.abctl = confirm_after_frame
+    if cut == "confirm":
+        save = Transaction.save
+
+        def interrupt_after_confirmation_intent(transaction, journal, **changes):
+            saved = save(transaction, journal, **changes)
+            if saved.phase == Phase.CONFIRM:
+                os.kill(os.getpid(), signal.SIGKILL)
+            return saved
+
+        Transaction.save = interrupt_after_confirmation_intent
+    elif cut == "finish":
         handoff = files.finish_handoff
 
         def interrupt_after_handoff():
@@ -489,6 +515,20 @@ def finish_trial(*, interrupt=False):
     verify_trial_support(files.checkout, pinned.release)
     verify_written(pinned.release.images, system_mounted=True)
     print("GROUND-CONTROL-BOOT install trial-complete", flush=True)
+
+
+def interrupt_confirmation():
+    worker = subprocess.run([sys.executable, __file__, "trial", "--confirm-worker"], timeout=30)
+    if worker.returncode != -signal.SIGKILL:
+        raise RuntimeError("The worker did not stop after recording the first trial acknowledgement")
+    controller = configure_platform(Path("/cache"))
+    _, _, target = fixture_slots()
+    stage = private_stage(DATA)
+    journal = Transaction(stage, None, None).load()
+    if (journal.phase != Phase.CONFIRM or journal.trial_boot_id != slots.boot_state().boot_id
+            or controller.read_flags()[0][target] & slots.SUCCESS):
+        raise RuntimeError("The interruption did not leave confirmation pending in the original trial boot")
+    print("GROUND-CONTROL-BOOT install confirmation-interrupted", flush=True)
 
 
 def interrupt_handoff():
@@ -545,14 +585,17 @@ if __name__ == "__main__":
         resume_interrupted_install()
     elif sys.argv[1:] == ["requested"] and "ground_control.test_recordings=1" in Path("/proc/cmdline").read_text().split():
         install_from_recovery(recordings=True)
-    elif sys.argv[1:] == ["trial", "--finish-worker"] and cut == "finish":
-        finish_trial(interrupt=True)
+    elif cut in ("confirm", "finish") and sys.argv[1:] == ["trial", f"--{cut}-worker"]:
+        finish_trial(cut=cut)
     elif sys.argv[1:] == ["trial"]:
-        if cut != "finish":
-            finish_trial()
-        elif "ground_control.test_handoff_restart=1" in Path("/proc/cmdline").read_text().split():
+        restarted = "ground_control.test_trial_restart=1" in Path("/proc/cmdline").read_text().split()
+        if cut == "finish" and restarted:
             reclaim_handoff()
-        else:
+        elif cut == "finish":
             interrupt_handoff()
+        elif cut == "confirm" and not restarted:
+            interrupt_confirmation()
+        else:
+            finish_trial()
     else:
         raise RuntimeError(f"Unexpected install fixture entry {sys.argv[1:]}")

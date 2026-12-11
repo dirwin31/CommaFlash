@@ -18,7 +18,8 @@ VM_KERNEL = Path("/boot/vmlinuz-virt")
 VOLUME_SIZE = 8 * 1024**2
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
-                 "install-finish-cut": "finish", "install-recordings": "", "install-fallback": "fallback"}
+                 "install-finish-cut": "finish", "install-confirm-cut": "confirm",
+                 "install-recordings": "", "install-fallback": "fallback"}
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -135,6 +136,8 @@ SCENARIOS = (
              userdata="corrupt", provision="install-promotion-cut"),
     Scenario("resume before requesting slot activation", "install trial-complete",
              userdata="corrupt", provision="install-activation-cut"),
+    Scenario("verify a fresh trial after interrupted confirmation", "install trial-complete",
+             userdata="corrupt", provision="install-confirm-cut"),
     Scenario("reclaim completed staging after interrupted handoff", "install handoff-reclaimed",
              userdata="corrupt", provision="install-finish-cut"),
 )
@@ -289,9 +292,10 @@ def run(scenario, kernel, ramdisk, workspace):
             arguments = f"{common} root={target_root} androidboot.slot_suffix=_{target}"
         if cut:
             arguments += f" ground_control.test_install_cut={cut}"
-        if cut == "finish":
-            boot(command, arguments, directory / "finish-cut.log", "install handoff-interrupted", timeout=90)
-            arguments += " ground_control.test_handoff_restart=1"
+        if cut in ("confirm", "finish"):
+            boundary = "confirmation" if cut == "confirm" else "handoff"
+            boot(command, arguments, directory / f"{cut}-cut.log", f"install {boundary}-interrupted", timeout=90)
+            arguments += " ground_control.test_trial_restart=1"
     elif scenario.provision:
         cut, resume = {
             "format": ("cut", "resume"),
