@@ -39,7 +39,8 @@ jobs:
 
   recovery-boot:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    # The QEMU scenarios alone took 14m40s on an Apple silicon workstation.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:

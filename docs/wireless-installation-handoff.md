@@ -35,6 +35,7 @@ The screen library now rotates drawing and touch the way [comma's display driver
 - Legibility and keyboard key size on comma four and on comma 3 or 3X.
 - That comma 3 and 3X name their touchscreen `fts_ts`. Ground Control looks it up by name, while comma's driver opens `event2`.
 - That the backlight and panel come up in a cold recovery boot.
+- That comma 3 and 3X stay responsive. Each 2160×1080 frame is now rotated one pixel at a time in software.
 
 ## Verified checkpoint
 
@@ -42,7 +43,7 @@ The screen library now rotates drawing and touch the way [comma's display driver
 | --- | --- |
 | Automated tests | 58 unit tests pass in `ground-control-builder`. A host without libdrm and FreeType headers skips the display tests. |
 | Settings lifecycle | The handoff check passes under systemd 255 for the Stable and Testing patches. |
-| Recovery and trial boot | All 34 QEMU boot, provisioning and install scenarios and the pinned slot tool check passed locally with the new screen code. The suite took 14 min 40 s on this Mac under emulation. These use virtual hardware. |
+| Recovery and trial boot | All 34 QEMU boot, provisioning and install scenarios and the pinned slot tool check passed locally with the new screen code. The suite took 14 min 40 s on this Mac under emulation. These use virtual hardware with no display or touchscreen: they show that the screen library builds into the ramdisk, and do not run the screens. The CI job's limit was raised from 15 to 40 minutes on the strength of that timing; no GitHub run has measured it. |
 | Companion patches | The trial patch plus each Settings patch apply cleanly to Stable `8809f9fdffc48efffd4d386127d96e86489adcb0` and Testing `25cbeeff4a49ff8bc53d91429a966f3ac07b48f6`, the heads on 10 December 2026. Applying them is all that was checked at the new Testing head. |
 | Release packaging | At `d2b05b1`, both local channel candidates passed offline checkout reconstruction, boot signatures, and layout checks. Those candidates are now stale. |
 | Owner's comma four | Read-only probes verified the `comma mici` partition layout and capacity, AGNOS identifiers, and the Wi-Fi profile format. Battery was discharging and the reported external inputs were offline. Positive external-power and parked signals remain unverified. |
