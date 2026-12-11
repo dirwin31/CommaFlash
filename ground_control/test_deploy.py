@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from . import deploy
 from .deploy import COMMON_CHECKS, INSTALL_CHECKS, POWER_CUTS, RECOVERY_CHECKS, Github, collect, qualify
+from .install import ADMISSION_MEMBER, RESUME_MEMBERS
 from .recovery import boot_image
 from .recovery.boot_image import ABCTL_ENTRY, HEADER, SIGNATURE_BYTES, align
 from .recovery.build import Newc
@@ -247,7 +248,6 @@ class DeploymentTests(unittest.TestCase):
     def test_verifies_boot_signature_and_required_recovery_tools(self):
         with tempfile.TemporaryDirectory() as work, patch.object(boot_image, "ABCTL_SHA256", sha(b"test")):
             directory = Path(work)
-            packed = directory / "boot.xz"
             public, private, other = (directory / name for name in ("public.pem", "private.pem", "other.pem"))
             for key in (private, other):
                 subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
@@ -255,10 +255,23 @@ class DeploymentTests(unittest.TestCase):
             subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
             admission = "usr/libexec/ground-control-admission"
             tools = {admission: 0o755, ABCTL_ENTRY: 0o755}
+
+            def resume_capsule(helper):
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w") as capsule:
+                    for name in RESUME_MEMBERS:
+                        capsule.writestr(name, b"fixture")
+                    capsule.writestr(ADMISSION_MEMBER, helper)
+                return buffer.getvalue()
+
             for case, path, mode in (("valid", None, None), ("missing helper", admission, None),
                                      ("writable executable", ABCTL_ENTRY, 0o777),
                                      ("different slot tool", None, None), ("wrong signer", None, None),
-                                     ("modified signed payload", None, None), ("modified signature padding", None, None)):
+                                     ("modified signed payload", None, None), ("modified signature padding", None, None),
+                                     ("different recovery worker provider", None, None),
+                                     ("different factory worker provider", None, None),
+                                     ("different factory provider", None, None), ("unbundled factory provider", None, None),
+                                     ("different provider on another model", None, None)):
                 with self.subTest(case=case), patch.object(boot_image, "AGNOS_BOOT_PUBLIC_KEY", public):
                     entries = tools.copy()
                     if path is not None:
@@ -268,11 +281,16 @@ class DeploymentTests(unittest.TestCase):
                             entries[path] = mode
                     content = io.BytesIO()
                     cpio = Newc(content)
-                    for parent in ("usr", "usr/libexec", "usr/sbin"):
+                    for parent in ("usr", "usr/libexec", "usr/sbin", "recovery"):
                         cpio.entry(parent, stat.S_IFDIR | 0o755)
+                    boot_helper = b"fake" if case == "different provider on another model" else b"test"
+                    tool_data = {admission: boot_helper, ABCTL_ENTRY: b"fake" if case == "different slot tool" else b"test"}
                     for name, perms in entries.items():
                         cpio.entry(name, stat.S_IFREG | perms, 4)
-                        content.write(b"fake" if case == "different slot tool" and name == ABCTL_ENTRY else b"test")
+                        content.write(tool_data[name])
+                    recovery_worker = resume_capsule(b"fake" if case == "different recovery worker provider" else boot_helper)
+                    cpio.entry("recovery/resume.pyz", stat.S_IFREG | 0o644, len(recovery_worker))
+                    content.write(recovery_worker.ljust(align(len(recovery_worker), 4), b"\0"))
                     cpio.entry("TRAILER!!!")
                     ramdisk = gzip.compress(content.getvalue())
                     page = 4096
@@ -289,13 +307,30 @@ class DeploymentTests(unittest.TestCase):
                     raw = body + signature.ljust(SIGNATURE_BYTES, b"\0")
                     if case == "modified signature padding":
                         raw = raw[:-1] + b"\x01"
+                    packed = directory / f"{case}.xz"
                     packed.write_bytes(lzma.compress(raw))
                     asset = deploy.File.from_path(packed)
                     image = Image("boot", Artifact((BASE,), asset.size, asset.sha256), False, sha(raw), len(raw), sha(raw))
-                    bundle = deploy.Publication("a" * 40, "b" * 64, {f"gc-file-{asset.sha256}": (asset,)}, {},
-                                                True, {}, {image: "comma mici"})
+                    factory_path = directory / "installer"
+                    factory_helper = b"fake" if case == "different factory provider" else b"test"
+                    with zipfile.ZipFile(factory_path, "w") as factory:
+                        if case != "unbundled factory provider":
+                            factory.writestr("ground_control/assets/admission", factory_helper)
+                        worker_helper = b"fake" if case == "different factory worker provider" else factory_helper
+                        factory.writestr("ground_control/assets/resume.pyz", resume_capsule(worker_helper))
+                    factory = deploy.File.from_path(factory_path)
+                    assets = {
+                        f"gc-file-{asset.sha256}": (asset,), f"gc-file-{factory.sha256}": (factory,),
+                    }
+                    boots = {image: "comma mici"}
+                    if case == "different provider on another model":
+                        assets[f"gc-file-{first_asset.sha256}"] = (first_asset,)
+                        boots = {first_image: "comma tici", **boots}
+                    bundle = deploy.Publication("a" * 40, "b" * 64, assets,
+                                                {"installer_sha256": factory.sha256}, True, {}, boots)
                     if case == "valid":
                         deploy.verify_recovery_prerequisites(bundle)
+                        first_image, first_asset = image, asset
                         continue
                     if case == "missing helper":
                         deploy.verify_recovery_prerequisites(bundle, check_tools=False)
@@ -306,6 +341,11 @@ class DeploymentTests(unittest.TestCase):
                         "wrong signer": "AGNOS boot signature verification failed",
                         "modified signed payload": "AGNOS boot signature verification failed",
                         "modified signature padding": "Invalid AGNOS boot signature padding",
+                        "different recovery worker provider": "Recovery and its resume worker have different admission providers",
+                        "different factory worker provider": "Factory installer and its resume worker have different admission providers",
+                        "different factory provider": "Recovery and the signed factory installer have different admission providers",
+                        "unbundled factory provider": "Factory installer needs exactly one bundled admission",
+                        "different provider on another model": "comma mici recovery boot image: Recovery and the signed factory installer",
                     }
                     with self.assertRaisesRegex(ValueError, errors[case]):
                         deploy.verify_recovery_prerequisites(bundle)

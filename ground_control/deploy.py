@@ -17,7 +17,7 @@ from http.client import IncompleteRead
 from pathlib import Path
 
 from .bench import qualification_layout, qualification_preservation, qualification_readback
-from .build_installer import verify_installer
+from .build_installer import MAX_INSTALLER, installer_admission, verify_installer
 from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_boot_signature, verify_recovery_tools
 from .release import (
     MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, Release, digest, expand_image, https, require, transfer_verified,
@@ -110,7 +110,7 @@ def collect(directory, public_key, channel, base):
     record = json.loads(data)
     if "installer" in record:
         installer = Artifact.parse(record["installer"])
-        require(installer.size <= 32 * 1024 * 1024, "Factory installer exceeds the size limit")
+        require(installer.size <= MAX_INSTALLER, "Factory installer exceeds the size limit")
         include("installer", "installer", installer)
         verify_installer((directory / "installer").read_bytes(), public_key, base)
         pointer["installer_sha256"] = installer.sha256
@@ -285,6 +285,17 @@ def verify_upstream(publication):
 
 def verify_recovery_prerequisites(publication, *, check_tools=True):
     require(publication.recovery_boots, "The signed candidate has no recovery boot image")
+    if check_tools:
+        installer_sha256 = publication.pointer.get("installer_sha256")
+        assets = publication.releases.get(f"gc-file-{installer_sha256}", ())
+        require(digest(installer_sha256) and len(assets) == 1 and assets[0].name == "installer",
+                "Recovery activation requires the signed factory installer")
+        asset = assets[0]
+        with asset.path.open("rb") as source:
+            binary = source.read(MAX_INSTALLER + 1)
+        require(len(binary) <= MAX_INSTALLER and len(binary) == asset.size
+                and hashlib.sha256(binary).hexdigest() == installer_sha256, "Factory installer differs from its signed declaration")
+        factory = installer_admission(binary)
     with tempfile.TemporaryDirectory() as work:
         raw = Path(work, "boot.img")
         for image, model in publication.recovery_boots.items():
@@ -294,7 +305,8 @@ def verify_recovery_prerequisites(publication, *, check_tools=True):
                 expand_image(asset.path, image, raw)
                 verify_boot_signature(raw)
                 if check_tools:
-                    verify_recovery_tools(raw)
+                    require(verify_recovery_tools(raw) == factory,
+                            "Recovery and the signed factory installer have different admission providers")
             except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error, subprocess.SubprocessError) as error:
                 raise ValueError(f"{model} recovery boot image: {error}") from error
 

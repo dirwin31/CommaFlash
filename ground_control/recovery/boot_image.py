@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ground_control.install import ADMISSION, MAX_RESUME_CAPSULE, RESUME_CAPSULE, capsule_admission
 from ground_control.release import CHUNK, atomic_file, require
 
 HEADER = struct.Struct("<8s10I")
@@ -124,11 +125,13 @@ def verify_recovery_tools(boot):
         source.seek(start)
         payload = source.read(ramdisk)
 
+    admission = str(ADMISSION).removeprefix("/").encode()
     slot_tool = ABCTL_ENTRY.encode()
-    tools = (b"usr/libexec/ground-control-admission", slot_tool)
-    parents = (b"usr", b"usr/libexec", b"usr/sbin")
+    resume = f"recovery/{RESUME_CAPSULE}".encode()
+    limits = {admission: MAX_RESUME_CAPSULE, slot_tool: MAX_ABCTL_BYTES, resume: MAX_RESUME_CAPSULE}
+    parents = (b"usr", b"usr/libexec", b"usr/sbin", b"recovery")
     members = {}
-    slot_tool_data = b""
+    bodies = {}
     with gzip.GzipFile(fileobj=io.BytesIO(payload)) as archive:
         while True:
             header = archive.read(110)
@@ -145,22 +148,30 @@ def verify_recovery_tools(boot):
                 break
             require(b"\0" not in name and not {b"", b".", b".."} & set(name.split(b"/")),
                     "Noncanonical recovery archive path")
-            if name in (*tools, *parents):
+            if name in limits or name in parents:
                 require(name not in members, "Duplicate recovery tool or parent directory")
                 members[name] = mode, uid, links, size
             end = archive.tell() + align(size, 4)
-            if name == slot_tool and size <= MAX_ABCTL_BYTES:
-                slot_tool_data = archive.read(size)
+            if name in limits and size <= limits[name]:
+                bodies[name] = archive.read(size)
+                require(len(bodies[name]) == size, "Truncated recovery archive member")
             require(archive.seek(end) == end, "Truncated recovery archive member")
-    for name in tools:
+    for name in (admission, slot_tool):
         mode, uid, links, size = members.get(name, (0, -1, 0, 0))
-        require(stat.S_ISREG(mode) and uid == 0 and links == 1 and size > 0 and mode & 0o100 and not mode & 0o022,
+        require(stat.S_ISREG(mode) and uid == 0 and links == 1 and 0 < size <= limits[name]
+                and mode & 0o100 and not mode & 0o022,
                 f"Recovery ramdisk needs a root-owned executable /{name.decode()}")
     for name in parents:
         mode, uid, _, _ = members.get(name, (0, -1, 0, 0))
         require(stat.S_ISDIR(mode) and uid == 0 and mode & 0o100 and not mode & 0o022,
                 f"Unsafe recovery tool directory /{name.decode()}")
-    verify_slot_tool(slot_tool_data)
+    verify_slot_tool(bodies[slot_tool])
+    mode, uid, links, size = members.get(resume, (0, -1, 0, 0))
+    require(stat.S_ISREG(mode) and uid == 0 and links == 1 and 0 < size <= limits[resume]
+            and mode & 0o400 and not mode & 0o022, "Recovery ramdisk needs a root-owned resume capsule")
+    helper = bodies[admission]
+    require(capsule_admission(bodies[resume]) == helper, "Recovery and its resume worker have different admission providers")
+    return helper
 
 
 if __name__ == "__main__":
