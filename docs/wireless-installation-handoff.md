@@ -2,11 +2,11 @@
 
 ## Where work stands
 
-The work is on `ground-control-wireless` in the main CommaFlash checkout at `/Volumes/Apps_and_Things/Github Projects/CommaFlash`, and is pushed to `origin`. The companion StarPilot changes are also on the owner's public fork as [`ground-control-stable`](https://github.com/dirwin31/openpilot/tree/ground-control-stable) and [`ground-control-testing`](https://github.com/dirwin31/openpilot/tree/ground-control-testing): each is one commit on the channel head with the trial and Settings patches. They carry no installer binary, so the Settings button stays hidden. Nothing installs from them yet. The fork lists no GitHub Actions workflows, so no CI job in this branch has run on GitHub. Enabling Actions in the fork would also start the scheduled `offline-bundles.yml`, which has write access.
+The work is on `ground-control-wireless` in the main CommaFlash checkout at `/Volumes/Apps_and_Things/Github Projects/CommaFlash`. The latest fixes and test additions are local commits. The owner's public companion branches carry earlier trial and Settings patches without the installer binary, so the Settings button stays hidden. The current companion checkouts and both signed candidates are in `.work/full-branch-audit/`. The CommaFlash fork lists zero GitHub Actions workflows. The verification below ran locally in Docker.
 
 The software that can be finished without hardware or StarPilot maintainers has moved forward. **Ground Control cannot install anything yet**: no release is published where a device can find it, the companion patches are not in StarPilot's official branches, and no hardware test has run. What can be tried on a device today is the screen preview.
 
-Use the owner's comma through the existing SSH relay for read-only probes. **Do not wipe or flash that unit.** Use disposable VMs and dedicated sacrificial bench units for installation, slot changes, firmware tests, and power-cut testing. Production activation remains pending.
+Use `~/civic/tools/cr` for read-only probes over the existing relay. The owner's comma four is reachable and runs AGNOS 20.8.3. The owner requested read-only access, so the screen preview remains pending. **Do not wipe or flash that unit.** Installation, slot changes, firmware tests, and power-cut testing require dedicated sacrificial bench units. The owner currently has none available. Production activation remains pending.
 
 The [wireless installation plan](wireless-installation-plan.md) contains the installer design, build commands, and qualification matrix. This handoff records the restart point and the evidence still needed.
 
@@ -17,13 +17,12 @@ The paused draft did not work. The lab ran systemd `255.4-1ubuntu8.19`, the same
 - `OnSuccessJobMode=` is not a transient property there, so `systemd-run` refused the whole unit and the Settings button did nothing.
 - With that property removed, `OnSuccess=` and `OnFailure=` left the finished unit loaded through `comma.service`. Settings could start the installer only once per boot.
 
-Both Settings patches now use `ExecStopPost=` with a fail-mode start job, and the installer no longer has `--from-settings`. The [handoff check](../ground_control/integration/check_settings_handoff.py) passes for both patches. It covers a normal and a failed exit, repeated launches, SIGKILL, an installer that cannot execute, the built installer ELF failing at startup, re-entry into `/data/continue.sh`, and a reboot with the installer ending cleanly or in failure. `magic.service` keeps its process throughout.
+Both Settings patches use `ExecStopPost=` to clear the `comma.service` start counter and queue restoration in fail mode. A pending shutdown or reboot can still take precedence. The [handoff check](../ground_control/integration/check_settings_handoff.py) passes for both patches. It covers normal and failed exits, repeated launches within the start-limit window, SIGKILL, an installer that cannot execute, the built installer ELF failing at startup, re-entry into `/data/continue.sh`, and reboot with either installer exit status. `magic.service` keeps its process throughout.
 
 It uses AGNOS's unit files with stub programs. These stay open for a bench unit:
 
 - Display handover from the real `magic.service`, and how long the real StarPilot takes to stop.
-- `sudo -n systemd-run` from the StarPilot UI on AGNOS.
-- systemd allows five `comma.service` starts in ten seconds by default. The check clears that counter between cases. Repeated fast-failing launches by hand could hit it and leave StarPilot stopped.
+- Running the full launch command from the StarPilot UI. The live comma's sudo policy allows `/usr/bin/systemd-run` for the `comma` user.
 
 ## Try the screens on a device
 
@@ -42,10 +41,12 @@ Copy it to the comma and start it the way the Settings button starts the install
 
 ```sh
 scp .work/device/ground-control-preview comma@<comma-address>:/tmp/
-ssh comma@<comma-address> 'sudo -n systemd-run --no-block --collect --unit=ground-control-preview \
+ssh comma@<comma-address> 'sh -s' <<'SH'
+sudo -n systemd-run --no-block --collect --unit=ground-control-preview \
   --property=Conflicts=comma.service --property=After=comma.service \
-  "--property=ExecStopPost=-/usr/bin/systemctl --no-block --job-mode=fail start comma.service" \
-  /tmp/ground-control-preview'
+  "--property=ExecStopPost=-/bin/sh -c '/usr/bin/systemctl reset-failed comma.service; exec /usr/bin/systemctl --no-block --job-mode=fail start comma.service'" \
+  /tmp/ground-control-preview
+SH
 ```
 
 To leave early, use **Exit** on comma 3 or 3X, swipe down on the first card on comma four, or run `sudo systemctl stop ground-control-preview`. If something goes wrong, `sudo journalctl -u ground-control-preview` has the reason. Append `--blocked` to the command to see the page shown when installation is refused.
@@ -72,45 +73,44 @@ The screens follow openpilot's own, with its Inter fonts and textures: a large l
 
 ## Known defects
 
-The defects the 11 December 2026 review listed for activation, the resume worker, leftover downloads, the netplan keyfile, factory setup's lock, the recovery boot and recovery Wi-Fi have code fixes and tests. **None of those fixes has run on a comma.**
+Activation, resume, interrupted download cleanup, the netplan keyfile, the factory installer lock, recovery boot, and recovery Wi-Fi have code fixes and tests. The branch audit also fixed recovery's `persist` mount, a race in the writer scan when a file descriptor closes, and StarPilot restoration after repeated installer failures. Those fixes still need installation on a bench comma.
 
 | Where | Open |
 | --- | --- |
 | Recovery boot | The kernel patch comes from disassembling the bootloader. If it is wrong, recovery silently never runs. If early init fails on hardware, an installed device may not boot AGNOS. **Try it on a sacrificial unit first**, with USB recovery ready, and check `/proc/cmdline` and that normal boot still reaches StarPilot. |
-| Recovery Wi-Fi | The copied daemons run in a container. Whether the modem boots and `wlan0` appears is untested. |
+| Recovery Wi-Fi | The real AGNOS 20.8.3 daemons start from the copied userspace in a container. The live read-only probe verified `modem_a` (vfat), `dsp_a` (ext4), and `persist` (SquashFS). A cold recovery boot still needs to prove modem startup, Wi-Fi association, and DHCP. |
 | Writer check | If an AGNOS service holds a file open for writing under `/data` after StarPilot stops, every install stops at the review page. The page names the process. |
 | Boot time | A normal boot adds about half a second waiting for a first touch, plus unpacking the 20 MB recovery ramdisk. Neither is timed on hardware. On a bench unit, compare boot time with stock, and check that half a second is enough to catch someone tapping from power-on. |
 | Tap gesture | AGNOS's `comma.sh` already opens its factory reset when it counts more than four taps during startup. On an installed release, taps that start early open Ground Control recovery instead; taps that start late still reach AGNOS's reset. Decide whether recovery should keep this gesture. |
 | Publishing | Only `deploy.py --activate` writes a channel pointer, and it requires full qualification. There is no way to publish a test candidate for a bench unit. |
 
-Also unverified on hardware: the UFS boot-slot query on `/dev/sdb`, a clean checkout on a second trial boot, the trial environment under `sudo` and `runuser`, whether 150 seconds covers a cold first boot, leaving the throttled CPU group, and the patched StarPilot `ui.py`. The screen library and bundled libraries are built against Ubuntu 24.04 and have only been loaded on AGNOS 20.8.3, so an older or factory-fresh AGNOS may refuse them.
+Also unverified on hardware: UFS slot changes from recovery, a clean checkout on a second trial boot, the trial environment under `sudo` and `runuser`, whether 150 seconds covers a cold first boot, leaving the throttled CPU group, and the patched StarPilot `ui.py`. The live read-only UFS boot-LUN query on `/dev/sdb` agreed with both GPT copies and the running slot. The screen library and bundled libraries were built against Ubuntu 24.04 and loaded on AGNOS 20.8.3. Older AGNOS versions still need a compatibility check.
 
 ## Verified checkpoint
 
 | Area | Evidence |
 | --- | --- |
-| Automated tests | 78 unit tests pass in `ground-control-builder`. A host without libdrm and FreeType headers skips the display tests. |
-| AGNOS 20.8.3 | The built installer, preview and resume worker import and load their screen library and fonts on the real system image. Recovery's copied Wi-Fi files run AGNOS's `wifi.sh` and start every daemon. |
-| Recovery size | The ramdisk is 20,750,392 bytes, within its 21,407,744-byte partition budget and the bootloader's 22,020,096-byte limit. No signed boot image has been rebuilt. |
-| Settings lifecycle | The handoff check passes under systemd 255 for the Stable and Testing patches. |
-| Recovery and trial boot | All 36 QEMU boot, provisioning and install scenarios and the pinned slot tool check passed locally on 11 December 2026: 34 in one full run, then the last two after fixing a wrong assertion in one of them. These use virtual hardware and a generic kernel, so they do not test the kernel patch, the screens or Wi-Fi. The full suite takes about 15 minutes on this Mac. |
-| Companion patches | Both channel branches on the fork apply to Stable `8809f9fdffc48efffd4d386127d96e86489adcb0` and Testing `25cbeeff4a49ff8bc53d91429a966f3ac07b48f6`, the heads on 11 December 2026. Applying them is all that was checked at that Testing head. |
-| Release packaging | At `d2b05b1`, both local channel candidates passed offline checkout reconstruction, boot signatures, and layout checks. Those candidates are now stale. |
-| Owner's comma four | Read-only probes verified the `comma mici` partition layout and capacity, AGNOS identifiers, and the Wi-Fi profile format. |
+| Automated tests | 33 Bun tests, both web builds, and 81 Python tests pass with the ARM64 builder's display headers. |
+| AGNOS 20.8.3 | From the complete AGNOS Docker image, the installer, preview and resume worker load their screen library and fonts. The factory ELF runs from `/tmp/installer` as `comma`, elevates through stock `sudo`, and reaches argument parsing. The copied Wi-Fi stack runs `wifi.sh` and starts all four daemons. Stock NetworkManager accepts profiles for open and WPA2 Personal networks. |
+| Recovery size | The rebuilt ramdisk is 20,749,042 bytes. The signed boot image is 66,447,360 bytes and fits within the comma four's 67,108,864-byte boot partitions. The ramdisk fits the bootloader's 22,020,096-byte ceiling. |
+| Settings lifecycle | All 20 checks pass with the Ubuntu lab and with the complete AGNOS 20.8.3 image using its stock systemd, sudo policy, and service definitions. |
+| Recovery and trial boot | All 39 QEMU scenarios passed across the combined run and a rerun of the last two scenarios after a timeout during the Docker image import. The new scenarios cover HTTPS installation with mounted AGNOS userdata and a fresh boot after an interruption during a real userdata deletion. The pinned slot tool passed both slot directions, both sector sizes, and an interrupted UFS activation. QEMU uses a generic kernel, virtual slot state, and a fixture UI acknowledgment. |
+| Companion patches | Both patched checkouts pass Python parsing and `bash -n` on the launcher. The patched frame callback and the updater and Panda gates passed with a simulated UI state. The pinned upstream revisions are Stable `8809f9fdffc48efffd4d386127d96e86489adcb0` and Testing `094fdf7a0e60d2d465a7f4790f01a1bf4ea570f6`. Testing advanced during the audit. |
+| Release packaging | Both candidates passed offline checkout reconstruction, matching Factory and Settings installer bytes, and verified AGNOS boot signatures and bundled recovery tools. The Pages route handler served the exact signed ELF with a simulated upstream. Production staging code resolved both signed candidates over isolated HTTPS, downloaded the declared AGNOS payloads, reconstructed the checkout, and verified every raw image hash for Stable on comma four and Testing on comma 3. |
+| Owner's comma four | Read-only probes verified layout, filesystem types, AGNOS identifiers, the shipped `abctl` hash, `fts_ts` and its `input2` tap counter. StarPilot and `magic.service` were active. |
 
 ### Local candidates and evidence
 
-The latest packaged candidates are in `.work/recovery/trial-panda-candidate/`. The `.work` directory is ignored and is local to this workstation. **Regenerate them; do not qualify them.** They carry the old Settings bridge and screens, and Testing has moved. `--verify-checkout` does not repeat the producer's Settings check, so they still pass it. They use the local release key and the reserved endpoint `https://flash.example.org/ground-control`.
+The latest packaged candidates are in `.work/full-branch-audit/{stable,testing}/`. The `.work` directory is ignored and local to this workstation. These candidates use the local release key and the reserved endpoint `https://flash.example.org/ground-control`. A reachable, isolated bench endpoint and its trusted key are needed before a device can install over Wi-Fi.
 
 | Channel | Local StarPilot revision | Signed descriptor SHA-256 |
 | --- | --- | --- |
-| Stable | `c85702c2707c7693ccfe338089e253a952fefe69` | `7707b57cde9b6e743565ad8e5c4e35876a22804061a1972f4217cce9d95835ff` |
-| Testing | `1174af2417f9d6a6354364e8e0aef0fa9dde0c77` | `badf86338e042e1d1cd80cf4765e32646083f9a4cb4848cb02387ef893b0392b` |
+| Stable | `d10486bc59733bc577148201aecfd83cd1d27b2a` | `64397df688c941f1cc53d04da897c52dd3af003af22b575f1978926358ea494b` |
+| Testing | `7a24de1dacb503df021c98623ff0b83f7526ee85` | `86d012e23157e8e98972edbd539a5fb97812c35bfffe54d22328976d0a1f72a9` |
 
-- Each signed recovery boot image was 65,591,296 bytes and fit the surveyed comma four's 64 MiB boot partitions. `qualification-layout.stable.json` and `qualification-layout.testing.json` in the candidate directory record the read-only layout check. The `qualification.*.json` hardware templates are still pending.
-- `.work/recovery/model-binding-candidate/qualification-layout.tsv` is the original comma-four layout capture. `.work/admission-observations/` holds earlier read-only power and service observations.
-- `.work/boot-lab/trial-updates-runtime-witness/boot-and-provision.log` and `qemu.log` contain the 20 boot/provisioning and 14 install results. `.work/recovery/trial-panda-candidate/qemu-trial.log` contains the three later trial checks.
-- These candidates pass `--verify-boot-signatures` and `--verify-checkout`. Their recovery images predate the kernel patch and would never run their ramdisk.
+- `qualification-{stable,testing}.json` are pending hardware reports. The local qualification check rejects both while those fields are pending.
+- `live-layout-{stable,testing}.json` matches each candidate to the fresh read-only layout capture in `device-layout.tsv`. The device remains on its existing installation.
+- `qemu-final.log`, `qemu-final-recheck.log`, `settings-stock-agnos.log`, and `full-stock-networkmanager.log` record the environment and scenario results. `verify-{stable,testing}.log`, `candidate-routes.log`, `staging-candidates.log`, `device-probe.txt`, and `device-firmware-touch.txt` record the candidate, delivery, and device checks.
 
 ## Still to do
 
@@ -137,7 +137,7 @@ Nothing below has run on a comma. In order:
 **Known gaps in the code**
 
 - Recovery's copy of the resume worker has no screen, because the boot partition is nearly full. After an install started from recovery, a failed first boot only prints to the console.
-- The changes of 11 December 2026 (writer check, resume screen, activation retry, kernel patch, recovery Wi-Fi) have had no second code review.
+- The recovery bootloaders, Wi-Fi modem initialization, display, and power cuts still need hardware qualification. The owner’s comma four read-only probe gives evidence for layout and compatibility with AGNOS 20.8.3.
 
 **On the owner's Mac, not pushed**
 
@@ -164,12 +164,24 @@ python3 -B -m ground_control.integration.check_agnos_wifi .work/staged-stable/sy
 For the current local candidates, use the reserved build endpoint and the local public key.
 
 ```sh
-candidate=.work/recovery/trial-panda-candidate
+candidate=.work/full-branch-audit
 for channel in stable testing; do
   python3 -m ground_control.deploy "$candidate/$channel" --channel "$channel" \
     --public-key .work/signing/local.pub.pem --base https://flash.example.org/ground-control \
-    --verify-checkout --verify-boot-signatures
+    --verify-checkout --verify-recovery-tools
 done
 ```
 
 See the [plan](wireless-installation-plan.md#arm64-boot-verification) for the ARM64 boot fixture build and QEMU run. Use the [qualification commands](wireless-installation-plan.md#device-qualification) to generate candidate-bound templates and validate the recorded layout and read-back evidence.
+
+### Complete AGNOS userspace in Docker
+
+The local `ground-control-agnos-stock:20.8.3` image comes from the complete Stable AGNOS system partition verified during staging. The builder mounts the ext4 image read-only with journal replay disabled, then imports the filesystem into Docker with its ownership and modes. The Settings lab boots the stock systemd and runs the stock `comma.service` and `magic.service` units. It supplies a disposable `/data` and substitutes the board startup, display broker, and StarPilot processes. The QEMU tests cover GPT writes and trial slot recovery separately. Qualcomm boot, display, modem, and UFS behavior require a device.
+
+```sh
+audit=.work/full-branch-audit
+python3 -B -m ground_control.integration.agnos_docker "$audit/current-stage/stable/system" \
+  --tag ground-control-agnos-stock:20.8.3 --sha256 "$(cat "$audit/agnos-full-image.sha256")"
+python3 -B ground_control/integration/check_settings_handoff.py \
+  --image ground-control-agnos-stock:20.8.3 --stock-installer "$audit/installer"
+```
