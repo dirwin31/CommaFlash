@@ -81,8 +81,9 @@ Activation, resume, interrupted download cleanup, the netplan keyfile, the facto
 | Recovery Wi-Fi | The real AGNOS 20.8.3 daemons start from the copied userspace in a container. The live read-only probe verified `modem_a` (vfat), `dsp_a` (ext4), and `persist` (SquashFS). A cold recovery boot still needs to prove modem startup, Wi-Fi association, and DHCP. |
 | Writer check | If an AGNOS service holds a file open for writing under `/data` after StarPilot stops, every install stops at the review page. The page names the process. |
 | Boot time | A normal boot adds about half a second waiting for a first touch, plus unpacking the 20 MB recovery ramdisk. Neither is timed on hardware. On a bench unit, compare boot time with stock, and check that half a second is enough to catch someone tapping from power-on. |
+| Interrupted activation | The QEMU cut before slot selection stops before recovery writes `trial-<slot>` to cache. If power is cut after that marker is written and the original slot still boots and remains selected, recovery asks for USB and leaves the original slot selected. Test that window separately on a sacrificial unit. |
 | Tap gesture | AGNOS's `comma.sh` already opens its factory reset when it counts more than four taps during startup. On an installed release, taps that start early open Ground Control recovery instead; taps that start late still reach AGNOS's reset. Decide whether recovery should keep this gesture. |
-| Publishing | Only `deploy.py --activate` writes a channel pointer, and it requires full qualification. There is no way to publish a test candidate for a bench unit. |
+| Publishing | `bench_export.py` prepares a separate HTTPS site for unqualified candidates. A bench hostname and certificate trusted by AGNOS are still needed. Production activation keeps the full qualification gate. |
 
 Also unverified on hardware: UFS slot changes from recovery, a clean checkout on a second trial boot, the trial environment under `sudo` and `runuser`, whether 150 seconds covers a cold first boot, leaving the throttled CPU group, and the patched StarPilot `ui.py`. The live read-only UFS boot-LUN query on `/dev/sdb` agreed with both GPT copies and the running slot. The screen library and bundled libraries were built against Ubuntu 24.04 and loaded on AGNOS 20.8.3. Older AGNOS versions still need a compatibility check.
 
@@ -131,7 +132,7 @@ Nothing below has run on a comma. In order:
 **Build and decide**
 
 7. Choose the release endpoint and signing key. Add the built installer to the fork's `ground-control-*` branches at `openpilot/starpilot/ground-control-installer`.
-8. Add a way to publish a candidate that has not completed qualification. Only `deploy.py --activate` writes a channel pointer today.
+8. Serve the [bench export](#isolated-bench-https-site) from a bench-only endpoint and confirm that the sacrificial unit can reach it.
 9. Get the companion changes merged into StarPilot.
 
 **Known gaps in the code**
@@ -185,3 +186,16 @@ python3 -B -m ground_control.integration.agnos_docker "$audit/current-stage/stab
 python3 -B ground_control/integration/check_settings_handoff.py \
   --image ground-control-agnos-stock:20.8.3 --stock-installer "$audit/installer"
 ```
+
+### Isolated bench HTTPS site
+
+Build the candidates with the bench site's HTTPS release endpoint and bench release signing key. The hostname and certificate chain must work with the AGNOS trust store. The export writes the verified artifacts, both channel pointers, and the Stable factory installer into a new local document root. It checks that each checkout contains the corresponding installer and that each recovery image contains the expected boot signature, slot tool, and release configuration. The export uses no production publishing credentials.
+
+```sh
+audit=.work/full-branch-audit
+python3 -B -m ground_control.bench_export "$audit/bench-site" \
+  --stable "$audit/stable" --testing "$audit/testing" \
+  --public-key .work/signing/local.pub.pem --base https://flash.example.org/ground-control
+```
+
+The example uses the existing local audit candidates. Serve its document root with the isolated HTTPS lab configuration for `flash.example.org`. For a device, choose the bench hostname first and rebuild the candidates for that endpoint. The existing AGNOS image mirrors remain part of the signed descriptor. See `bench-export.log`, `bench-https.log`, and `bench-stage.log` in the audit directory.

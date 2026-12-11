@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from . import deploy
+from . import bench_export, deploy
 from .deploy import COMMON_CHECKS, INSTALL_CHECKS, POWER_CUTS, RECOVERY_CHECKS, Github, collect, qualify
 from .install import RESUME_MEMBERS
 from .recovery import boot_image
@@ -127,6 +127,23 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(len(publication.releases), 5)
             self.assertEqual(len(publication.upstream), 2 * (len(PARTITIONS) - 1))
             self.assertEqual(len(publication.recovery_boots), 2)
+            site = directory / "site"
+            with (patch.object(bench_export, "verify_checkout_installer") as verify_checkout,
+                  patch.object(bench_export, "verify_recovery_prerequisites") as verify_recovery):
+                bench_export.export(site, {"stable": directory}, public, BASE)
+                verify_checkout.assert_called_once_with(publication)
+                verify_recovery.assert_called_once_with(publication)
+            root = site / "ground-control"
+            immutable = root / revision / pointer["descriptor_sha256"]
+            self.assertEqual(json.loads((root / "channels/stable.json").read_bytes()), pointer)
+            self.assertEqual((immutable / "release.json").read_bytes(), data)
+            self.assertEqual((immutable / "release.sig").read_bytes(), (directory / "release.sig").read_bytes())
+            for route in (root / "installer", immutable / "installer", root / "files" / installer["sha256"] / "installer"):
+                self.assertEqual(route.read_bytes(), binary.getvalue())
+            self.assertFalse((root / "channels/testing.json").exists())
+            self.assertFalse(any(site.rglob("*.pem")))
+            with self.assertRaisesRegex(ValueError, "new bench export directory"):
+                bench_export.export(site, {"stable": directory}, public, BASE)
             with self.assertRaisesRegex(ValueError, "qualification must match"):
                 qualify(publication, {})
             legacy = {**pointer, "models": {
