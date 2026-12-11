@@ -4,7 +4,8 @@ import argparse
 import subprocess
 from pathlib import Path
 
-from ground_control.release import MODELS, fetch_release, require
+from ground_control.partitions import hardware_model
+from ground_control.release import fetch_release, require
 from ground_control.recovery.clock import set_clock
 from ground_control.recovery.install import RecoveryInstaller, cached_release, profile_for
 from ground_control.recovery.provision import PinnedRelease
@@ -45,15 +46,16 @@ def setup_firmware():
 
 
 class Recovery:
-    def __init__(self):
-        self.model = Path("/sys/firmware/devicetree/base/model").read_text().rstrip("\0\n")
-        require(self.model in MODELS, "Unsupported AGNOS hardware")
+    def __init__(self, model):
+        self.model = model
         self.wifi = WiFi()
         self.release = None
         self.profile = None
-        self.installer = RecoveryInstaller(self.model)
+        self.installer = RecoveryInstaller(model)
+        self.offline = False
 
     def start(self):
+        setup_firmware()
         self.wifi.start()
 
     def connect(self, network, password):
@@ -61,6 +63,7 @@ class Recovery:
         self.profile = profile_for(network.ssid, secret)
 
     def select(self, channel):
+        self.offline = False
         build_epoch = int((BOOT_ROOT / "build-epoch").read_text().strip())
         set_clock(build_epoch)
         base = (BOOT_ROOT / "release-url").read_text().strip()
@@ -77,9 +80,19 @@ class Recovery:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return pinned.release, None, str(error)
 
+    def saved_install(self):
+        saved = self.installer.saved_install(BOOT_ROOT / "release.pub.pem")
+        if saved is None:
+            return None
+        self.release, review, error = saved
+        self.offline = True
+        return self.release.release, review, error
+
     def install(self, review, progress, cancellation):
-        require(self.release is not None and self.profile is not None, "Select a release and connect Wi-Fi first")
-        result = self.installer.run(self.release, review, self.profile, progress, cancellation)
+        require(self.release is not None and (self.offline or self.profile is not None),
+                "Select a release and connect Wi-Fi first")
+        profile = None if self.offline else self.profile
+        result = self.installer.run(self.release, review, profile, progress, cancellation)
         require(result == "reboot", "Installation did not reach its reboot boundary")
         return result
 
@@ -95,8 +108,7 @@ def main():
     arguments = parser.parse_args()
     print(f"Ground Control recovery ({arguments.reason})", flush=True)
     try:
-        recovery = Recovery()
-        setup_firmware()
+        recovery = Recovery(hardware_model())
         display = Display(BOOT_ROOT)
         Screen(display, recovery, arguments.reason).run()
     except (OSError, ValueError, subprocess.SubprocessError) as error:

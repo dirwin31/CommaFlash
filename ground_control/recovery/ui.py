@@ -121,6 +121,7 @@ class Screen:
         self.running = True
         self.networks = []
         self.network = None
+        self.offline = False
         self.page = 0
         self.password = ""
         self.keys = 0
@@ -136,7 +137,7 @@ class Screen:
         self.width = display.width
         self.scale = max(1, min(self.width // 240, self.display.height // 520))
 
-    def submit(self, message, job, result, after_error):
+    def submit(self, message, job, result, after_error, *, retry=None):
         self.press = None
         self.slider = Slide()
         self.transfer = ("", 0, 0)
@@ -144,14 +145,17 @@ class Screen:
         self.message = message
         self.result = result
         self.after_error = after_error
+        self.retry = retry
         self.task = self.executor.submit(job)
 
     def poll_job(self):
         if self.task is None or not self.task.done():
             return
+        task, self.task = self.task, None
+        self.cancellation = None
         self.error = ""
         try:
-            result = self.task.result()
+            result = task.result()
         except InstallCancelled:
             self.stage = "review"
         except Exception:
@@ -159,8 +163,28 @@ class Screen:
             self.stage = "error"
         else:
             self.result(result)
-        self.task = None
-        self.cancellation = None
+
+    def begin(self):
+        self.offline = False
+        if self.reason == "agnos":
+            self.start_wifi()
+        else:
+            self.submit("Checking saved installation", self.recovery.saved_install, self.open_saved,
+                        "Could not verify the saved installation. Use USB recovery if this persists.", retry=self.begin)
+
+    def open_saved(self, result):
+        if result is None:
+            self.start_wifi()
+        else:
+            self.offline = True
+            self.review(result)
+
+    def start_wifi(self):
+        def start():
+            self.recovery.start()
+            return self.recovery.wifi.scan()
+
+        self.submit("Starting Wi-Fi", start, self.show_networks, "Wi-Fi could not start.")
 
     def scan(self):
         self.submit("Scanning for Wi-Fi", self.recovery.wifi.scan, self.show_networks,
@@ -204,7 +228,8 @@ class Screen:
         plan = self.plan
         cancellation = self.cancellation = Cancellation()
         self.submit("Preparing installation", lambda: self.recovery.install(plan, self.report, cancellation),
-                    self.ready_to_reboot, "Installation paused. Reopen recovery to resume or use USB recovery.")
+                    self.ready_to_reboot, "Installation paused. Try again or use USB recovery.",
+                    retry=self.begin if self.offline else None)
 
     def ready_to_reboot(self, _):
         self.stage = "reboot"
@@ -240,7 +265,9 @@ class Screen:
             import textwrap
             for index, line in enumerate(textwrap.wrap(self.error, width=25)):
                 self.title(line, 100 + 24 * index, 14, MUTED)
-            if self.error.startswith("Wi-Fi could not start"):
+            if self.retry is not None:
+                self.line_button(215, "Try again", self.retry)
+            elif self.error.startswith("Wi-Fi could not start"):
                 self.title("Use USB recovery", 190, 14, MUTED)
             else:
                 self.line_button(215, "Scan Wi-Fi", self.scan)
@@ -285,21 +312,30 @@ class Screen:
             else:
                 plan = self.plan
                 self.title(f"{plan.model}  {plan.original.upper()} to {plan.target.upper()}", 184, 14)
-                self.title("Software, accounts and", 218, 13, MUTED)
-                self.title("recordings will be erased.", 242, 13, MUTED)
-                if plan.reformat:
-                    self.title("Userdata will be reformatted.", 266, 13, MUTED)
+                if self.offline:
+                    self.title("Resume the saved installation", 218, 13, MUTED)
+                    self.title("Saved Wi-Fi profile retained", 326, 13)
+                else:
+                    self.title("Software, accounts and", 218, 13, MUTED)
+                    self.title("recordings will be erased.", 242, 13, MUTED)
+                    if plan.reformat:
+                        self.title("Userdata will be reformatted.", 266, 13, MUTED)
+                    self.title("Wi-Fi network to keep", 304, 13, MUTED)
+                    self.title(self.network.name[:22], 326, 13)
                 if plan.media:
                     self.title("Recording volume included.", 284, 13, MUTED)
-                self.title("Wi-Fi network to keep", 304, 13, MUTED)
-                self.title(self.network.name[:22], 326, 13)
                 x, y = 16 * self.scale, 344 * self.scale
                 self.track = (x, y, self.width - x, y + 42 * self.scale)
                 self.display.rect(x, y, self.width - 2 * x, 42 * self.scale, PRIMARY)
                 handle = x if self.slider.position is None else min(self.slider.position, self.width - x - 20 * self.scale)
                 self.display.rect(handle, y, 20 * self.scale, 42 * self.scale, CARD)
-                self.title("Slide to reformat" if plan.reformat else "Slide to erase and install", 412, 14)
-            self.line_button(454, "Choose another release", lambda: self.joined(None))
+                label = "Slide to reformat" if plan.reformat else "Slide to erase and install"
+                self.title("Slide to resume" if self.offline else label, 412, 14)
+            if self.offline:
+                if self.plan is None:
+                    self.line_button(454, "Check again", self.begin)
+            else:
+                self.line_button(454, "Choose another release", lambda: self.joined(None))
         elif self.stage == "reboot":
             self.title("Installation staged", 94, 16)
             self.title("StarPilot will check its first boot.", 124, 12, MUTED)
@@ -325,11 +361,7 @@ class Screen:
         self.keys = (self.keys + 1) % len(KEY_ROWS)
 
     def run(self):
-        def start():
-            self.recovery.start()
-            return self.recovery.wifi.scan()
-
-        self.submit("Starting Wi-Fi", start, self.show_networks, "Wi-Fi could not start.")
+        self.begin()
         try:
             while self.running:
                 self.poll_job()

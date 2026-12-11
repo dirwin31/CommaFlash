@@ -4,20 +4,22 @@ import configparser
 import io
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from ground_control import slots, userdata
+from ground_control import slots, userdata, wifi
 from ground_control.install import (
-    InstallFiles, NativePlatform, discard_uncommitted_stage, private_stage, staging_lock, trusted_file, verify_admission,
+    InstallFiles, NativePlatform, blkid, discard_uncommitted_stage, private_stage, staging_lock, trusted_file,
+    verify_admission,
 )
 from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
-from ground_control.transaction import Transaction
+from ground_control.transaction import Phase, Transaction
 from ground_control.trial import verify_trial_support
-from ground_control.recovery.provision import PinnedRelease, RecoveryPreparation
+from ground_control.recovery.provision import Phase as PreparationPhase, PinnedRelease, RecoveryPreparation
 from ground_control.recovery.storage import (
     RecoveryStorage, mount_recordings, recording_identity, recoverable_cache, verify_recording_mount,
 )
@@ -106,6 +108,49 @@ class RecoveryInstaller:
         with recoverable_cache(readonly=True) as cache:
             return self.inspect(pinned, cache)
 
+    def saved_install(self, key):
+        """Find a pinned, fully staged installation without connecting to Wi-Fi."""
+        with recoverable_cache(readonly=True) as cache:
+            pinned = cached_release(cache, key, self.model)
+            if pinned is None:
+                return None
+            try:
+                if not self.can_resume_offline(pinned, cache):
+                    return None
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                return pinned, None, str(error)
+        try:
+            return pinned, self.review(pinned), ""
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return pinned, None, str(error)
+
+    def can_resume_offline(self, pinned, cache):
+        storage = RecoveryStorage(self.model, verify_admission, cache)
+        preparation = RecoveryPreparation(cache, storage, None)
+        plan = preparation.load() if os.path.lexists(preparation.path) else None
+        if plan is not None and plan.phase != PreparationPhase.READY:
+            return False
+        with storage.probe_userdata() as root:
+            if root is None or not os.path.lexists(root / userdata.WORKER):
+                return False
+            stage = private_stage(root, create=False)
+            transaction = Transaction(stage, pinned.release, None)
+            descriptor = pinned.release.descriptor_sha256
+            if plan is not None:
+                require((plan.release, plan.channel, plan.model, plan.partition, plan.filesystem)
+                        == (descriptor, pinned.release.channel, self.model, storage.partition_identity(),
+                            blkid(storage.partition.path, "UUID")), "Prepared recovery storage changed")
+            if os.path.lexists(transaction.path):
+                journal = transaction.load()
+                require(journal.descriptor_sha256 == descriptor and journal.model == self.model
+                        and journal.phase != Phase.DONE, "Saved installation differs from the signed release")
+            elif plan is None:
+                return False
+            require(trusted_file(stage / "pinned-release", MAX_DESCRIPTOR + 64) == pinned.signature + pinned.descriptor,
+                    "Userdata and recovery cache pin different releases")
+            trusted_file(InstallFiles(root, stage).profile, wifi.MAX_KEYFILE)
+        return True
+
     def inspect(self, pinned, cache):
         media = recording_identity()
         verify_recording_mount(media)
@@ -140,11 +185,15 @@ class RecoveryInstaller:
             storage = RecoveryStorage(self.model, verify_admission, cache)
             persisted = cached_release(cache, self.boot_root / "release.pub.pem", self.model)
             require(persisted is None or persisted.release == pinned.release, "Recovery already has a different release")
+            if profile is None:
+                require(persisted is not None and self.can_resume_offline(pinned, cache),
+                        "Connect to Wi-Fi to finish preparing the release")
             pinned.save(cache / "pinned-release")
             atomic_file(cache / "channel", lambda destination: destination.write((review.release.channel + "\n").encode()))
             atomic_file(cache / "recording-volume", lambda destination: destination.write((review.media_id + "\n").encode()))
 
             def prepare(root, release):
+                require(profile is not None, "Connect to Wi-Fi to finish preparing the release")
                 stage = private_stage(root)
                 sealed = stage / "pinned-release"
                 if os.path.lexists(sealed):

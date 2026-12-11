@@ -1,13 +1,18 @@
 import tempfile
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from ground_control.recovery.ui import Slide
+from ground_control.recovery import install as recovery_install
+from ground_control.recovery.ui import Screen, Slide
 from ground_control.recovery.install import Cancellation, InstallCancelled
 from ground_control.recovery.network import parse_scan, psk_for
-from ground_control.recovery.provision import Phase, RecoveryPreparation, PinnedRelease
+from ground_control.recovery.provision import Phase, Plan, RecoveryPreparation, PinnedRelease
 from ground_control.test_transaction import fixture_release
+from ground_control.transaction import Journal, Phase as InstallPhase, Transaction
 
 
 class FixtureStorage:
@@ -47,6 +52,67 @@ class FixtureStorage:
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_startup_offers_saved_install_before_wifi(self):
+        for saved in ((fixture_release(), "review", ""), None):
+            with self.subTest(saved=saved is not None):
+                backend = Mock()
+                backend.saved_install.return_value = saved
+                backend.wifi.scan.return_value = []
+                screen = Screen(SimpleNamespace(width=240, height=536), backend, "interrupted-install")
+                self.addCleanup(screen.executor.shutdown)
+                screen.begin()
+                screen.task.result(timeout=3)
+                screen.poll_job()
+                if saved is not None:
+                    self.assertEqual(screen.stage, "review")
+                    self.assertTrue(screen.offline)
+                    backend.start.assert_not_called()
+                    backend.wifi.scan.assert_not_called()
+                    backend.install.assert_not_called()
+                else:
+                    screen.task.result(timeout=3)
+                    screen.poll_job()
+                    self.assertEqual(screen.stage, "networks")
+                    backend.start.assert_called_once_with()
+                    backend.wifi.scan.assert_called_once_with()
+
+    def test_offline_resume_requires_committed_staging_and_the_same_signed_release(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            cache = root / "cache"
+            cache.mkdir()
+            stage = root / ".ground-control"
+            stage.mkdir()
+            release = fixture_release()
+            pinned = PinnedRelease(release, b"descriptor", b"s" * 64)
+            pinned.save(stage / "pinned-release")
+            (stage / "wifi.nmconnection").write_bytes(b"test profile")
+            model = "comma mici"
+            filesystem = "a8856110-928f-4a6c-acdd-b67f4ad155f2"
+            storage = SimpleNamespace(probe_userdata=lambda: nullcontext(root), partition_identity=lambda: "userdata-guid",
+                                      partition=SimpleNamespace(path=Path("/dev/test")))
+            installer = recovery_install.RecoveryInstaller(model)
+            prepare = RecoveryPreparation(cache, storage, None)
+            incomplete = Plan(release.descriptor_sha256, release.channel, model, "userdata-guid", filesystem, Phase.PREPARE)
+            with (
+                patch.object(recovery_install, "RecoveryStorage", return_value=storage),
+                patch.object(recovery_install, "private_stage", return_value=stage),
+                patch.object(recovery_install, "trusted_file", side_effect=lambda path, _: path.read_bytes()),
+                patch.object(recovery_install, "blkid", return_value=filesystem),
+            ):
+                self.assertFalse(installer.can_resume_offline(pinned, cache))
+                prepare.save(incomplete)
+                self.assertFalse(installer.can_resume_offline(pinned, cache))
+                prepare.save(replace(incomplete, phase=Phase.READY))
+                self.assertTrue(installer.can_resume_offline(pinned, cache))
+                prepare.path.unlink()
+                transaction = Transaction(stage, release, None)
+                transaction.save(Journal("id", release.descriptor_sha256, model, "fs", "a", "b", "boot", InstallPhase.WRITE))
+                self.assertTrue(installer.can_resume_offline(pinned, cache))
+                (stage / "pinned-release").write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "pin different releases"):
+                    installer.can_resume_offline(pinned, cache)
+
     def test_cancellation_closes_at_the_commit_boundary(self):
         aborted = Cancellation()
         aborted.cancel()
@@ -57,6 +123,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(committed.available())
         committed.cancel()
         committed.check()
+
     def test_consent_requires_a_continuous_full_slide(self):
         track = (10, 100, 230, 140)
         slider = Slide()

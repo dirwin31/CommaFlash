@@ -17,7 +17,7 @@ BUSYBOX = Path("/usr/local/bin/ground-control-busybox")
 VM_KERNEL = Path("/boot/vmlinuz-virt")
 VOLUME_SIZE = 8 * 1024**2
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
-                 "install-activation-cut": "activation",
+                 "install-activation-cut": "activation", "install-staging-cut": "staging",
                  "install-finish-cut": "finish", "install-recordings": ""}
 
 NORMAL = """#!/bin/busybox sh
@@ -123,6 +123,8 @@ SCENARIOS = (
     Scenario("install and confirm trial boot", "install trial-complete", userdata="corrupt", provision="install"),
     Scenario("install with existing userdata and a recording drive", "install trial-complete",
              explicit=True, provision="install-recordings"),
+    Scenario("resume after recovery stages a release", "install trial-complete",
+             userdata="corrupt", provision="install-staging-cut"),
     Scenario("resume an interrupted inactive-slot write", "install trial-complete",
              userdata="corrupt", provision="install-write-cut"),
     Scenario("resume after checkout promotion", "install trial-complete",
@@ -271,7 +273,7 @@ def run(scenario, kernel, ramdisk, workspace):
     if install_test:
         arguments += " ground_control.test_install=1"
         cut = INSTALL_CASES[scenario.provision]
-        if cut in ("write", "promotion", "activation"):
+        if cut in ("write", "promotion", "activation", "staging"):
             boot(command, f"{arguments} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",
                  f"install {cut}-interrupted", timeout=90)
         boot(command, arguments, directory / "install.log", "install ready-for-trial", timeout=90)

@@ -44,9 +44,10 @@ def trusted_file(path, limit):
         return source.read(limit + 1)
 
 
-def private_stage(root):
+def private_stage(root, *, create=True):
     directory = root / userdata.WORKER
-    directory.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
     status = directory.lstat()
     require(stat.S_ISDIR(status.st_mode) and status.st_uid == 0 and status.st_mode & 0o077 == 0
             and status.st_dev == root.stat().st_dev, "Unsafe Ground Control staging directory")

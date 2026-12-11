@@ -125,9 +125,15 @@ class RecoveryStorage:
         return result.returncode == 0
 
     def cannot_mount_userdata(self):
+        with self.probe_userdata() as mount:
+            return mount is None
+
+    @contextmanager
+    def probe_userdata(self):
         if self.live_mount.is_mount():
             require(self.live_mount.stat().st_dev == self.partition.device, "Unexpected userdata mount")
-            return False
+            yield self.live_mount
+            return
         target = RUNTIME / "userdata-probe"
         target.mkdir(mode=0o700, exist_ok=True)
         require(target.resolve(strict=True) == target and not target.is_mount(), "Unsafe userdata probe mount")
@@ -140,10 +146,11 @@ class RecoveryStorage:
             failure = ctypes.get_errno()
             require(failure in (errno.EINVAL, errno.EUCLEAN),
                     f"Could not inspect userdata safely: {os.strerror(failure)}")
-            return True
+            yield None
+            return
         try:
             require(target.stat().st_dev == self.partition.device, "Userdata probe mounted the wrong device")
-            return False
+            yield target
         finally:
             subprocess.run([BUSYBOX, "umount", target], check=True, timeout=15)
 
