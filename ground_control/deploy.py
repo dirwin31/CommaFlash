@@ -17,7 +17,7 @@ from http.client import IncompleteRead
 from pathlib import Path
 
 from .bench import qualification_layout, qualification_preservation, qualification_readback
-from .build_installer import MAX_INSTALLER, installer_admission, verify_installer
+from .build_installer import MAX_INSTALLER, installer_recovery_config, verify_installer
 from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_boot_signature, verify_recovery_tools
 from .release import (
     MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, Release, digest, expand_image, https, require, transfer_verified,
@@ -295,7 +295,7 @@ def verify_recovery_prerequisites(publication, *, check_tools=True):
             binary = source.read(MAX_INSTALLER + 1)
         require(len(binary) <= MAX_INSTALLER and len(binary) == asset.size
                 and hashlib.sha256(binary).hexdigest() == installer_sha256, "Factory installer differs from its signed declaration")
-        factory = installer_admission(binary)
+        factory_admission, public_key, release_url = installer_recovery_config(binary)
     with tempfile.TemporaryDirectory() as work:
         raw = Path(work, "boot.img")
         for image, model in publication.recovery_boots.items():
@@ -305,7 +305,7 @@ def verify_recovery_prerequisites(publication, *, check_tools=True):
                 expand_image(asset.path, image, raw)
                 verify_boot_signature(raw)
                 if check_tools:
-                    require(verify_recovery_tools(raw) == factory,
+                    require(verify_recovery_tools(raw, public_key, release_url) == factory_admission,
                             "Recovery and the signed factory installer have different admission providers")
             except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error, subprocess.SubprocessError) as error:
                 raise ValueError(f"{model} recovery boot image: {error}") from error

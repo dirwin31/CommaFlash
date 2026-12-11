@@ -255,12 +255,15 @@ class DeploymentTests(unittest.TestCase):
             subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
             admission = "usr/libexec/ground-control-admission"
             tools = {admission: 0o755, ABCTL_ENTRY: 0o755}
+            release_key = b"fixture public key"
+            other_release_key = b"other public key"
+            release_url = (BASE + "\n").encode()
 
-            def resume_capsule(helper):
+            def resume_capsule(helper, key):
                 buffer = io.BytesIO()
                 with zipfile.ZipFile(buffer, "w") as capsule:
                     for name in RESUME_MEMBERS:
-                        capsule.writestr(name, b"fixture")
+                        capsule.writestr(name, key if name.endswith("/release.pub.pem") else b"fixture")
                     capsule.writestr(ADMISSION_MEMBER, helper)
                 return buffer.getvalue()
 
@@ -271,7 +274,12 @@ class DeploymentTests(unittest.TestCase):
                                      ("different recovery worker provider", None, None),
                                      ("different factory worker provider", None, None),
                                      ("different factory provider", None, None), ("unbundled factory provider", None, None),
-                                     ("different provider on another model", None, None)):
+                                     ("different provider on another model", None, None),
+                                     ("different factory resume key", None, None),
+                                     ("different recovery resume key", None, None),
+                                     ("different recovery key", None, None),
+                                     ("different endpoint on another model", None, None),
+                                     ("linked recovery endpoint", None, None)):
                 with self.subTest(case=case), patch.object(boot_image, "AGNOS_BOOT_PUBLIC_KEY", public):
                     entries = tools.copy()
                     if path is not None:
@@ -288,9 +296,16 @@ class DeploymentTests(unittest.TestCase):
                     for name, perms in entries.items():
                         cpio.entry(name, stat.S_IFREG | perms, 4)
                         content.write(tool_data[name])
-                    recovery_worker = resume_capsule(b"fake" if case == "different recovery worker provider" else boot_helper)
-                    cpio.entry("recovery/resume.pyz", stat.S_IFREG | 0o644, len(recovery_worker))
-                    content.write(recovery_worker.ljust(align(len(recovery_worker), 4), b"\0"))
+                    recovery_key = other_release_key if case == "different recovery key" else release_key
+                    worker_key = other_release_key if case == "different recovery resume key" else recovery_key
+                    recovery_worker = resume_capsule(b"fake" if case == "different recovery worker provider" else boot_helper,
+                                                     worker_key)
+                    endpoint = b"https://mirror.example.org/ground-control\n" if case == "different endpoint on another model" else release_url
+                    for name, data in (("resume.pyz", recovery_worker), ("release.pub.pem", recovery_key),
+                                       ("release-url", endpoint)):
+                        mode_type = stat.S_IFLNK if name == "release-url" and case == "linked recovery endpoint" else stat.S_IFREG
+                        cpio.entry(f"recovery/{name}", mode_type | 0o644, len(data))
+                        content.write(data.ljust(align(len(data), 4), b"\0"))
                     cpio.entry("TRAILER!!!")
                     ramdisk = gzip.compress(content.getvalue())
                     page = 4096
@@ -316,14 +331,17 @@ class DeploymentTests(unittest.TestCase):
                     with zipfile.ZipFile(factory_path, "w") as factory:
                         if case != "unbundled factory provider":
                             factory.writestr("ground_control/assets/admission", factory_helper)
+                        factory.writestr("ground_control/assets/release.pub.pem", release_key)
+                        factory.writestr("ground_control/assets/release-url", release_url)
                         worker_helper = b"fake" if case == "different factory worker provider" else factory_helper
-                        factory.writestr("ground_control/assets/resume.pyz", resume_capsule(worker_helper))
+                        worker_key = other_release_key if case == "different factory resume key" else release_key
+                        factory.writestr("ground_control/assets/resume.pyz", resume_capsule(worker_helper, worker_key))
                     factory = deploy.File.from_path(factory_path)
                     assets = {
                         f"gc-file-{asset.sha256}": (asset,), f"gc-file-{factory.sha256}": (factory,),
                     }
                     boots = {image: "comma mici"}
-                    if case == "different provider on another model":
+                    if case in ("different provider on another model", "different endpoint on another model"):
                         assets[f"gc-file-{first_asset.sha256}"] = (first_asset,)
                         boots = {first_image: "comma tici", **boots}
                     bundle = deploy.Publication("a" * 40, "b" * 64, assets,
@@ -346,6 +364,11 @@ class DeploymentTests(unittest.TestCase):
                         "different factory provider": "Recovery and the signed factory installer have different admission providers",
                         "unbundled factory provider": "Factory installer needs exactly one bundled admission",
                         "different provider on another model": "comma mici recovery boot image: Recovery and the signed factory installer",
+                        "different factory resume key": "Factory installer and its resume worker have different release public keys",
+                        "different recovery resume key": "Recovery and its resume worker have different release public keys",
+                        "different recovery key": "Recovery and the signed factory installer have different release public keys",
+                        "different endpoint on another model": "comma mici recovery boot image: .* different release endpoints",
+                        "linked recovery endpoint": "Recovery ramdisk needs a root-owned /recovery/release-url",
                     }
                     with self.assertRaisesRegex(ValueError, errors[case]):
                         deploy.verify_recovery_prerequisites(bundle)

@@ -10,9 +10,9 @@ import zipfile
 from pathlib import Path
 
 from .build_bootstrap import build as build_elf
-from .build_resume import MODULES, build as build_resume
+from .build_resume import MODULES, bundled_file, verify_resume_public_key, build as build_resume
 from .install import MAX_RESUME_CAPSULE, RESUME_CAPSULE, capsule_admission
-from .release import CHUNK, atomic_file, https, require
+from .release import CHUNK, MAX_DESCRIPTOR, atomic_file, https, require
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = "ground_control/assets"
@@ -33,25 +33,19 @@ def verify_installer(binary, public_key, release_base):
         raise ValueError("Factory installer is missing its bundled release configuration") from error
 
 
-def installer_admission(binary):
-    """Verify that the signed installer and its resume worker carry the same provider."""
+def installer_recovery_config(binary):
+    """Read the signed installer configuration used by recovery and first-boot verification."""
     try:
         with zipfile.ZipFile(io.BytesIO(binary)) as archive:
-            names = archive.namelist()
-            payload = []
-            for name in ("admission", RESUME_CAPSULE):
-                member = f"{ASSETS}/{name}"
-                require(names.count(member) == 1, f"Factory installer needs exactly one bundled {name}")
-                info = archive.getinfo(member)
-                require(0 < info.file_size <= MAX_RESUME_CAPSULE
-                        and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                        and not info.flag_bits & 1, f"Invalid factory installer {name}")
-                payload.append(archive.read(info))
+            helper = bundled_file(archive, f"{ASSETS}/admission", MAX_RESUME_CAPSULE, "Factory installer")
+            resume = bundled_file(archive, f"{ASSETS}/{RESUME_CAPSULE}", MAX_RESUME_CAPSULE, "Factory installer")
+            key = bundled_file(archive, f"{ASSETS}/release.pub.pem", MAX_DESCRIPTOR, "Factory installer")
+            url = bundled_file(archive, f"{ASSETS}/release-url", MAX_DESCRIPTOR, "Factory installer")
     except zipfile.BadZipFile as error:
         raise ValueError("Invalid factory installer archive") from error
-    helper, resume = payload
     require(capsule_admission(resume) == helper, "Factory installer and its resume worker have different admission providers")
-    return helper
+    verify_resume_public_key(resume, key, "Factory installer")
+    return helper, key, url
 
 
 def build(output, public_key, release_base, admission=None):

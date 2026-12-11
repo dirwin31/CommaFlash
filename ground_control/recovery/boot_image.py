@@ -11,8 +11,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ground_control.build_resume import verify_resume_public_key
 from ground_control.install import ADMISSION, MAX_RESUME_CAPSULE, RESUME_CAPSULE, capsule_admission
-from ground_control.release import CHUNK, atomic_file, require
+from ground_control.release import CHUNK, MAX_DESCRIPTOR, atomic_file, require
 
 HEADER = struct.Struct("<8s10I")
 ID_OFFSET = 576
@@ -118,7 +119,7 @@ def verify_boot_signature(boot, *, recovery=True):
     require(result.returncode == 0, "AGNOS boot signature verification failed")
 
 
-def verify_recovery_tools(boot):
+def verify_recovery_tools(boot, public_key, release_url):
     """Inspect the canonical initramfs without installing or executing its files."""
     with boot.open("rb") as source:
         start, ramdisk, _ = boot_layout(source, recovery=True)
@@ -128,7 +129,9 @@ def verify_recovery_tools(boot):
     admission = str(ADMISSION).removeprefix("/").encode()
     slot_tool = ABCTL_ENTRY.encode()
     resume = f"recovery/{RESUME_CAPSULE}".encode()
-    limits = {admission: MAX_RESUME_CAPSULE, slot_tool: MAX_ABCTL_BYTES, resume: MAX_RESUME_CAPSULE}
+    key, url = b"recovery/release.pub.pem", b"recovery/release-url"
+    limits = {admission: MAX_RESUME_CAPSULE, slot_tool: MAX_ABCTL_BYTES, resume: MAX_RESUME_CAPSULE,
+              key: MAX_DESCRIPTOR, url: MAX_DESCRIPTOR}
     parents = (b"usr", b"usr/libexec", b"usr/sbin", b"recovery")
     members = {}
     bodies = {}
@@ -166,11 +169,15 @@ def verify_recovery_tools(boot):
         require(stat.S_ISDIR(mode) and uid == 0 and mode & 0o100 and not mode & 0o022,
                 f"Unsafe recovery tool directory /{name.decode()}")
     verify_slot_tool(bodies[slot_tool])
-    mode, uid, links, size = members.get(resume, (0, -1, 0, 0))
-    require(stat.S_ISREG(mode) and uid == 0 and links == 1 and 0 < size <= limits[resume]
-            and mode & 0o400 and not mode & 0o022, "Recovery ramdisk needs a root-owned resume capsule")
+    for name in (resume, key, url):
+        mode, uid, links, size = members.get(name, (0, -1, 0, 0))
+        require(stat.S_ISREG(mode) and uid == 0 and links == 1 and 0 < size <= limits[name]
+                and mode & 0o400 and not mode & 0o022, f"Recovery ramdisk needs a root-owned /{name.decode()}")
+    require(bodies[key] == public_key, "Recovery and the signed factory installer have different release public keys")
+    require(bodies[url] == release_url, "Recovery and the signed factory installer have different release endpoints")
     helper = bodies[admission]
     require(capsule_admission(bodies[resume]) == helper, "Recovery and its resume worker have different admission providers")
+    verify_resume_public_key(bodies[resume], public_key, "Recovery")
     return helper
 
 
