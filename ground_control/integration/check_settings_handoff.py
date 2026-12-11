@@ -8,6 +8,7 @@ Run from the repository root after building ground-control-builder:
 """
 
 import argparse
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,16 @@ LAB = Path("/var/lib/gc-lab")
 CHECKOUT = Path("/data/openpilot")
 INSTALLER = CHECKOUT / "openpilot/starpilot/ground-control-installer"
 UNIT = "ground-control-installer.service"
+STOCK_BOOT = """test -f /AGNOS
+mkdir -p /var/log/journal
+# The container has no Qualcomm devices. Use its own ephemeral mounts and leave board startup stopped.
+: > /etc/fstab
+for unit in boot.service systemd-remount-fs.service systemd-udev-trigger.service systemd-udevd.service \
+            systemd-udevd-control.socket systemd-udevd-kernel.socket; do
+  ln -sf /dev/null "/etc/systemd/system/$unit"
+done
+exec /lib/systemd/systemd --unit=basic.target
+"""
 
 # Verbatim from agnos-builder 5b193a45b93a1587517b08ade4a3e915121ed3e0, userspace/root/usr/lib/systemd/system.
 COMMA_SERVICE = """[Unit]
@@ -84,7 +95,7 @@ STARPILOT_SH = f"""#!/bin/bash
 while true; do
   if [ -f /tmp/gc-launch ]; then
     rm -f /tmp/gc-launch
-    PYTHONPATH={CHECKOUT} python3 -c 'from openpilot.starpilot.ground_control import launch; launch()'
+    PYTHONPATH={CHECKOUT} python3 -c 'from openpilot.starpilot.ground_control import launch; launch()' >> {LAB}/ui.log 2>&1
   fi
   sleep 0.1
 done
@@ -152,22 +163,26 @@ def put(path, text, mode=0o644):
     path.chmod(mode)
 
 
-def guest_setup(channel):
-    """Build the fake AGNOS userspace inside the container."""
+def guest_setup(channel, stock_installer=None):
+    """Replace the programs that need a board and configure the installer fixture."""
     run = subprocess.run
-    run(["useradd", "-m", "comma"], check=True)
-    put("/etc/sudoers.d/comma", "comma ALL=(ALL) NOPASSWD: ALL\n", 0o440)
+    if stock_installer is None:
+        run(["useradd", "-m", "comma"], check=True)
+        put("/etc/sudoers.d/comma", "comma ALL=(ALL) NOPASSWD: ALL\n", 0o440)
+        put("/AGNOS", "")
+        Path("/usr/local/venv/bin").mkdir(parents=True)
+        Path("/usr/local/venv/bin/python").symlink_to("/usr/bin/python3")
+        Path("/usr/local/venv/bin/python3").symlink_to("/usr/bin/python3")
+        put("/etc/systemd/system/comma.service", COMMA_SERVICE)
+        put("/etc/systemd/system/magic.service", MAGIC_SERVICE)
     LAB.mkdir(parents=True)
     put(LAB / "events", "", 0o666)
     put(LAB / "mode", "exit0\n")
-    put("/AGNOS", "")
+    put(LAB / "ui.log", "", 0o666)
     put("/usr/comma/run_in_app_group.sh", '#!/bin/bash\nexec "$@"\n', 0o755)
     put("/usr/comma/comma.sh", COMMA_SH, 0o755)
     put("/usr/comma/starpilot.sh", STARPILOT_SH, 0o755)
     put("/usr/comma/magic.py", MAGIC_PY)
-    Path("/usr/local/venv/bin").mkdir(parents=True)
-    Path("/usr/local/venv/bin/python").symlink_to("/usr/bin/python3")
-    Path("/usr/local/venv/bin/python3").symlink_to("/usr/bin/python3")
 
     package = CHECKOUT / "openpilot"
     for directory in ("selfdrive/ui", "starpilot"):
@@ -184,24 +199,26 @@ def guest_setup(channel):
     put(INSTALLER, STUB_INSTALLER, 0o755)
     run(["chown", "-R", "comma:comma", "/data"], check=True)
 
-    with tempfile.TemporaryDirectory() as work:
-        private, public = Path(work, "private.pem"), Path(work, "public.pem")
-        run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], check=True)
-        run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
-        run([sys.executable, "-B", "-m", "ground_control.build_installer", LAB / "real-installer", "--public-key", public,
-             "--release-base", "https://example.org/ground-control"], cwd=REPOSITORY, check=True)
-
-    put("/etc/systemd/system/comma.service", COMMA_SERVICE)
-    put("/etc/systemd/system/magic.service", MAGIC_SERVICE)
+    if stock_installer is None:
+        with tempfile.TemporaryDirectory() as work:
+            private, public = Path(work, "private.pem"), Path(work, "public.pem")
+            run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], check=True)
+            run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
+            run([sys.executable, "-B", "-m", "ground_control.build_installer", LAB / "real-installer", "--public-key", public,
+                 "--release-base", "https://example.org/ground-control"], cwd=REPOSITORY, check=True)
+    else:
+        shutil.copyfile(stock_installer, LAB / "real-installer")
+        (LAB / "real-installer").chmod(0o755)
     run(["systemctl", "daemon-reload"], check=True)
     run(["systemctl", "start", "magic.service", "comma.service"], check=True)
 
 
 class Lab:
-    def __init__(self, image, channel):
+    def __init__(self, image, channel, stock_installer=None):
         self.name = f"gc-settings-{uuid.uuid4().hex[:10]}"
         self.channel = channel
         self.image = image
+        self.stock_installer = stock_installer
 
     def docker(self, *arguments, check=True, timeout=120):
         return subprocess.run(["docker", *arguments], check=check, timeout=timeout, text=True, capture_output=True)
@@ -210,15 +227,28 @@ class Lab:
         return self.docker("exec", "-u", user, self.name, "bash", "-c", command, check=check).stdout.strip()
 
     def __enter__(self):
+        mounts = ["--tmpfs", "/run", "--tmpfs", "/run/lock", "-v", f"{REPOSITORY}:/workspace:ro"]
+        command = ["/lib/systemd/systemd"]
+        guest = []
+        if self.stock_installer is not None:
+            mounts += ["--tmpfs", "/data:exec", "--tmpfs", "/cache", "--tmpfs", "/tmp:exec,mode=1777",
+                       "-v", f"{self.stock_installer}:/lab-installer:ro"]
+            command = ["/bin/sh", "-ec", STOCK_BOOT]
+            guest = ["--stock-installer", "/lab-installer"]
         self.docker("run", "-d", "--name", self.name, "--privileged", "--cgroupns=private", "--network", "none",
-                    "--tmpfs", "/run", "--tmpfs", "/run/lock", "-v", f"{REPOSITORY}:/workspace:ro",
-                    self.image, "/lib/systemd/systemd")
+                    *mounts, self.image, *command)
         try:
-            self.wait("systemd startup", lambda: self.shell("systemctl is-system-running", check=False)
-                      in ("running", "degraded"))
-            self.docker("exec", self.name, "python3", "-B",
-                        "/workspace/ground_control/integration/check_settings_handoff.py", "--guest", self.channel,
-                        timeout=300)
+            if self.stock_installer is None:
+                self.wait("systemd startup", lambda: self.shell("systemctl is-system-running", check=False)
+                          in ("running", "degraded"))
+            else:
+                self.wait("systemd startup", lambda: self.active("basic.target") == "active")
+            setup = self.docker("exec", self.name, "python3", "-B",
+                                "/workspace/ground_control/integration/check_settings_handoff.py", "--guest", self.channel,
+                                *guest, check=False, timeout=300)
+            if setup.returncode != 0:
+                logs = self.shell("journalctl -b -u comma.service -u magic.service --no-pager", check=False)
+                raise AssertionError(f"Could not initialize the Settings lab\n{setup.stdout}{setup.stderr}\n{logs}")
             self.wait("StarPilot start", lambda: self.events().count("comma-start") == 1)
         except BaseException:
             self.__exit__(None, None, None)
@@ -234,7 +264,7 @@ class Lab:
             if condition():
                 return
             time.sleep(0.2)
-        logs = self.docker("logs", "--tail", "60", self.name, check=False).stdout
+        logs = self.shell(f"cat {LAB}/ui.log; journalctl -b -n 30 --no-pager", check=False)
         raise AssertionError(f"Timed out waiting for {label}\n{logs}")
 
     def events(self):
@@ -269,8 +299,8 @@ def handoff_line(lab, mode):
     require(line == expected, f"Unexpected handoff state\n  got      {line}\n  expected {expected}")
 
 
-def check_exits(image, channel):
-    with Lab(image, channel) as lab:
+def check_exits(image, channel, stock_installer):
+    with Lab(image, channel, stock_installer) as lab:
         magic = lab.property("magic.service", "MainPID")
         require(magic != "0", "magic.service did not start")
         # Keep every case in the start-limit window without depending on lab speed.
@@ -314,8 +344,8 @@ def check_exits(image, channel):
         print(f"PASS {channel}: the built installer ELF runs in the unit and its startup failure restores StarPilot")
 
 
-def check_reboot(image, channel, mode):
-    with Lab(image, channel) as lab:
+def check_reboot(image, channel, mode, stock_installer):
+    with Lab(image, channel, stock_installer) as lab:
         lab.launch(mode)
         code = lab.docker("wait", lab.name, timeout=60).stdout.strip()
         with tempfile.TemporaryDirectory() as work:
@@ -337,15 +367,17 @@ def check_reboot(image, channel, mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--image", default="ground-control-settings-test")
+    parser.add_argument("--stock-installer", type=Path, help="use an imported stock AGNOS image and this built ELF")
     parser.add_argument("--guest", choices=PATCHES, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.guest:
-        guest_setup(args.guest)
+        guest_setup(args.guest, args.stock_installer)
         return
+    stock_installer = args.stock_installer.resolve(strict=True) if args.stock_installer else None
     for channel in PATCHES:
-        check_exits(args.image, channel)
+        check_exits(args.image, channel, stock_installer)
         for mode in ("reboot", "reboot-failure"):
-            check_reboot(args.image, channel, mode)
+            check_reboot(args.image, channel, mode, stock_installer)
 
 
 if __name__ == "__main__":
