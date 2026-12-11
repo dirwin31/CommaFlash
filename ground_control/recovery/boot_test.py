@@ -94,6 +94,8 @@ class Scenario:
     explicit: bool = False
     provision: str = ""
     taps: str = ""
+    model: str = "mici"
+    channel: str = "stable"
 
 
 SCENARIOS = (
@@ -123,6 +125,10 @@ SCENARIOS = (
     Scenario("provision after completing an image download", "recovery provision-cache-resumed",
              userdata="corrupt", provision="cache"),
     Scenario("install and confirm trial boot", "install trial-complete", userdata="corrupt", provision="install"),
+    Scenario("install Stable on comma 3X", "install trial-complete", userdata="corrupt", provision="install",
+             model="tizi"),
+    Scenario("resume Testing on comma 3 after an inactive-slot write cut", "install trial-complete",
+             slot="b", userdata="corrupt", provision="install-write-cut", model="tici", channel="testing"),
     Scenario("install with existing userdata and a recording drive", "install trial-complete",
              explicit=True, provision="install-recordings"),
     Scenario("resume after recovery stages a release", "install trial-complete",
@@ -260,7 +266,8 @@ def run(scenario, kernel, ramdisk, workspace):
     common = "console=ttyAMA0 rdinit=/lab-init quiet panic=1"
     install_test = scenario.provision in INSTALL_CASES
     if install_test:
-        common += f" ground_control.test_install=1 ground_control.test_original_slot={scenario.slot}"
+        common += (f" ground_control.test_install=1 ground_control.test_original_slot={scenario.slot}"
+                   f" ground_control.test_model={scenario.model} ground_control.test_channel={scenario.channel}")
     recordings_test = scenario.provision == "install-recordings"
     if recordings_test:
         common += " ground_control.test_recordings=1"
@@ -343,7 +350,11 @@ def main():
         parser.error("--runtime-bundle and --release-bundle are required together")
     https_fixture = args.release_bundle / "https-fixture" if args.release_bundle else None
     has_https = https_fixture is not None and https_fixture.is_dir()
-    has_install = has_https and (args.release_bundle / "install-release.json").is_file()
+    install_metadata = tuple(f"install-{channel}.{suffix}" for channel in ("stable", "testing")
+                             for suffix in ("json", "sig"))
+    has_install = has_https and any((args.release_bundle / name).exists() for name in install_metadata)
+    if has_install and not all((args.release_bundle / name).is_file() for name in install_metadata):
+        parser.error("The install fixture needs signed Stable and Testing manifests")
     available = {"": True, "format": args.runtime_bundle is not None, "download": has_https,
                  "kill": has_https, "checkout": has_https, "archive": has_https, "cache": has_https,
                  **dict.fromkeys(INSTALL_CASES, has_install)}
@@ -368,7 +379,7 @@ def main():
                 shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
         if has_install:
             shutil.copyfile(Path(__file__).with_name("boot_test_install.py"), payload / "test_install.py")
-            for name in ("install-release.json", "install-release.sig"):
+            for name in install_metadata:
                 shutil.copyfile(args.release_bundle / name, payload / f"fixture-{name}")
         if available["download"]:
             shutil.copytree(https_fixture, payload / "https-fixture")

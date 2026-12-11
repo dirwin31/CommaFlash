@@ -23,7 +23,7 @@ from ground_control.trial import verify_trial_support
 
 from test_provision import serve_assets
 
-MODEL = "comma mici"
+FIXTURE_FAMILIES = {"comma tici": "c3", "comma tizi": "main", "comma mici": "main"}
 ROOT = Path("/recovery")
 DATA = Path("/data")
 SLOT_LABELS = tuple(f"{image}_{slot}" for slot in ("a", "b") for image in PARTITIONS if image != "system")
@@ -52,6 +52,19 @@ def fixture_slots():
 
 def fixture_slot():
     return fixture_slots()[0]
+
+
+def fixture_option(name, choices):
+    fixture_slots()
+    prefix = f"ground_control.test_{name}="
+    args = [arg.removeprefix(prefix) for arg in Path("/proc/cmdline").read_text().split() if arg.startswith(prefix)]
+    if len(args) != 1 or args[0] not in choices:
+        raise RuntimeError(f"Invalid {name} for the QEMU install fixture")
+    return args[0]
+
+
+def fixture_channel():
+    return fixture_option("channel", ("stable", "testing"))
 
 
 def fixture_interlock():
@@ -107,7 +120,9 @@ def configure_platform(cache):
     slots.selected_slot = controller.selected
     slots.read_flags = controller.read_flags
     slots.abctl = controller.abctl
-    install.hardware_model = lambda: MODEL
+    model = fixture_option("model", ("tici", "tizi", "mici"))
+    partitions.MODEL_PATH = Path("/run/ground-control-fixture-model")
+    partitions.MODEL_PATH.write_bytes(f"comma {model}\0".encode())
 
     def fixture_admission(provider=None, *, operation=None):
         fixture_interlock()
@@ -150,14 +165,21 @@ def verify_written(images, *, system_mounted=False):
 
 
 def fixture_release():
-    return PinnedRelease.verify((ROOT / "fixture-install-release.json").read_bytes(),
-                                (ROOT / "fixture-install-release.sig").read_bytes(), ROOT / "release.pub.pem",
-                                "stable", MODEL)
+    channel = fixture_channel()
+    model = partitions.hardware_model()
+    pinned = PinnedRelease.verify((ROOT / f"fixture-install-{channel}.json").read_bytes(),
+                                  (ROOT / f"fixture-install-{channel}.sig").read_bytes(), ROOT / "release.pub.pem",
+                                  channel, model)
+    chosen_abl = next(image for image in pinned.release.images if image.name == "abl")
+    expected = hashlib.sha256(f"{channel}/{FIXTURE_FAMILIES[model]}/abl".encode()).hexdigest()
+    if pinned.release.model != model or chosen_abl.raw_sha256 != expected:
+        raise RuntimeError("Recovery selected firmware for the wrong fixture channel or model")
+    return pinned
 
 
 def reviewed_install(pinned, *, reformat=True, media_id=""):
     _, original, inactive = fixture_slots()
-    worker = RecoveryInstaller(MODEL)
+    worker = RecoveryInstaller(partitions.hardware_model())
     review = worker.review(pinned)
     if (review.reformat, review.original, review.target, review.media_id) != (reformat, original, inactive, media_id):
         raise RuntimeError("The review did not match the fixture's userdata, target slot and recording volume")
@@ -171,8 +193,13 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     verify_written(pinned.release.images)
     stage = private_stage(DATA)
     journal = Transaction(stage, pinned.release, None).load()
-    if (journal.phase, journal.original, journal.target) != (Phase.TRIAL, original, inactive):
-        raise RuntimeError("Recovery did not save its trial boundary")
+    if (journal.phase, journal.original, journal.target, journal.model) != (
+        Phase.TRIAL, original, inactive, pinned.release.model,
+    ):
+        raise RuntimeError("Recovery did not save its trial boundary and model")
+    channel = f"{pinned.release.channel}\n".encode()
+    if trusted_file(stage / "channel", 16) != channel:
+        raise RuntimeError("Recovery did not preserve the selected channel for the trial")
     connections = DATA / "etc/NetworkManager/system-connections"
     if ([path.name for path in connections.iterdir()] != ["ground-control.nmconnection"]
             or (connections / "ground-control.nmconnection").read_bytes() != profile):
@@ -180,8 +207,9 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     if (DATA / "media/old-recording").exists() or (DATA / ".ssh/authorized_keys").exists():
         raise RuntimeError("Seeded old userdata survived recovery")
     with recoverable_cache() as cache:
-        if (cache / "pending").read_bytes() != f"trial-{inactive}\n".encode() or controller.selected() != inactive:
-            raise RuntimeError("Recovery did not schedule the verified slot")
+        if ((cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
+                or trusted_file(cache / "channel", 16) != channel or controller.selected() != inactive):
+            raise RuntimeError("Recovery did not preserve the selected channel and verified slot")
         atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
     print("GROUND-CONTROL-BOOT install ready-for-trial", flush=True)
 
@@ -364,7 +392,7 @@ def resume_interrupted_install():
         raise RuntimeError("The original slot must resume an interrupted write")
     controller = configure_platform(RUNTIME / "cache")
     with recoverable_cache(readonly=True) as cache:
-        pinned = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", "stable", MODEL)
+        pinned = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", fixture_channel(), partitions.hardware_model())
         before = json.loads((cache / "fixture-protected").read_bytes())
     if pinned != fixture_release() or protected_digests() != before:
         raise RuntimeError("The original partitions or signed release changed before recovery")
@@ -372,7 +400,7 @@ def resume_interrupted_install():
     def unexpected_network(*_):
         raise RuntimeError("The staged install attempted network access")
 
-    recovery = recovery_service.Recovery(MODEL)
+    recovery = recovery_service.Recovery(partitions.hardware_model())
     recovery_service.fetch_release = unexpected_network
     recovery_service.set_clock = unexpected_network
     recovery.wifi.start = unexpected_network
@@ -384,7 +412,7 @@ def resume_interrupted_install():
 
     # Read the saved profile after mounting the proven formatted filesystem.
     with recoverable_cache(readonly=True) as cache:
-        storage = recovery_install.RecoveryStorage(MODEL, fixture_interlock, cache)
+        storage = recovery_install.RecoveryStorage(partitions.hardware_model(), fixture_interlock, cache)
         plan = recovery_install.RecoveryPreparation(cache, storage, None).load()
     stage = private_stage(storage.mount(plan.filesystem))
     transaction = Transaction(stage, pinned.release, None)
@@ -435,11 +463,11 @@ def verify_failed_trial():
         atomic_file(controller.path, lambda destination: destination.write(json.dumps(state).encode()))
 
     pinned = fixture_release()
-    storage = recovery_install.RecoveryStorage(MODEL, fixture_interlock, None)
+    storage = recovery_install.RecoveryStorage(partitions.hardware_model(), fixture_interlock, None)
     with storage.probe_userdata() as root:
         journal_path = Transaction(private_stage(root, create=False), pinned.release, None).path
         journal = journal_path.read_bytes()
-    saved = recovery_service.Recovery(MODEL).saved_install()
+    saved = recovery_service.Recovery(partitions.hardware_model()).saved_install()
     if saved != (pinned.release, None, "The trial slot is no longer selected. Use USB recovery."):
         raise RuntimeError("The recovery review did not report the failed trial")
     with storage.probe_userdata() as root:
@@ -463,7 +491,7 @@ def finish_trial(*, cut="", restarted=False):
     controller = configure_platform(Path("/cache"))
     cache = Path("/cache/ground-control")
     before = json.loads((cache / "fixture-protected").read_bytes())
-    pinned = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", "stable", MODEL)
+    pinned = PinnedRelease.read(cache / "pinned-release", ROOT / "release.pub.pem", fixture_channel(), partitions.hardware_model())
     stage = private_stage(DATA)
     if trusted_file(stage / "pinned-release", MAX_DESCRIPTOR + 64) != pinned.signature + pinned.descriptor:
         raise RuntimeError("The staged install and cache disagree")

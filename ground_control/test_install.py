@@ -94,8 +94,18 @@ esac
                 files.verify_resume_admission(restored)
             self.assertFalse(restored.exists())
 
+    def test_recovery_rejects_another_model_before_opening_writable_storage(self):
+        pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1, model="comma tici"))
+        worker = recovery_install.RecoveryInstaller("comma mici")
+        with patch.object(recovery_install, "recoverable_cache") as cache:
+            with self.assertRaisesRegex(ValueError, "different comma model"):
+                worker.review(pinned)
+            with self.assertRaisesRegex(ValueError, "different comma model"):
+                worker.run(pinned, None, None, None, Cancellation())
+            cache.assert_not_called()
+
     def test_recovery_requires_trial_protocol_before_opening_writable_storage(self):
-        pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1))
+        pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1, model="comma mici"))
         worker = recovery_install.RecoveryInstaller("comma mici")
         with tempfile.TemporaryDirectory() as work:
             provider = Path(work, "legacy-admission")
@@ -108,7 +118,7 @@ esac
                 cache.assert_not_called()
 
     def test_recovery_rejects_a_mismatched_resume_helper_before_opening_writable_storage(self):
-        pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1))
+        pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1, model="comma mici"))
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             fixture_capsule(root / "resume.pyz", b"different helper")
@@ -303,7 +313,7 @@ esac
                 (stage / name).write_bytes(name.encode())
                 (Path(work) / f"a-{name}").write_bytes(b"active OS")
                 (Path(work) / f"b-{name}").write_bytes(b"old")
-            release = Release("b" * 64, "stable", revision, "20.8.3", None, 0, 0, images, True, 1)
+            release = Release("b" * 64, "stable", revision, "20.8.3", None, 0, 0, images, True, 1, model="comma mici")
             (root / "old-recording").write_text("erase")
             fixture_capsule(stage / "resume.pyz")
             (stage / "wifi.nmconnection").write_bytes(b"profile fixture")

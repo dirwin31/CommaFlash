@@ -106,6 +106,7 @@ class MountedInstaller:
 
     def install(self, review, progress, cancellation):
         require(self.pinned is not None and self.profile is not None, "Select a release and connect Wi-Fi first")
+        require(self.pinned.release.model == hardware_model(), "Release is selected for a different comma model")
         root = userdata.DATA
         require(wifi.active_profile() == self.profile, "The active Wi-Fi profile changed")
         userdata.mounts_at_userdata()

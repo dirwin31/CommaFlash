@@ -100,6 +100,7 @@ class RecoveryPreparation:
         """Start with matching erase consent or resume the exact pinned release."""
         release = pinned.release
         descriptor, model = release.descriptor_sha256, self.storage.model()
+        require(release.model == model, "Release is selected for a different comma model")
         partition = self.storage.partition_identity()
         require(model in MODELS and bool(partition), "Unknown recovery hardware or partition")
         fd = os.open(self.directory / "recovery.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)

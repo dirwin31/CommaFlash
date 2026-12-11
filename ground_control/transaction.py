@@ -116,12 +116,13 @@ class Transaction:
         fd = os.open(self.directory / "transaction.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
         with os.fdopen(fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            model = self.platform.model()
+            require(model == self.release.model, "Release is selected for a different comma model")
             if os.path.lexists(self.path):
                 journal = self.load()
             else:
                 require(consent is not None, "No pending transaction")
                 boot = self.platform.boot_state()
-                model = self.platform.model()
                 fs_id = self.platform.filesystem_id()
                 require(consent == (self.release.descriptor_sha256, model, fs_id), "Consent differs from prepared install")
                 require(model in MODELS and boot.running in ("a", "b") and boot.running == boot.selected
@@ -131,7 +132,8 @@ class Transaction:
                 self.platform.preflight(self.release, journal)
                 self.save(journal)
             require(journal.descriptor_sha256 == self.release.descriptor_sha256, "Release differs from pending transaction")
-            require(journal.model == self.platform.model() and journal.filesystem_id == self.platform.filesystem_id(),
+            require(journal.model == model == self.platform.model()
+                    and journal.filesystem_id == self.platform.filesystem_id(),
                     "Transaction storage or hardware changed")
             return self.resume(journal)
 

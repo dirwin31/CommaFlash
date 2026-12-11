@@ -161,12 +161,24 @@ def build(output, abctl=None):
         manifest.write_text(json.dumps(descriptor))
         subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
                         "-in", manifest, "-out", release / "release.sig"], check=True)
+        system = trial_system(scratch, output / "bundle", assets)
         descriptor["trial_protocol"] = 1
-        descriptor["images"]["main"]["system"] = trial_system(scratch, output / "bundle", assets)
-        install = release / "install-release.json"
-        install.write_text(json.dumps(descriptor))
-        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
-                        "-in", install, "-out", release / "install-release.sig"], check=True)
+        for channel in ("stable", "testing"):
+            descriptor["channel"] = channel
+            descriptor["images"] = {
+                family: {
+                    name: system if name == "system" else image(
+                        assets, (large_image if name == "xbl_config" else b"") + f"{channel}/{family}/{name}".encode(),
+                        mirror=name == "xbl",
+                    )
+                    for name in PARTITIONS
+                }
+                for family in sorted(set(MODELS.values()))
+            }
+            install = release / f"install-{channel}.json"
+            install.write_text(json.dumps(descriptor))
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
+                            "-in", install, "-out", release / f"install-{channel}.sig"], check=True)
 
 
 if __name__ == "__main__":

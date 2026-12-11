@@ -109,10 +109,31 @@ class FixturePlatform:
 def fixture_release():
     images = tuple(Image(name, None, False, "", len(name), hashlib.sha256(name.encode()).hexdigest())
                    for name in PARTITIONS)
-    return Release("a" * 64, "stable", "b" * 40, "1.2", None, 0, 0, images)
+    return Release("a" * 64, "stable", "b" * 40, "1.2", None, 0, 0, images, model="comma mici")
 
 
 class TransactionTests(unittest.TestCase):
+    def test_rejects_other_model_variant_of_the_same_descriptor_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            platform = FixturePlatform(root, "disable")
+            release = fixture_release()
+            wrong_variant = replace(release, model="comma tici")
+            transaction = Transaction(root, wrong_variant, platform)
+            consent = (release.descriptor_sha256, platform.model(), platform.filesystem_id())
+            with self.assertRaisesRegex(ValueError, "different comma model"):
+                transaction.run(consent=consent)
+            self.assertFalse(transaction.path.exists())
+
+            transaction = Transaction(root, release, platform)
+            with self.assertRaises(PowerCut):
+                transaction.run(consent=consent)
+            journal = transaction.path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "different comma model"):
+                Transaction(root, wrong_variant, platform).run()
+            self.assertEqual(transaction.path.read_bytes(), journal)
+            self.assertEqual(list(root.glob("*_b")), [])
+
     def test_restarted_confirmation_requires_fresh_health_unless_slot_success_is_durable(self):
         for cut, trial_boot in (("before-success", "first-trial"), ("before-success", "second-trial"),
                                 ("success", "first-trial"), ("success", "second-trial")):

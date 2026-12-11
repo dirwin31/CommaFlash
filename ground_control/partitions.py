@@ -13,6 +13,7 @@ from pathlib import Path
 from .release import CHUNK, MODELS, PARTITIONS, file_matches, require
 
 SYS_BLOCK = Path("/sys/dev/block")
+MODEL_PATH = Path("/sys/firmware/devicetree/base/model")
 BLKGETSIZE64 = 0x80081272
 
 
@@ -54,7 +55,7 @@ class Partition:
 
 
 def hardware_model():
-    model = Path("/sys/firmware/devicetree/base/model").read_text().rstrip("\0\n")
+    model = MODEL_PATH.read_text().rstrip("\0\n")
     require(model in MODELS, "Unsupported AGNOS hardware")
     return model
 

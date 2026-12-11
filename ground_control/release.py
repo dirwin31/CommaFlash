@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -96,6 +96,7 @@ class Release:
     recovery: bool = False
     trial_protocol: int = 0
     checkout_shallow: tuple[str, ...] = ()
+    model: str = field(kw_only=True)
 
 
 def unique_object(pairs):
@@ -157,7 +158,8 @@ def parse_descriptor(descriptor, channel, model):
     c3_abl = parsed["c3"][2].raw_sha256
     require(c3_abl not in (C3_INCOMPATIBLE_ABL, parsed["main"][2].raw_sha256), "Incompatible comma 3 boot chain")
     return Release(hashlib.sha256(descriptor).hexdigest(), channel, value["revision"],
-                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]], recovery, trial_protocol, tuple(shallow))
+                   value["agnos_version"], checkout, checkout_bytes, checkout_entries, parsed[MODELS[model]],
+                   recovery, trial_protocol, tuple(shallow), model=model)
 
 
 class HTTPSRedirect(urllib.request.HTTPRedirectHandler):

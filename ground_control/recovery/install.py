@@ -102,6 +102,7 @@ class RecoveryInstaller:
         self.boot_root = boot_root
 
     def review(self, pinned):
+        require(pinned.release.model == self.model, "Release is selected for a different comma model")
         require(pinned.release.recovery and pinned.release.trial_protocol == 1,
                 "This release lacks the StarPilot first-boot handoff. Use USB recovery.")
         verify_admission(operation="--protocol")
@@ -190,6 +191,7 @@ class RecoveryInstaller:
                       os.path.lexists(cache / "pending"), media)
 
     def run(self, pinned, review, profile, progress, cancellation):
+        require(pinned.release.model == self.model, "Release is selected for a different comma model")
         require(pinned.release.trial_protocol == 1 and pinned.release.recovery, "Incompatible recovery release")
         cancellation.check()
         verify_admission(operation="--protocol")
