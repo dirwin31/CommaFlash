@@ -23,10 +23,12 @@ partition() {
   done
 }
 
+# Five taps while the device starts open recovery. An untouched screen costs a normal boot half a second.
+# Once it has been touched, wait up to $1 tenths of a second for the rest. With 0, only look.
 recovery_taps() {
-  seconds_left="$1"
+  waited=0
   while :; do
-    counter_available=
+    most=
     for counter in /sys/class/input/input*/device/touch_count; do
       [ -r "$counter" ] || continue
       count="$(cat "$counter" 2>/dev/null)" || continue
@@ -34,11 +36,14 @@ recovery_taps() {
         ""|*[!0-9]*) continue ;;
       esac
       if [ "$count" -ge 5 ]; then return 0; fi
-      counter_available=1
+      if [ -z "$most" ] || [ "$count" -gt "$most" ]; then most="$count"; fi
     done
-    [ -n "$counter_available" ] && [ "$seconds_left" -gt 0 ] || return 1
-    sleep 1
-    seconds_left=$((seconds_left - 1))
+    [ -n "$most" ] || return 1
+    limit="$1"
+    if [ "$most" -eq 0 ] && [ "$limit" -gt 5 ]; then limit=5; fi
+    [ "$waited" -lt "$limit" ] || return 1
+    sleep 0.1
+    waited=$((waited + 1))
   done
 }
 
@@ -119,7 +124,7 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
   if [ -z "$recovery" ] && [ "$system" = "$root" ]; then
     # Even a read-only ext4 system mount can replay the journal. Wait for
     # the startup gesture before attempting the normal AGNOS mount.
-    if recovery_taps 4; then
+    if recovery_taps 40; then
       recovery=requested
     elif mount -t ext4 -o ro "$system" /newroot; then
       if normal_root_ready; then

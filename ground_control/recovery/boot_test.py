@@ -77,6 +77,7 @@ if [ -n "$taps" ]; then
       counter=/sys/class/input/input0/device/touch_count
       mkdir -p "${counter%/*}"
       printf '4\\n' >"$counter"
+      if [ "$taps" = none ]; then printf '0\\n' >"$counter"; fi
       if [ "$taps" = fifth ]; then
         (sleep 2; printf '5\\n' >"$counter.next"; mv "$counter.next" "$counter") &
       fi
@@ -121,6 +122,7 @@ SCENARIOS = (
     Scenario("explicit recovery", "recovery requested", explicit=True),
     Scenario("delayed fifth tap", "recovery requested", taps="fifth", system="dirty"),
     Scenario("four taps", "normal a", taps="four", system="dirty"),
+    Scenario("untouched screen", "normal a", taps="none"),
     Scenario("provision after a process cut", "recovery provision-resumed", userdata="corrupt", provision="format"),
     Scenario("provision after a truncated download", "recovery provision-download-resumed",
              userdata="corrupt", provision="download"),

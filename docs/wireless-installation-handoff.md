@@ -79,7 +79,7 @@ The defects the 11 December 2026 review listed for activation, the resume worker
 | Recovery boot | The kernel patch comes from disassembling the bootloader. If it is wrong, recovery silently never runs. If early init fails on hardware, an installed device may not boot AGNOS. **Try it on a sacrificial unit first**, with USB recovery ready, and check `/proc/cmdline` and that normal boot still reaches StarPilot. |
 | Recovery Wi-Fi | The copied daemons run in a container. Whether the modem boots and `wlan0` appears is untested. |
 | Writer check | If an AGNOS service holds a file open for writing under `/data` after StarPilot stops, every install stops at the review page. The page names the process. |
-| Boot time | Early init waits up to four seconds for the recovery taps where the touchscreen reports a tap count. The stock kernel has such a counter. |
+| Boot time | A normal boot adds about half a second waiting for a first touch, plus unpacking the 20 MB recovery ramdisk. Neither is timed on hardware. On a bench unit, compare boot time with stock, and check that half a second is enough to catch someone tapping from power-on. |
 | Publishing | Only `deploy.py --activate` writes a channel pointer, and it requires full qualification. There is no way to publish a test candidate for a bench unit. |
 
 Also unverified on hardware: the UFS boot-slot query on `/dev/sdb`, a clean checkout on a second trial boot, the trial environment under `sudo` and `runuser`, whether 150 seconds covers a cold first boot, leaving the throttled CPU group, and the patched StarPilot `ui.py`. The screen library and bundled libraries are built against Ubuntu 24.04 and have only been loaded on AGNOS 20.8.3, so an older or factory-fresh AGNOS may refuse them.
