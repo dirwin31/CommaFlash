@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ground_control import install, partitions, slots, trial, wifi
-from ground_control.install import InstallFiles, private_stage, trusted_file
+from ground_control.install import InstallFiles, private_stage, trusted_file, verify_admission
 from ground_control.recovery import install as recovery_install
 from ground_control.recovery import service as recovery_service
 from ground_control.recovery.install import Cancellation, RecoveryInstaller, profile_for
@@ -111,6 +111,7 @@ def configure_platform(cache):
 
     def fixture_admission(provider=None, *, operation=None):
         fixture_interlock()
+        verify_admission(provider, operation=operation)
 
     install.verify_admission = fixture_admission
     recovery_install.verify_admission = fixture_admission
@@ -457,8 +458,8 @@ def finish_trial(*, cut="", restarted=False):
     from ground_control import resume
 
     running, _, inactive = fixture_slots()
-    if running != inactive:
-        raise RuntimeError("The trial root must boot the slot targeted by recovery")
+    if running != inactive or install.ADMISSION.exists():
+        raise RuntimeError("The trial must boot the target without a system admission provider")
     controller = configure_platform(Path("/cache"))
     cache = Path("/cache/ground-control")
     before = json.loads((cache / "fixture-protected").read_bytes())
@@ -520,13 +521,13 @@ def finish_trial(*, cut="", restarted=False):
 
                 def reject_trial_admission(provider=None, *, operation=None):
                     fixture_interlock()
-                    if operation != "--confirm-trial" or not first_frame:
+                    if provider is None or operation != "--confirm-trial" or not first_frame:
                         raise RuntimeError("The worker checked trial power before a fresh UI frame")
                     raise ValueError(expected_error)
 
                 install.verify_admission = reject_trial_admission
             try:
-                resume.resume_install(stage, pinned.release, files, None)
+                resume.resume_install(stage, pinned.release, files)
             except ValueError as error:
                 if str(error) != expected_error:
                     raise
@@ -542,7 +543,7 @@ def finish_trial(*, cut="", restarted=False):
             return
         if fault == "profile":
             atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
-    resume.resume_install(stage, pinned.release, files, None)
+    resume.resume_install(stage, pinned.release, files)
     if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
             or files.launcher.read_bytes() != install.NORMAL_LAUNCHER):
         raise RuntimeError("The successful trial did not finalize its handoff")

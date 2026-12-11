@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import slots, userdata, wifi
-from .install import InstallFiles, NativePlatform, discard_uncommitted_stage, private_stage, staging_lock, trusted_file
+from .install import (
+    RESUME_CAPSULE, InstallFiles, NativePlatform, discard_uncommitted_stage, prepare_resume_capsule,
+    private_stage, staging_lock, trusted_file,
+)
 from .partitions import InactivePartitions, hardware_model
 from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_release, verify_descriptor
 from .recovery.network import Network
@@ -128,8 +131,8 @@ class MountedInstaller:
                 discard_uncommitted_stage(stage)
         self.pinned.save(pin_file)
         atomic_file(stage / "channel", lambda target: target.write((release.channel + "\n").encode()))
-        capsule = trusted_file(self.assets / "resume.pyz", 1024**2)
-        atomic_file(stage / "resume.pyz", lambda target: target.write(capsule))
+        capsule = prepare_resume_capsule(self.assets / RESUME_CAPSULE, self.admission)
+        atomic_file(files.capsule, lambda target: target.write(capsule))
         atomic_file(stage / "wifi.nmconnection", lambda target: target.write(self.profile))
 
         def downloaded(name, done, total):

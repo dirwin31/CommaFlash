@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,6 +14,14 @@ from .recovery import install as recovery_install
 from .recovery.install import Cancellation
 from .release import PARTITIONS, Image, Release, atomic_file, git
 from .transaction import BootState, Journal, Phase, Transaction
+
+
+def fixture_capsule(path, helper=None):
+    with zipfile.ZipFile(path, "w") as capsule:
+        for name in install.RESUME_MEMBERS:
+            capsule.writestr(name, b"fixture")
+        if helper is not None:
+            capsule.writestr(install.ADMISSION_MEMBER, helper)
 
 
 class FixturePartitions:
@@ -56,6 +65,35 @@ esac
             with self.assertRaisesRegex(ValueError, "Trial confirmation requires external power"):
                 install.verify_admission(provider, operation="--confirm-trial")
 
+    def test_capsule_preserves_the_original_admission_provider_for_the_trial(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            original = root / "original"
+            helper = b"#!/bin/sh\nprintf 'parked external-power\n'\n"
+            install.executable(original, helper)
+            fixtures = root / "parent.pyz"
+            fixture_capsule(fixtures)
+            with patch.object(zipfile.time, "localtime", return_value=(1970, 1, 1, 0, 0, 0, 0, 1, 0)):
+                data = install.prepare_resume_capsule(fixtures, original)
+            sealed = root / "resume.pyz"
+            sealed.write_bytes(data)
+            self.assertEqual(install.prepare_resume_capsule(sealed, original), data)
+
+            replacement = root / "other"
+            install.executable(replacement, b"#!/bin/sh\nexit 1\n")
+            with self.assertRaisesRegex(ValueError, "different admission providers"):
+                install.prepare_resume_capsule(sealed, replacement)
+            files = InstallFiles(root, root)
+            with self.assertRaisesRegex(ValueError, "different admission provider"):
+                files.verify_resume_admission(replacement)
+
+            original.unlink()
+            with patch.object(install, "ADMISSION", replacement), install.resume_admission(sealed) as restored:
+                self.assertEqual(restored.read_bytes(), helper)
+                install.verify_admission(restored, operation="--confirm-trial")
+                files.verify_resume_admission(restored)
+            self.assertFalse(restored.exists())
+
     def test_recovery_requires_trial_protocol_before_opening_writable_storage(self):
         pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1))
         worker = recovery_install.RecoveryInstaller("comma mici")
@@ -67,6 +105,23 @@ esac
                     worker.review(pinned)
                 with self.assertRaisesRegex(ValueError, "lacks trial confirmation support"):
                     worker.run(pinned, None, None, None, Cancellation())
+                cache.assert_not_called()
+
+    def test_recovery_rejects_a_mismatched_resume_helper_before_opening_writable_storage(self):
+        pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            fixture_capsule(root / "resume.pyz", b"different helper")
+            provider = root / "admission"
+            install.executable(provider, b"unbundled helper")
+            worker = recovery_install.RecoveryInstaller("comma mici", boot_root=root)
+            with (
+                patch.object(install, "ADMISSION", provider),
+                patch.object(recovery_install, "verify_admission"),
+                patch.object(recovery_install, "recoverable_cache") as cache,
+            ):
+                with self.assertRaisesRegex(ValueError, "different admission providers"):
+                    worker.run(pinned, None, b"fixture Wi-Fi profile", None, Cancellation())
                 cache.assert_not_called()
 
     def test_lost_admission_after_input_verification_preserves_the_launcher_and_marker(self):
@@ -194,7 +249,9 @@ esac
             assets = root / "assets"
             assets.mkdir()
             (assets / "release-url").write_text("https://example.org/ground-control\n")
-            (assets / "resume.pyz").write_bytes(b"new resume capsule")
+            fixture_capsule(assets / "resume.pyz")
+            provider = assets / "admission"
+            install.executable(provider, b"fixture admission")
             selected = SimpleNamespace(trial_protocol=1, channel="testing")
             with (
                 patch.object(userdata, "DATA", root),
@@ -248,7 +305,7 @@ esac
                 (Path(work) / f"b-{name}").write_bytes(b"old")
             release = Release("b" * 64, "stable", revision, "20.8.3", None, 0, 0, images, True, 1)
             (root / "old-recording").write_text("erase")
-            (stage / "resume.pyz").write_bytes(b"fixture")
+            fixture_capsule(stage / "resume.pyz")
             (stage / "wifi.nmconnection").write_bytes(b"profile fixture")
             other = Path(work, "persist")
             other.write_bytes(b"identity")

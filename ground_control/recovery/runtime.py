@@ -71,6 +71,7 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(admission, target)
         target.chmod(0o755)
+        admission = target
 
     for binary in map(Path, EXES):
         copy(binary, runtime)

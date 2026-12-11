@@ -47,9 +47,10 @@ def build(output, public_key, release_base, admission=None):
         (assets / "release-url").write_text(release_base.rstrip("/") + "\n")
         for asset in ("sora.ttf", "Sora-LICENSE.txt"):
             shutil.copyfile(ROOT.parent / "assets" / asset, assets / asset)
-        build_resume(assets / "resume.pyz", public_key, admission)
         if admission is not None:
             shutil.copyfile(admission, assets / "admission")
+            admission = assets / "admission"
+        build_resume(assets / "resume.pyz", public_key, admission)
         flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libdrm", "freetype2"], text=True).split()
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
                         ROOT / "recovery/screen.c", "-o", assets / "screen.so", *flags], check=True)

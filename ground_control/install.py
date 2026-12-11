@@ -2,12 +2,15 @@
 
 import fcntl
 import hashlib
+import io
 import os
 import pwd
 import re
 import stat
 import subprocess
+import tempfile
 import time
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,6 +28,10 @@ cd /data/openpilot
 exec ./launch_openpilot.sh
 """
 ADMISSION = Path("/usr/libexec/ground-control-admission")
+RESUME_CAPSULE = "resume.pyz"
+MAX_RESUME_CAPSULE = 1024**2
+ADMISSION_MEMBER = "ground_control/admission"
+RESUME_MEMBERS = ("__main__.py", "ground_control/resume.py", "ground_control/release.pub.pem")
 ADMISSION_RESPONSES = {
     None: ("parked external-power writers-stopped\n",
            "Installation requires external power, a parked device and stopped userdata writers"),
@@ -50,6 +57,59 @@ def trusted_file(path, limit):
         return source.read(limit + 1)
 
 
+def admission_source(provider=None):
+    return ADMISSION if provider is None else provider
+
+
+def capsule_admission(data):
+    """Read the one admission provider from a validated resume capsule."""
+    require(0 < len(data) <= MAX_RESUME_CAPSULE, "Ground Control resume capsule exceeds its size limit")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as capsule:
+            names = capsule.namelist()
+            require(all(names.count(name) == 1 for name in RESUME_MEMBERS), "Invalid Ground Control resume capsule")
+            require(names.count(ADMISSION_MEMBER) <= 1, "Resume capsule has multiple admission providers")
+            if ADMISSION_MEMBER in names:
+                member = capsule.getinfo(ADMISSION_MEMBER)
+                require(0 < member.file_size <= MAX_RESUME_CAPSULE
+                        and member.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                        and not member.flag_bits & 1, "Invalid resume admission provider")
+                return capsule.read(member)
+    except zipfile.BadZipFile:
+        raise ValueError("Invalid Ground Control resume capsule") from None
+    return None
+
+
+def prepare_resume_capsule(path, provider=None):
+    """Carry the exact admission helper used by the installer into the trial."""
+    data = trusted_file(path, MAX_RESUME_CAPSULE)
+    bundled = capsule_admission(data)
+    helper = trusted_file(admission_source(provider), MAX_RESUME_CAPSULE)
+    require(len(helper) <= MAX_RESUME_CAPSULE, "Invalid resume admission provider")
+    if bundled is not None:
+        require(bundled == helper, "Resume capsule and installer use different admission providers")
+        return data
+    stream = io.BytesIO(data)
+    member = zipfile.ZipInfo(ADMISSION_MEMBER)
+    member.compress_type = zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(stream, "a") as capsule:
+        capsule.writestr(member, helper)
+    require(stream.tell() <= MAX_RESUME_CAPSULE, "Ground Control resume capsule exceeds its size limit")
+    return stream.getvalue()
+
+
+@contextmanager
+def resume_admission(path):
+    helper = capsule_admission(trusted_file(path, MAX_RESUME_CAPSULE))
+    if helper is None:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="ground-control-admission-", dir="/run") as directory:
+        provider = Path(directory, "admission")
+        executable(provider, helper)
+        yield provider
+
+
 def private_stage(root, *, create=True):
     directory = root / userdata.WORKER
     if create:
@@ -67,7 +127,7 @@ def blkid(path, field):
 
 
 def verify_admission(provider=None, *, operation=None):
-    provider = ADMISSION if provider is None else provider
+    provider = admission_source(provider)
     require(provider.is_file(), "This build lacks a qualified power and offroad provider")
     status = provider.lstat()
     require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022,
@@ -120,6 +180,7 @@ class InstallFiles:
         self.checkout = root / "openpilot"
         self.staged_checkout = directory / "checkout"
         self.profile = directory / "wifi.nmconnection"
+        self.capsule = directory / RESUME_CAPSULE
         self.installed_profile = root / wifi.PROFILE_SUBDIR / "ground-control.nmconnection"
 
     def verify_staged(self, release):
@@ -128,7 +189,13 @@ class InstallFiles:
             require(file_matches(self.directory / image.name, image.raw_size, image.raw_sha256),
                     f"Prepared image {image.name} failed verification")
         trusted_file(self.profile, wifi.MAX_KEYFILE)
-        trusted_file(self.directory / "resume.pyz", 1024**2)
+        trusted_file(self.capsule, MAX_RESUME_CAPSULE)
+
+    def verify_resume_admission(self, provider):
+        bundled = capsule_admission(trusted_file(self.capsule, MAX_RESUME_CAPSULE))
+        if bundled is not None:
+            require(bundled == trusted_file(admission_source(provider), MAX_RESUME_CAPSULE),
+                    "Staged resume capsule uses a different admission provider")
 
     def promote(self, release, uid, gid, guard=lambda: None):
         if os.path.lexists(self.staged_checkout):
@@ -235,6 +302,7 @@ class NativePlatform:
         self.mounts = current
         if self.layout is None:
             self.check_admission(operation="--protocol")
+            self.files.verify_resume_admission(self.admission)
             self.layout = InactivePartitions(release.images, journal.target)
         else:
             self.layout.check()

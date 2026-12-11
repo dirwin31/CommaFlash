@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from ground_control import slots, userdata, wifi
 from ground_control.install import (
-    InstallFiles, NativePlatform, blkid, discard_uncommitted_stage, private_stage, staging_lock, trusted_file,
-    verify_admission,
+    RESUME_CAPSULE, InstallFiles, NativePlatform, blkid, discard_uncommitted_stage, prepare_resume_capsule,
+    private_stage, staging_lock, trusted_file, verify_admission,
 )
 from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
@@ -194,6 +194,7 @@ class RecoveryInstaller:
         cancellation.check()
         verify_admission(operation="--protocol")
         verify_admission()
+        capsule = prepare_resume_capsule(self.boot_root / RESUME_CAPSULE) if profile is not None else None
         with recoverable_cache() as cache, staging_lock(cache):
             require(self.inspect(pinned, cache) == review, "The reviewed install target changed")
             storage = RecoveryStorage(self.model, verify_admission, cache)
@@ -207,7 +208,7 @@ class RecoveryInstaller:
             atomic_file(cache / "recording-volume", lambda destination: destination.write((review.media_id + "\n").encode()))
 
             def prepare(root, release):
-                require(profile is not None, "Connect to Wi-Fi to finish preparing the release")
+                require(capsule is not None and profile is not None, "Connect to Wi-Fi to finish preparing the release")
                 stage = private_stage(root)
                 sealed = stage / "pinned-release"
                 if os.path.lexists(sealed):
@@ -217,8 +218,7 @@ class RecoveryInstaller:
                         discard_uncommitted_stage(stage)
                 pinned.save(sealed)
                 atomic_file(stage / "channel", lambda destination: destination.write((release.channel + "\n").encode()))
-                capsule = trusted_file(self.boot_root / "resume.pyz", 1024**2)
-                atomic_file(stage / "resume.pyz", lambda destination: destination.write(capsule))
+                atomic_file(stage / RESUME_CAPSULE, lambda destination: destination.write(capsule))
                 atomic_file(stage / "wifi.nmconnection", lambda destination: destination.write(profile))
                 def download_progress(name, done, total):
                     cancellation.check()
