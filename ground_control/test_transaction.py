@@ -113,9 +113,10 @@ def fixture_release():
 
 
 class TransactionTests(unittest.TestCase):
-    def test_cold_confirmation_requires_fresh_health_unless_slot_success_is_durable(self):
-        for cut in ("before-success", "success"):
-            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as directory:
+    def test_restarted_confirmation_requires_fresh_health_unless_slot_success_is_durable(self):
+        for cut, trial_boot in (("before-success", "first-trial"), ("before-success", "second-trial"),
+                                ("success", "first-trial"), ("success", "second-trial")):
+            with self.subTest(cut=cut, trial_boot=trial_boot), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 platform = FixturePlatform(root, cut)
                 release = fixture_release()
@@ -130,14 +131,14 @@ class TransactionTests(unittest.TestCase):
                 self.assertEqual(worker.load().phase, Phase.CONFIRM)
 
                 resumed = FixturePlatform(root, existing=True)
-                resumed.boot = BootState("b", "b", "second-trial")
+                resumed.boot = BootState("b", "b", trial_boot)
                 worker = Transaction(root, release, resumed)
                 if cut == "before-success":
                     self.assertEqual(worker.run(), "waiting-for-health")
                     self.assertEqual(resumed.launches, 1)
                     self.assertFalse(resumed.slot_successful("b"))
-                    self.assertEqual(worker.load().trial_boot_id, "second-trial")
-                    self.assertEqual(worker.load().attempts, 2)
+                    self.assertEqual(worker.load().trial_boot_id, trial_boot)
+                    self.assertEqual(worker.load().attempts, 1 if trial_boot == "first-trial" else 2)
                     resumed.ready = True
                 self.assertEqual(worker.run(), "complete")
                 self.assertTrue(resumed.slot_successful("b"))

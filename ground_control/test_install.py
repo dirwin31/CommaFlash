@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from . import install, mounted, userdata
 from .install import InstallFiles, NativePlatform
+from .recovery import install as recovery_install
 from .recovery.install import Cancellation
 from .release import PARTITIONS, Image, Release, atomic_file, git
 from .transaction import BootState, Journal, Phase, Transaction
@@ -34,6 +35,40 @@ class FixturePartitions:
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root ownership and mount boundary checks")
 class InstallTests(unittest.TestCase):
+    def test_admission_provider_distinguishes_install_trial_and_protocol(self):
+        with tempfile.TemporaryDirectory() as work:
+            provider = Path(work, "admission")
+            install.executable(provider, b"""#!/bin/sh
+case "${1:-}" in
+  --protocol) printf 'ground-control-admission 2\n';;
+  --confirm-trial) printf 'parked external-power\n';;
+  '') printf 'parked external-power writers-stopped\n';;
+  *) exit 1;;
+esac
+""")
+            for operation in (None, "--protocol", "--confirm-trial"):
+                install.verify_admission(provider, operation=operation)
+
+            install.executable(provider, b"#!/bin/sh\nprintf 'parked external-power writers-stopped\n'\n")
+            install.verify_admission(provider)
+            with self.assertRaisesRegex(ValueError, "lacks trial confirmation support"):
+                install.verify_admission(provider, operation="--protocol")
+            with self.assertRaisesRegex(ValueError, "Trial confirmation requires external power"):
+                install.verify_admission(provider, operation="--confirm-trial")
+
+    def test_recovery_requires_trial_protocol_before_opening_writable_storage(self):
+        pinned = SimpleNamespace(release=SimpleNamespace(recovery=True, trial_protocol=1))
+        worker = recovery_install.RecoveryInstaller("comma mici")
+        with tempfile.TemporaryDirectory() as work:
+            provider = Path(work, "legacy-admission")
+            install.executable(provider, b"#!/bin/sh\nprintf 'parked external-power writers-stopped\n'\n")
+            with patch.object(install, "ADMISSION", provider), patch.object(recovery_install, "recoverable_cache") as cache:
+                with self.assertRaisesRegex(ValueError, "lacks trial confirmation support"):
+                    worker.review(pinned)
+                with self.assertRaisesRegex(ValueError, "lacks trial confirmation support"):
+                    worker.run(pinned, None, None, None, Cancellation())
+                cache.assert_not_called()
+
     def test_lost_admission_after_input_verification_preserves_the_launcher_and_marker(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -97,7 +132,10 @@ class InstallTests(unittest.TestCase):
             restored = files.installed_profile
             restored.parent.mkdir(parents=True)
             worker = NativePlatform(files)
-            with patch.object(install.slots, "mark_successful") as mark:
+            with (
+                patch.object(install.slots, "mark_successful") as mark,
+                patch.object(install, "verify_admission") as admission,
+            ):
                 with self.assertRaisesRegex(ValueError, "Could not read"):
                     worker.mark_successful("b")
                 restored.symlink_to(files.profile)
@@ -110,8 +148,19 @@ class InstallTests(unittest.TestCase):
                 restored.chmod(0o644)
                 with self.assertRaisesRegex(ValueError, "permissions are unsafe"):
                     worker.mark_successful("b")
-                mark.assert_not_called()
+                admission.assert_not_called()
                 restored.chmod(0o600)
+                admission.side_effect = ValueError("Trial confirmation requires external power")
+                with self.assertRaisesRegex(ValueError, "Trial confirmation requires external power"):
+                    worker.mark_successful("b")
+                mark.assert_not_called()
+                admission.assert_called_once_with(None, operation="--confirm-trial")
+                admission.side_effect = None
+                worker.trial = SimpleNamespace(healthy=lambda: False)
+                with self.assertRaisesRegex(ValueError, "trial UI is no longer healthy"):
+                    worker.mark_successful("b")
+                mark.assert_not_called()
+                worker.trial.healthy = lambda: True
                 worker.mark_successful("b")
                 mark.assert_called_once_with("b")
 

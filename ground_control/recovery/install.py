@@ -104,6 +104,7 @@ class RecoveryInstaller:
     def review(self, pinned):
         require(pinned.release.recovery and pinned.release.trial_protocol == 1,
                 "This release lacks the StarPilot first-boot handoff. Use USB recovery.")
+        verify_admission(operation="--protocol")
         verify_admission()
         with recoverable_cache(readonly=True) as cache:
             return self.inspect(pinned, cache)
@@ -191,6 +192,7 @@ class RecoveryInstaller:
     def run(self, pinned, review, profile, progress, cancellation):
         require(pinned.release.trial_protocol == 1 and pinned.release.recovery, "Incompatible recovery release")
         cancellation.check()
+        verify_admission(operation="--protocol")
         verify_admission()
         with recoverable_cache() as cache, staging_lock(cache):
             require(self.inspect(pinned, cache) == review, "The reviewed install target changed")

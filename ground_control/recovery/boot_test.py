@@ -19,7 +19,8 @@ VOLUME_SIZE = 8 * 1024**2
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
                  "install-finish-cut": "finish", "install-confirm-cut": "confirm",
-                 "install-recordings": "", "install-fallback": "fallback", "install-profile": "profile"}
+                 "install-recordings": "", "install-fallback": "fallback", "install-profile": "profile",
+                 "install-trial-power": "trial-power"}
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -140,6 +141,8 @@ SCENARIOS = (
              userdata="corrupt", provision="install-confirm-cut"),
     Scenario("hold and resume trial confirmation after Wi-Fi profile changes", "install trial-complete",
              userdata="corrupt", provision="install-profile"),
+    Scenario("hold and resume trial confirmation after external power loss", "install trial-complete",
+             userdata="corrupt", provision="install-trial-power"),
     Scenario("reclaim completed staging after interrupted handoff", "install handoff-reclaimed",
              userdata="corrupt", provision="install-finish-cut"),
 )
@@ -298,8 +301,8 @@ def run(scenario, kernel, ramdisk, workspace):
             boundary = "confirmation" if cut == "confirm" else "handoff"
             boot(command, arguments, directory / f"{cut}-cut.log", f"install {boundary}-interrupted", timeout=90)
             arguments += " ground_control.test_trial_restart=1"
-        if cut == "profile":
-            boot(command, arguments, directory / "profile-held.log", "install profile-held", timeout=90)
+        if cut in ("profile", "trial-power"):
+            boot(command, arguments, directory / f"{cut}-held.log", f"install {cut}-held", timeout=90)
             arguments += " ground_control.test_trial_restart=1"
     elif scenario.provision:
         cut, resume = {

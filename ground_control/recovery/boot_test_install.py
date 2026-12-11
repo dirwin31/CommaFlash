@@ -108,8 +108,12 @@ def configure_platform(cache):
     slots.read_flags = controller.read_flags
     slots.abctl = controller.abctl
     install.hardware_model = lambda: MODEL
-    install.verify_admission = fixture_interlock
-    recovery_install.verify_admission = fixture_interlock
+
+    def fixture_admission(provider=None, *, operation=None):
+        fixture_interlock()
+
+    install.verify_admission = fixture_admission
+    recovery_install.verify_admission = fixture_admission
     return controller
 
 
@@ -470,7 +474,8 @@ def finish_trial(*, cut="", restarted=False):
 
     trial.subprocess = SimpleNamespace(Popen=fixture_launcher)
     files = InstallFiles(DATA, stage)
-    if fixture_cut() == "confirm":
+    fault = fixture_cut()
+    if fault in ("confirm", "trial-power"):
         first_frame = False
         healthy = trial.TrialBoot.healthy
 
@@ -504,26 +509,39 @@ def finish_trial(*, cut="", restarted=False):
             os.kill(os.getpid(), signal.SIGKILL)
 
         files.finish_handoff = interrupt_after_handoff
-    if fixture_cut() == "profile":
+    if fault in ("profile", "trial-power"):
         staged_profile = wifi.read_keyfile(files.profile)
         if not restarted:
-            atomic_file(files.installed_profile, lambda output: output.write(b"fixture changed profile"))
+            if fault == "profile":
+                atomic_file(files.installed_profile, lambda output: output.write(b"fixture changed profile"))
+                expected_error = "Retained Wi-Fi profile changed before trial confirmation"
+            else:
+                expected_error = "Trial confirmation requires external power and a parked device"
+
+                def reject_trial_admission(provider=None, *, operation=None):
+                    fixture_interlock()
+                    if operation != "--confirm-trial" or not first_frame:
+                        raise RuntimeError("The worker checked trial power before a fresh UI frame")
+                    raise ValueError(expected_error)
+
+                install.verify_admission = reject_trial_admission
             try:
                 resume.resume_install(stage, pinned.release, files, None)
             except ValueError as error:
-                if str(error) != "Retained Wi-Fi profile changed before trial confirmation":
+                if str(error) != expected_error:
                     raise
             else:
-                raise RuntimeError("The trial accepted a changed Wi-Fi profile")
+                raise RuntimeError(f"The trial accepted the {fault} fault")
             journal = Transaction(stage, None, None).load()
             if (journal.phase != Phase.CONFIRM or slots.successful(inactive)
                     or files.launcher.read_bytes() != install.STAGE_LAUNCHER
                     or (cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
                     or wifi.read_keyfile(files.profile) != staged_profile or protected_digests() != before):
-                raise RuntimeError("The changed Wi-Fi profile did not leave a resumable trial")
-            print("GROUND-CONTROL-BOOT install profile-held", flush=True)
+                raise RuntimeError(f"The {fault} fault did not leave a resumable trial")
+            print(f"GROUND-CONTROL-BOOT install {fault}-held", flush=True)
             return
-        atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
+        if fault == "profile":
+            atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
     resume.resume_install(stage, pinned.release, files, None)
     if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
             or files.launcher.read_bytes() != install.NORMAL_LAUNCHER):

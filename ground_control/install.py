@@ -25,6 +25,12 @@ cd /data/openpilot
 exec ./launch_openpilot.sh
 """
 ADMISSION = Path("/usr/libexec/ground-control-admission")
+ADMISSION_RESPONSES = {
+    None: ("parked external-power writers-stopped\n",
+           "Installation requires external power, a parked device and stopped userdata writers"),
+    "--protocol": ("ground-control-admission 2\n", "The power and offroad provider lacks trial confirmation support"),
+    "--confirm-trial": ("parked external-power\n", "Trial confirmation requires external power and a parked device"),
+}
 STAGING_LOCK = ".stage.lock"
 
 
@@ -60,14 +66,18 @@ def blkid(path, field):
     return process.stdout.strip() if process.returncode == 0 else ""
 
 
-def verify_admission(provider=ADMISSION):
+def verify_admission(provider=None, *, operation=None):
+    provider = ADMISSION if provider is None else provider
     require(provider.is_file(), "This build lacks a qualified power and offroad provider")
     status = provider.lstat()
     require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022,
             "The power and offroad provider is unsafe")
-    status = subprocess.run([provider], text=True, capture_output=True, timeout=5, check=False)
-    require(status.returncode == 0 and status.stdout == "parked external-power writers-stopped\n",
-            "Installation requires external power, a parked device and stopped userdata writers")
+    response, error = ADMISSION_RESPONSES[operation]
+    command = [provider]
+    if operation is not None:
+        command.append(operation)
+    status = subprocess.run(command, text=True, capture_output=True, timeout=5, check=False)
+    require(status.returncode == 0 and status.stdout == response, error)
 
 
 @contextmanager
@@ -212,11 +222,8 @@ class NativePlatform:
     def boot_state(self):
         return slots.boot_state()
 
-    def check_admission(self):
-        if self.admission is None:
-            verify_admission()
-        else:
-            verify_admission(self.admission)
+    def check_admission(self, *, operation=None):
+        verify_admission(self.admission, operation=operation)
 
     def preflight(self, release, journal):
         self.check_admission()
@@ -227,6 +234,7 @@ class NativePlatform:
         require(self.mounts is None or current == self.mounts, "Userdata mount layout changed")
         self.mounts = current
         if self.layout is None:
+            self.check_admission(operation="--protocol")
             self.layout = InactivePartitions(release.images, journal.target)
         else:
             self.layout.check()
@@ -288,6 +296,8 @@ class NativePlatform:
 
     def mark_successful(self, target):
         self.files.verify_wifi_profile()
+        self.check_admission(operation="--confirm-trial")
+        require(self.trial is not None and self.trial.healthy(), "StarPilot trial UI is no longer healthy")
         slots.mark_successful(target)
 
     def finish(self):

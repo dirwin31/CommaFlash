@@ -187,11 +187,12 @@ class Transaction:
                 self.save(journal, phase=Phase.TRIAL)
                 return "reboot"
             journal = self.save(journal, phase=Phase.TRIAL)
-        if journal.phase == Phase.CONFIRM and boot.boot_id != journal.trial_boot_id:
+        if journal.phase == Phase.CONFIRM:
             require(boot.running == boot.selected == journal.target, "Trial slot changed before confirmation")
-            # Acknowledgement belongs to its boot. Only verified slot success survives that boot.
-            phase = Phase.FINISH if platform.slot_successful(journal.target) else Phase.TRIAL
-            journal = self.save(journal, phase=phase)
+            if platform.slot_successful(journal.target):
+                journal = self.save(journal, phase=Phase.FINISH)
+            elif boot.boot_id != journal.trial_boot_id or not platform.healthy(release):
+                journal = self.save(journal, phase=Phase.TRIAL)
         if journal.phase == Phase.TRIAL:
             require(boot.selected == journal.target, "Target trial failed. Recovery required")
             if boot.running == journal.original and boot.boot_id == journal.boot_id:

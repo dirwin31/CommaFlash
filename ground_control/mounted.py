@@ -67,6 +67,7 @@ class MountedInstaller:
         self.profile = self.wifi.profile
 
     def inspect(self, worker):
+        worker.check_admission(operation="--protocol")
         worker.check_admission()
         mounts = userdata.mounts_at_userdata()
         boot = slots.boot_state()
