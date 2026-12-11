@@ -17,6 +17,15 @@ HEADER = struct.Struct("<8s10I")
 ID_OFFSET = 576
 SIGNATURE_BYTES = 2048
 BOOT_PARTITION_BYTES = 64 * 1024**2
+ABCTL_ENTRY = "usr/sbin/abctl"
+MAX_ABCTL_BYTES = 128 * 1024
+# StarPilotHQ/agnos-builder 5b193a45, also observed on AGNOS 20.8.3.
+ABCTL_SHA256 = "83355e55a04ec221dba2a2cb9d213ab18b9904ddd148601bf8dcced0852fdce0"
+
+
+def verify_slot_tool(data):
+    require(len(data) <= MAX_ABCTL_BYTES and hashlib.sha256(data).hexdigest() == ABCTL_SHA256,
+            "Recovery requires the pinned AGNOS slot tool")
 
 
 def align(size, page_size):
@@ -78,9 +87,11 @@ def verify_recovery_tools(boot):
         source.seek(start)
         payload = source.read(ramdisk)
 
-    tools = (b"usr/libexec/ground-control-admission", b"usr/sbin/abctl")
+    slot_tool = ABCTL_ENTRY.encode()
+    tools = (b"usr/libexec/ground-control-admission", slot_tool)
     parents = (b"usr", b"usr/libexec", b"usr/sbin")
     members = {}
+    slot_tool_data = b""
     with gzip.GzipFile(fileobj=io.BytesIO(payload)) as archive:
         while True:
             header = archive.read(110)
@@ -101,6 +112,8 @@ def verify_recovery_tools(boot):
                 require(name not in members, "Duplicate recovery tool or parent directory")
                 members[name] = mode, uid, links, size
             end = archive.tell() + align(size, 4)
+            if name == slot_tool and size <= MAX_ABCTL_BYTES:
+                slot_tool_data = archive.read(size)
             require(archive.seek(end) == end, "Truncated recovery archive member")
     for name in tools:
         mode, uid, links, size = members.get(name, (0, -1, 0, 0))
@@ -110,6 +123,7 @@ def verify_recovery_tools(boot):
         mode, uid, _, _ = members.get(name, (0, -1, 0, 0))
         require(stat.S_ISDIR(mode) and uid == 0 and mode & 0o100 and not mode & 0o022,
                 f"Unsafe recovery tool directory /{name.decode()}")
+    verify_slot_tool(slot_tool_data)
 
 
 if __name__ == "__main__":

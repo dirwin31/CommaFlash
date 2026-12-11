@@ -590,6 +590,8 @@ def reclaim_handoff():
 
 if __name__ == "__main__":
     fixture_interlock()
+    if Path("/usr/sbin/abctl").is_file():
+        slots.abctl("--version")
     cut = fixture_cut()
     early_cuts = ("write", "promotion", "activation", "staging")
     if sys.argv[1:] == ["userdata-unavailable", "--cut-worker"] and cut in early_cuts:

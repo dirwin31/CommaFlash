@@ -15,7 +15,8 @@ from unittest.mock import Mock, patch
 
 from . import deploy
 from .deploy import COMMON_CHECKS, INSTALL_CHECKS, POWER_CUTS, RECOVERY_CHECKS, Github, collect, qualify
-from .recovery.boot_image import HEADER, SIGNATURE_BYTES, align
+from .recovery import boot_image
+from .recovery.boot_image import ABCTL_ENTRY, HEADER, SIGNATURE_BYTES, align
 from .recovery.build import Newc
 from .release import Artifact, Image, MODELS, PARTITIONS
 
@@ -177,11 +178,13 @@ class DeploymentTests(unittest.TestCase):
                 deploy.verify_upstream(publication)
 
     def test_verifies_required_recovery_tools_in_the_signed_boot_image(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as work, patch.object(boot_image, "ABCTL_SHA256", sha(b"test")):
             packed = Path(work, "boot.xz")
-            tools = {"usr/libexec/ground-control-admission": 0o755, "usr/sbin/abctl": 0o755}
-            for case, path, mode in (("valid", None, None), ("missing helper", next(iter(tools)), None),
-                                     ("writable executable", "usr/sbin/abctl", 0o777)):
+            admission = "usr/libexec/ground-control-admission"
+            tools = {admission: 0o755, ABCTL_ENTRY: 0o755}
+            for case, path, mode in (("valid", None, None), ("missing helper", admission, None),
+                                     ("writable executable", ABCTL_ENTRY, 0o777),
+                                     ("different slot tool", None, None)):
                 with self.subTest(case=case):
                     entries = tools.copy()
                     if path is not None:
@@ -195,7 +198,7 @@ class DeploymentTests(unittest.TestCase):
                         cpio.entry(parent, stat.S_IFDIR | 0o755)
                     for name, perms in entries.items():
                         cpio.entry(name, stat.S_IFREG | perms, 4)
-                        content.write(b"test")
+                        content.write(b"fake" if case == "different slot tool" and name == ABCTL_ENTRY else b"test")
                     cpio.entry("TRAILER!!!")
                     ramdisk = gzip.compress(content.getvalue())
                     page = 4096
@@ -207,10 +210,11 @@ class DeploymentTests(unittest.TestCase):
                     image = Image("boot", Artifact((BASE,), asset.size, asset.sha256), False, sha(raw), len(raw), sha(raw))
                     bundle = deploy.Publication("a" * 40, "b" * 64, {f"gc-file-{asset.sha256}": (asset,)}, {},
                                                 True, {}, {image: "comma mici"})
-                    if path is None:
+                    if case == "valid":
                         deploy.verify_recovery_prerequisites(bundle)
                     else:
-                        with self.assertRaisesRegex(ValueError, f"root-owned executable /{path}"):
+                        error = f"root-owned executable /{path}" if path else "pinned AGNOS slot tool"
+                        with self.assertRaisesRegex(ValueError, error):
                             deploy.verify_recovery_prerequisites(bundle)
 
     def test_serving_dry_run_and_activation_wait_for_recovery_tools_and_upstream_bytes(self):

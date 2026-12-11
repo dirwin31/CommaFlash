@@ -112,12 +112,12 @@ def trial_system(scratch, bundle, assets):
     return image(assets, system.read_bytes(), mirror=False)
 
 
-def build(output):
+def build(output, abctl=None):
     with tempfile.TemporaryDirectory(prefix="ground-control-boot-key-") as scratch:
         private, public = Path(scratch) / "private.pem", Path(scratch) / "public.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], check=True)
         subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
-        assemble(output / "bundle", public, "https://example.org/boot-fixture", 1767225600)
+        assemble(output / "bundle", public, "https://example.org/boot-fixture", 1767225600, abctl=abctl)
         release = output / "release"
         https = release / "https-fixture"
         assets = https / "assets"
@@ -155,4 +155,6 @@ def build(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    build(parser.parse_args().output)
+    parser.add_argument("--abctl", type=Path)
+    args = parser.parse_args()
+    build(args.output, args.abctl)

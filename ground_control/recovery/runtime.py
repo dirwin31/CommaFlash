@@ -11,6 +11,8 @@ from pathlib import Path
 from ground_control.build_resume import build as build_resume
 from ground_control.release import require
 
+from .boot_image import ABCTL_ENTRY, MAX_ABCTL_BYTES, verify_slot_tool
+
 EXES = (
     "/usr/bin/python3.12", "/usr/bin/openssl", "/usr/bin/git",
     "/usr/sbin/wpa_supplicant", "/usr/sbin/mke2fs", "/usr/sbin/blkid", "/usr/sbin/e2fsck",
@@ -49,15 +51,20 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, admissio
     require(1704067200 <= build_epoch <= 4102444800, "Invalid recovery build timestamp")
     require(https(release_base) and "?" not in release_base, "Use an HTTPS release directory")
     subprocess.run(["openssl", "pkey", "-pubin", "-in", public_key, "-noout"], check=True)
+    require(admission is None or abctl is not None, "A qualified writer requires the AGNOS slot tool")
+    slot_tool = None
+    if abctl is not None:
+        with abctl.open("rb") as source:
+            slot_tool = source.read(MAX_ABCTL_BYTES + 1)
+        verify_slot_tool(slot_tool)
     output.mkdir(parents=True, exist_ok=False)
     runtime = output / "root"
     payload = output / "payload"
     payload.mkdir()
-    require(admission is None or abctl is not None, "A qualified writer requires the AGNOS slot tool")
-    if abctl is not None:
-        target = runtime / "usr/sbin/abctl"
+    if slot_tool is not None:
+        target = runtime / ABCTL_ENTRY
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(abctl, target)
+        target.write_bytes(slot_tool)
         target.chmod(0o755)
     if admission is not None:
         target = runtime / "usr/libexec/ground-control-admission"

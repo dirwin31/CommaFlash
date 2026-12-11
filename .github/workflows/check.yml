@@ -32,7 +32,13 @@ jobs:
       - name: Test recovery and installed trial boot
         run: |
           fixtures="$(mktemp -d)"
+          curl --fail --silent --show-error --max-time 30 \
+            https://raw.githubusercontent.com/StarPilotHQ/agnos-builder/5b193a45b93a1587517b08ade4a3e915121ed3e0/userspace/root/usr/sbin/abctl \
+            -o "$fixtures/abctl"
+          docker run --rm --network none -v "$PWD:/workspace:ro" -v "$fixtures:/fixtures:ro" \
+            --entrypoint python3 ground-control-boot-test \
+            -m ground_control.recovery.check_slot_tool /fixtures/abctl
           docker run --rm --network none -v "$PWD:/workspace:ro" -v "$fixtures:/out" \
-            ground-control-builder python3 -m ground_control.recovery.boot_test_inputs /out
+            ground-control-builder python3 -m ground_control.recovery.boot_test_inputs /out --abctl /out/abctl
           docker run --rm --network none -v "$PWD:/workspace:ro" -v "$fixtures:/fixtures:ro" \
             ground-control-boot-test --runtime-bundle /fixtures/bundle --release-bundle /fixtures/release
