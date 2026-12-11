@@ -12,7 +12,7 @@ from ground_control.recovery.install import Cancellation, InstallCancelled
 from ground_control.recovery.network import parse_scan, psk_for
 from ground_control.recovery.provision import Phase, Plan, RecoveryPreparation, PinnedRelease
 from ground_control.test_transaction import fixture_release
-from ground_control.transaction import Journal, Phase as InstallPhase, Transaction
+from ground_control.transaction import BootState, Journal, Phase as InstallPhase, Transaction
 
 
 class FixtureStorage:
@@ -112,6 +112,43 @@ class RecoveryTests(unittest.TestCase):
                 (stage / "pinned-release").write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "pin different releases"):
                     installer.can_resume_offline(pinned, cache)
+
+    def test_trial_review_allows_only_same_boot_activation_retry_on_the_original_slot(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            cache = root / "cache"
+            cache.mkdir()
+            stage = root / ".ground-control"
+            stage.mkdir()
+            (cache / "pending").write_bytes(b"trial-a\n")
+            (cache / "recording-volume").write_bytes(b"\n")
+            release = fixture_release()
+            pinned = PinnedRelease(release, b"descriptor", b"s" * 64)
+            model = "comma mici"
+            storage = SimpleNamespace(probe_userdata=lambda: nullcontext(root), partition_identity=lambda: "userdata-guid",
+                                      cannot_mount_userdata=lambda: False)
+            installer = recovery_install.RecoveryInstaller(model)
+            transaction = Transaction(stage, release, None)
+            journal = Journal("id", release.descriptor_sha256, model, "fs", "b", "a", "boot", InstallPhase.ACTIVATE)
+            with (
+                patch.object(recovery_install, "RecoveryStorage", return_value=storage),
+                patch.object(recovery_install, "private_stage", return_value=stage),
+                patch.object(recovery_install, "trusted_file", side_effect=lambda path, _: path.read_bytes()),
+                patch.object(recovery_install, "recording_identity", return_value=""),
+                patch.object(recovery_install, "verify_recording_mount"),
+                patch.object(recovery_install, "InactivePartitions"),
+                patch.object(recovery_install.slots, "boot_state") as boot,
+            ):
+                transaction.save(journal)
+                boot.return_value = BootState("b", "b", "boot")
+                self.assertEqual(installer.inspect(pinned, cache).target, "a")
+                boot.return_value = BootState("b", "b", "next-boot")
+                with self.assertRaisesRegex(ValueError, "trial slot is no longer selected"):
+                    installer.inspect(pinned, cache)
+                transaction.save(journal, phase=InstallPhase.TRIAL)
+                boot.return_value = BootState("b", "b", "boot")
+                with self.assertRaisesRegex(ValueError, "trial slot is no longer selected"):
+                    installer.inspect(pinned, cache)
 
     def test_cancellation_closes_at_the_commit_boundary(self):
         aborted = Cancellation()

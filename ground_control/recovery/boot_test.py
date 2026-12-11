@@ -18,7 +18,7 @@ VM_KERNEL = Path("/boot/vmlinuz-virt")
 VOLUME_SIZE = 8 * 1024**2
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
-                 "install-finish-cut": "finish", "install-recordings": ""}
+                 "install-finish-cut": "finish", "install-recordings": "", "install-fallback": "fallback"}
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -127,6 +127,10 @@ SCENARIOS = (
              userdata="corrupt", provision="install-staging-cut"),
     Scenario("resume an interrupted inactive-slot write", "install trial-complete",
              userdata="corrupt", provision="install-write-cut"),
+    Scenario("resume an interrupted install from slot B into slot A", "install trial-complete",
+             slot="b", userdata="corrupt", provision="install-write-cut"),
+    Scenario("hold recovery after slot A falls back to slot B", "install trial-fallback-held",
+             slot="b", userdata="corrupt", provision="install-fallback"),
     Scenario("resume after checkout promotion", "install trial-complete",
              userdata="corrupt", provision="install-promotion-cut"),
     Scenario("resume before requesting slot activation", "install trial-complete",
@@ -196,7 +200,8 @@ def fixture_disk(directory, scenario):
     sizes = (8, 8, 256 if large_userdata else 8, 8)
     if install_test:
         labels += tuple(f"{name}_{slot}" for slot in ("a", "b") for name in PARTITIONS if name != "system") + ("persist",)
-        sizes = (8, 96, 384, 8) + (8,) * (len(labels) - 4)
+        systems = (8, 96) if scenario.slot == "a" else (96, 8)
+        sizes = (*systems, 384, 8) + (8,) * (len(labels) - 4)
     with image.open("wb") as drive:
         drive.truncate((sum(sizes) + 16) * 1024**2)
     table = "label: gpt\n" + "".join(f'size={size}MiB, name="{name}"\n' for size, name in zip(sizes, labels))
@@ -245,6 +250,9 @@ def run(scenario, kernel, ramdisk, workspace):
     directory.mkdir()
     disk = fixture_disk(directory, scenario)
     common = "console=ttyAMA0 rdinit=/lab-init quiet panic=1"
+    install_test = scenario.provision in INSTALL_CASES
+    if install_test:
+        common += f" ground_control.test_install=1 ground_control.test_original_slot={scenario.slot}"
     recordings_test = scenario.provision == "install-recordings"
     if recordings_test:
         common += " ground_control.test_recordings=1"
@@ -269,15 +277,16 @@ def run(scenario, kernel, ramdisk, workspace):
         ext4(recordings, tree)
         command += ["-drive", f"file={recordings},format=raw,id=recordings,if=none",
                     "-device", "nvme,drive=recordings,serial=ground-control-fixture"]
-    install_test = scenario.provision in INSTALL_CASES
     if install_test:
-        arguments += " ground_control.test_install=1"
         cut = INSTALL_CASES[scenario.provision]
         if cut in ("write", "promotion", "activation", "staging"):
             boot(command, f"{arguments} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",
                  f"install {cut}-interrupted", timeout=90)
         boot(command, arguments, directory / "install.log", "install ready-for-trial", timeout=90)
-        arguments = f"{common} root=/dev/vda2 androidboot.slot_suffix=_b ground_control.test_install=1"
+        if cut != "fallback":
+            target = "b" if scenario.slot == "a" else "a"
+            target_root = "/dev/vda2" if target == "b" else "/dev/vda1"
+            arguments = f"{common} root={target_root} androidboot.slot_suffix=_{target}"
         if cut:
             arguments += f" ground_control.test_install_cut={cut}"
         if cut == "finish":

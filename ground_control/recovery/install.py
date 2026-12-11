@@ -166,6 +166,18 @@ class RecoveryInstaller:
             require(expected == f"trial-{boot.selected}".encode(),
                     "Current boot and selected slot disagree. Use USB recovery.")
         target = "b" if boot.running == "a" else "a"
+        if expected == f"trial-{target}".encode() and boot.selected == boot.running:
+            # ACTIVATE may be retried only within the boot that started it.
+            message = "The trial slot is no longer selected. Use USB recovery."
+            with storage.probe_userdata() as root:
+                require(root is not None and os.path.lexists(root / userdata.WORKER), message)
+                stage = private_stage(root, create=False)
+                transaction = Transaction(stage, pinned.release, None)
+                require(os.path.lexists(transaction.path), message)
+                journal = transaction.load()
+                require((journal.descriptor_sha256, journal.model, journal.original, journal.target)
+                        == (pinned.release.descriptor_sha256, self.model, boot.running, target), message)
+                require(journal.phase == Phase.ACTIVATE and journal.boot_id == boot.boot_id, message)
         InactivePartitions(pinned.release.images, target)
         if os.path.lexists(recovery.path):
             plan = recovery.load()

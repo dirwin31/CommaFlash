@@ -158,6 +158,8 @@ A file-level install scenario starts with mountable userdata and a separate virt
 
 The interrupted-write variant kills the worker after it syncs the first chunk of the second partition. It checks that slot A remains selected, slot B stays disabled, and the original journal survives. A fresh guest uses the recovery screen's backend to resume the same signed install without Wi-Fi, network time, or an HTTPS server. It skips the already verified first partition, rewrites the partial partition from the beginning, and then boots slot B and confirms the trial.
 
+The reverse interrupted-write scenario starts in slot B, resumes offline, verifies every signed image written to slot A, and confirms the trial in slot A. A separate scenario models exhaustion of slot A's trial retries and restarts slot B. The saved installation review displays the USB recovery message and leaves both slots, the recovery marker, and the journal intact.
+
 The interrupted-promotion variant kills the worker after it syncs the checkout rename and before it restores Wi-Fi or advances the journal. The next guest uses the original transaction and promoted checkout, restores the saved profile, and schedules the trial offline. The test checks for zero repeated partition writes or userdata cleanup and preserves a file created after the interruption through trial confirmation.
 
 The activation variant kills the worker after it records that checkout and Wi-Fi installation finished and before it requests a slot change. A cold guest verifies the same transaction, the disabled target and all seven target images. It activates the trial without repeating partition writes or userdata cleanup.

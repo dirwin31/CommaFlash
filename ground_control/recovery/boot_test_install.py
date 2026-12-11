@@ -28,7 +28,6 @@ ROOT = Path("/recovery")
 DATA = Path("/data")
 SLOT_LABELS = tuple(f"{image}_{slot}" for slot in ("a", "b") for image in PARTITIONS if image != "system")
 LABELS = ("system_a", "system_b", "userdata", "cache", *SLOT_LABELS, "persist")
-PROTECTED = tuple(f"{name}_a" for name in PARTITIONS) + ("persist",)
 PROMOTION_SENTINEL = DATA / "fixture-resume-sentinel"
 
 
@@ -38,13 +37,21 @@ def fixture_cut():
     return next((arg.removeprefix(prefix) for arg in arguments if arg.startswith(prefix)), "")
 
 
-def fixture_slot():
+def fixture_slots():
     model = Path("/sys/firmware/devicetree/base/model").read_bytes().rstrip(b"\0")
     arguments = Path("/proc/cmdline").read_text().split()
     positions = [arg[-1] for arg in arguments if arg in ("androidboot.slot_suffix=_a", "androidboot.slot_suffix=_b")]
-    if model != b"linux,dummy-virt" or "ground_control.test_install=1" not in arguments or len(positions) != 1:
+    prefix = "ground_control.test_original_slot="
+    original_slots = [arg.removeprefix(prefix) for arg in arguments if arg.startswith(prefix)]
+    if (model != b"linux,dummy-virt" or "ground_control.test_install=1" not in arguments or len(positions) != 1
+            or original_slots not in (["a"], ["b"])):
         raise RuntimeError("Install fixture requires a tagged QEMU virt guest")
-    return positions[0]
+    original, = original_slots
+    return positions[0], original, "b" if original == "a" else "a"
+
+
+def fixture_slot():
+    return fixture_slots()[0]
 
 
 def fixture_interlock():
@@ -64,7 +71,8 @@ class FixtureSlotController:
     def read(self):
         if self.path.is_file():
             return json.loads(self.path.read_text())
-        return {"selected": "a", "flags": {"a": slots.ACTIVE | slots.SUCCESS, "b": 0}}
+        _, original, inactive = fixture_slots()
+        return {"selected": original, "flags": {original: slots.ACTIVE | slots.SUCCESS, inactive: 0}}
 
     def selected(self):
         return self.read()["selected"]
@@ -77,15 +85,15 @@ class FixtureSlotController:
         fixture_interlock()
         state = self.read()
         flags = state["flags"]
-        running = fixture_slot()
-        if command == "--set_unbootable" and running == state["selected"] == "a" and target == "b":
+        running, original, inactive = fixture_slots()
+        if command == "--set_unbootable" and running == state["selected"] == original and target == inactive:
             flags[target] = slots.UNBOOTABLE
-        elif command == "--set_active" and running == state["selected"] == "a" and target == "b":
+        elif command == "--set_active" and running == state["selected"] == original and target == inactive:
             if flags[target] != slots.UNBOOTABLE:
                 raise RuntimeError("The virtual target must be disabled before activation")
             flags[target] = slots.ACTIVE | slots.RETRIES
             state["selected"] = target
-        elif command == "--set_success" and running == state["selected"] == "b":
+        elif command == "--set_success" and running == state["selected"] == inactive:
             flags[running] = slots.ACTIVE | slots.SUCCESS
         else:
             raise RuntimeError("Unexpected virtual abctl operation")
@@ -106,16 +114,18 @@ def configure_platform(cache):
 
 
 def protected_digests():
+    _, original, _ = fixture_slots()
     digests = {}
-    for label in PROTECTED:
+    for label in (*(f"{name}_{original}" for name in PARTITIONS), "persist"):
         with partitions.partition_named(label).path.open("rb", buffering=0) as device:
             digests[label] = hashlib.file_digest(device, "sha256").hexdigest()
     return digests
 
 
 def verify_written(images, *, system_mounted=False):
+    _, _, inactive = fixture_slots()
     for image in images:
-        target = partitions.partition_named(f"{image.name}_b")
+        target = partitions.partition_named(f"{image.name}_{inactive}")
         if system_mounted and image.name == "system":
             if Path("/").stat().st_dev != target.device:
                 raise RuntimeError("The trial switched to the wrong system filesystem")
@@ -141,20 +151,22 @@ def fixture_release():
 
 
 def reviewed_install(pinned, *, reformat=True, media_id=""):
+    _, original, inactive = fixture_slots()
     worker = RecoveryInstaller(MODEL)
     review = worker.review(pinned)
-    if (review.reformat, review.target, review.media_id) != (reformat, "b", media_id):
+    if (review.reformat, review.original, review.target, review.media_id) != (reformat, original, inactive, media_id):
         raise RuntimeError("The review did not match the fixture's userdata, target slot and recording volume")
     return worker, review
 
 
 def verify_ready_for_trial(controller, pinned, before, profile, outcome):
+    _, original, inactive = fixture_slots()
     if outcome != "reboot" or protected_digests() != before:
         raise RuntimeError("Recovery did not reach its trial boundary with the active slot intact")
     verify_written(pinned.release.images)
     stage = private_stage(DATA)
     journal = Transaction(stage, pinned.release, None).load()
-    if journal.phase != Phase.TRIAL or journal.target != "b":
+    if (journal.phase, journal.original, journal.target) != (Phase.TRIAL, original, inactive):
         raise RuntimeError("Recovery did not save its trial boundary")
     connections = DATA / "etc/NetworkManager/system-connections"
     if ([path.name for path in connections.iterdir()] != ["ground-control.nmconnection"]
@@ -163,15 +175,16 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     if (DATA / "media/old-recording").exists() or (DATA / ".ssh/authorized_keys").exists():
         raise RuntimeError("Seeded old userdata survived recovery")
     with recoverable_cache() as cache:
-        if (cache / "pending").read_bytes() != b"trial-b\n" or controller.selected() != "b":
+        if (cache / "pending").read_bytes() != f"trial-{inactive}\n".encode() or controller.selected() != inactive:
             raise RuntimeError("Recovery did not schedule the verified slot")
         atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
     print("GROUND-CONTROL-BOOT install ready-for-trial", flush=True)
 
 
 def install_from_recovery(cut="", *, recordings=False):
-    if fixture_slot() != "a":
-        raise RuntimeError("The recovery install must start in slot A")
+    running, original, _ = fixture_slots()
+    if running != original:
+        raise RuntimeError("The recovery install must start in the original slot")
     controller = configure_platform(RUNTIME / "cache")
     pinned = fixture_release()
     before = protected_digests()
@@ -217,7 +230,8 @@ def install_from_recovery(cut="", *, recordings=False):
 
 def install_write_cut():
     fixture_interlock()
-    target = partitions.partition_named("xbl_config_b")
+    _, _, inactive = fixture_slots()
+    target = partitions.partition_named(f"xbl_config_{inactive}")
 
     class InterruptedBlockWriter:
         def __getattr__(self, name):
@@ -280,9 +294,10 @@ def install_staging_cut():
 
 
 def verify_partial_write(stage, pinned):
+    _, _, inactive = fixture_slots()
     first, partial = pinned.release.images[:2]
     verify_written((first,))
-    partial_device = partitions.partition_named(f"{partial.name}_b").path
+    partial_device = partitions.partition_named(f"{partial.name}_{inactive}").path
     with (stage / partial.name).open("rb") as verified, partial_device.open("rb") as actual:
         prefix = verified.read(CHUNK)
         if (len(prefix) != CHUNK or actual.read(CHUNK) != prefix
@@ -303,6 +318,7 @@ def verify_promoted_checkout(stage, pinned, *, profile_restored):
 
 
 def interrupt_and_check_install(cut):
+    _, original, inactive = fixture_slots()
     pinned = fixture_release()
     before = protected_digests()
     with serve_assets(()) as requested:
@@ -318,7 +334,7 @@ def interrupt_and_check_install(cut):
     else:
         journal = transaction.load()
         expected_phase = {"write": Phase.WRITE, "promotion": Phase.INSTALL, "activation": Phase.ACTIVATION_READY}[cut]
-        if journal.phase != expected_phase or journal.original != "a" or journal.target != "b":
+        if (journal.phase, journal.original, journal.target) != (expected_phase, original, inactive):
             raise RuntimeError("The interrupted install did not retain its original journal phase")
         if cut == "write":
             verify_partial_write(stage, pinned)
@@ -330,15 +346,16 @@ def interrupt_and_check_install(cut):
     cache = cache_root / "ground-control"
     controller = FixtureSlotController(cache_root)
     expected_target_flags = 0 if cut == "staging" else slots.UNBOOTABLE
-    if ((cache / "pending").read_bytes() != b"prepare\n" or controller.selected() != "a"
-            or controller.read_flags()[0]["b"] != expected_target_flags):
+    if ((cache / "pending").read_bytes() != b"prepare\n" or controller.selected() != original
+            or controller.read_flags()[0][inactive] != expected_target_flags):
         raise RuntimeError("The target slot became selectable before the interrupted install finished")
     atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
     print(f"GROUND-CONTROL-BOOT install {cut}-interrupted", flush=True)
 
 
 def resume_interrupted_install():
-    if fixture_slot() != "a":
+    running, original, _ = fixture_slots()
+    if running != original:
         raise RuntimeError("The original slot must resume an interrupted write")
     controller = configure_platform(RUNTIME / "cache")
     with recoverable_cache(readonly=True) as cache:
@@ -395,11 +412,49 @@ def resume_interrupted_install():
     verify_ready_for_trial(controller, pinned, before, profile, outcome)
 
 
+def verify_failed_trial():
+    running, original, inactive = fixture_slots()
+    if running != original:
+        raise RuntimeError("Failed-trial recovery must boot the original slot")
+    controller = configure_platform(RUNTIME / "cache")
+    with recoverable_cache() as cache:
+        marker = cache / "pending"
+        expected_marker = f"trial-{inactive}\n".encode()
+        state = controller.read()
+        if marker.read_bytes() != expected_marker or state["selected"] != inactive:
+            raise RuntimeError("The fixture did not start with the trial scheduled")
+        before = json.loads((cache / "fixture-protected").read_bytes())
+        # Model the bootloader exhausting the target's retries and selecting the old slot.
+        state["selected"] = original
+        state["flags"][inactive] = slots.UNBOOTABLE
+        atomic_file(controller.path, lambda destination: destination.write(json.dumps(state).encode()))
+
+    pinned = fixture_release()
+    storage = recovery_install.RecoveryStorage(MODEL, fixture_interlock, None)
+    with storage.probe_userdata() as root:
+        journal_path = Transaction(private_stage(root, create=False), pinned.release, None).path
+        journal = journal_path.read_bytes()
+    saved = recovery_service.Recovery(MODEL).saved_install()
+    if saved != (pinned.release, None, "The trial slot is no longer selected. Use USB recovery."):
+        raise RuntimeError("The recovery review did not report the failed trial")
+    with storage.probe_userdata() as root:
+        if (root / ".ground-control" / journal_path.name).read_bytes() != journal:
+            raise RuntimeError("Checking the failed trial changed its install journal")
+    with recoverable_cache(readonly=True):
+        if controller.read() != state or marker.read_bytes() != expected_marker:
+            raise RuntimeError("Checking the failed trial changed the selected slot or recovery marker")
+    if protected_digests() != before:
+        raise RuntimeError("Checking the failed trial changed a protected partition")
+    verify_written(pinned.release.images)
+    print("GROUND-CONTROL-BOOT install trial-fallback-held", flush=True)
+
+
 def finish_trial(*, interrupt=False):
     from ground_control import resume
 
-    if fixture_slot() != "b":
-        raise RuntimeError("The trial root must boot slot B")
+    running, _, inactive = fixture_slots()
+    if running != inactive:
+        raise RuntimeError("The trial root must boot the slot targeted by recovery")
     controller = configure_platform(Path("/cache"))
     cache = Path("/cache/ground-control")
     before = json.loads((cache / "fixture-protected").read_bytes())
@@ -429,8 +484,8 @@ def finish_trial(*, interrupt=False):
         raise RuntimeError("The successful trial did not finalize its handoff")
     if fixture_cut() in ("promotion", "activation") and PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
         raise RuntimeError("The trial removed data written after the interrupted promotion")
-    if not controller.read_flags()[0]["b"] & slots.SUCCESS or protected_digests() != before:
-        raise RuntimeError("The trial did not confirm slot B with protected partitions intact")
+    if not controller.read_flags()[0][inactive] & slots.SUCCESS or protected_digests() != before:
+        raise RuntimeError("The trial did not confirm the target slot with protected partitions intact")
     verify_trial_support(files.checkout, pinned.release)
     verify_written(pinned.release.images, system_mounted=True)
     print("GROUND-CONTROL-BOOT install trial-complete", flush=True)
@@ -456,6 +511,7 @@ def interrupt_handoff():
 
 
 def reclaim_handoff():
+    running, _, inactive = fixture_slots()
     controller = configure_platform(Path("/cache"))
     before = json.loads(Path("/cache/ground-control/fixture-protected").read_bytes())
     stage = private_stage(DATA)
@@ -467,7 +523,7 @@ def reclaim_handoff():
     if (set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
             or files.launcher.read_bytes() != install.NORMAL_LAUNCHER):
         raise RuntimeError("Reclaiming the completed journal changed the installed launcher")
-    if fixture_slot() != "b" or not controller.read_flags()[0]["b"] & slots.SUCCESS or protected_digests() != before:
+    if running != inactive or not controller.read_flags()[0][inactive] & slots.SUCCESS or protected_digests() != before:
         raise RuntimeError("Reclaiming the completed journal changed the confirmed slot or protected partitions")
     print("GROUND-CONTROL-BOOT install handoff-reclaimed", flush=True)
 
@@ -483,6 +539,8 @@ if __name__ == "__main__":
             interrupt_and_check_install(cut)
         else:
             install_from_recovery()
+    elif sys.argv[1:] == ["interrupted-install"] and cut == "fallback":
+        verify_failed_trial()
     elif sys.argv[1:] == ["interrupted-install"]:
         resume_interrupted_install()
     elif sys.argv[1:] == ["requested"] and "ground_control.test_recordings=1" in Path("/proc/cmdline").read_text().split():
