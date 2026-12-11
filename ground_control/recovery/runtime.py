@@ -97,8 +97,8 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None):
         shutil.copy2(PROJECT / filename, package / filename)
     recovery = package / "recovery"
     recovery.mkdir()
-    for filename in ("assets.py", "clock.py", "install.py", "network.py", "provision.py", "service.py", "storage.py",
-                     *UI_MODULES):
+    for filename in ("assets.py", "clock.py", "install.py", "modem.py", "network.py", "provision.py", "service.py",
+                     "storage.py", *UI_MODULES):
         shutil.copy2(PROJECT / "recovery" / filename, recovery / filename)
     for executable in ("start", "dhcp"):
         shutil.copy2(PROJECT / "recovery" / executable, payload / executable)

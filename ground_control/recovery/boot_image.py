@@ -21,6 +21,12 @@ SIGNATURE_BYTES = 2048
 RSA_SIGNATURE_BYTES = 256
 AGNOS_BOOT_PUBLIC_KEY = Path(__file__).with_name("agnos-boot.pub.pem")
 BOOT_PARTITION_BYTES = 64 * 1024**2
+# comma's bootloader refuses a larger ramdisk and drops to fastboot.
+MAX_RAMDISK_BYTES = 22_020_096
+# The bootloader asks the kernel to ignore any ramdisk on every normal boot. Renaming the option the kernel
+# listens for keeps the rest of the command line, including the slot suffix, exactly as stock.
+SKIP_INITRAMFS = b"\0skip_initramfs\0"
+KEEP_INITRAMFS = b"\0skip_initramf_\0"
 ABCTL_ENTRY = "usr/sbin/abctl"
 MAX_ABCTL_BYTES = 128 * 1024
 # StarPilotHQ/agnos-builder 5b193a45, also observed on AGNOS 20.8.3.
@@ -50,6 +56,7 @@ def build(base, expected_sha256, ramdisk, address, signing_key, output, partitio
     require(len(original) == kernel_end + SIGNATURE_BYTES, "Unexpected AGNOS boot image length")
     payload = ramdisk.read_bytes()
     require(payload.startswith(b"\x1f\x8b"), "Expected a gzip compressed initramfs")
+    require(len(payload) <= MAX_RAMDISK_BYTES, "Recovery ramdisk exceeds the bootloader's size limit")
     require(address % page_size == 0 and kernel_addr + kernel_size <= address
             and tags_addr < address and address + len(payload) <= 2**32, "Invalid ramdisk load address")
     require(kernel_end + align(len(payload), page_size) + SIGNATURE_BYTES <= partition_bytes,
@@ -58,13 +65,15 @@ def build(base, expected_sha256, ramdisk, address, signing_key, output, partitio
     header = bytearray(original[:page_size])
     struct.pack_into("<II", header, 16, len(payload), address)
     kernel = original[page_size:page_size + kernel_size]
+    require(kernel.count(SKIP_INITRAMFS) == 1, "The kernel cannot be told to keep its ramdisk")
+    kernel = kernel.replace(SKIP_INITRAMFS, KEEP_INITRAMFS)
     image_id = hashlib.sha1()
     for component in (kernel, payload, b""):
         image_id.update(component)
         image_id.update(struct.pack("<I", len(component)))
     header[ID_OFFSET:ID_OFFSET + 32] = image_id.digest().ljust(32, b"\0")
     padding = b"\0" * (align(len(payload), page_size) - len(payload))
-    unsigned = bytes(header) + original[page_size:kernel_end] + payload + padding
+    unsigned = bytes(header) + kernel + original[page_size + kernel_size:kernel_end] + payload + padding
 
     with tempfile.TemporaryDirectory() as work:
         digest_path = Path(work, "boot.sha256")

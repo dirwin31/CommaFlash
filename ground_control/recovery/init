@@ -111,7 +111,8 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
       recovery=interrupted-install
     fi
     umount /run/ground-control-data
-  else
+  elif [ "$recovery" = interrupted-install ]; then
+    # AGNOS offers its own reset for unreadable userdata. Stay only when an unfinished install caused it.
     recovery=userdata-unavailable
   fi
 

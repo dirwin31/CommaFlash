@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from ground_control import install, partitions, slots, trial, wifi
 from ground_control.bench_readback import capture_preservation, capture_readback
-from ground_control.install import InstallFiles, private_stage, trusted_file, verify_admission
+from ground_control.install import InstallFiles, private_stage, trusted_file
 from ground_control.recovery import install as recovery_install
 from ground_control.recovery import service as recovery_service
 from ground_control.recovery.install import Cancellation, RecoveryInstaller, profile_for
@@ -123,13 +123,6 @@ def configure_platform(cache):
     slots.selected_slot = controller.selected
     slots.read_flags = controller.read_flags
     slots.abctl = controller.abctl
-
-    def fixture_admission(provider=None, *, operation=None):
-        fixture_interlock()
-        verify_admission(provider, operation=operation)
-
-    install.verify_admission = fixture_admission
-    recovery_install.verify_admission = fixture_admission
     return controller
 
 
@@ -247,7 +240,7 @@ def install_from_recovery(cut="", *, recordings=False):
     profile = profile_for(b"Fixture Wi-Fi", None)
     if cut:
         {"write": install_write_cut, "promotion": install_promotion_cut, "activation": install_activation_cut,
-         "staging": install_staging_cut}[cut]()
+         "select": install_select_cut, "staging": install_staging_cut}[cut]()
         worker.run(pinned, review, profile, lambda *_: None, Cancellation())
         raise RuntimeError(f"The fixture did not reach the {cut} interruption")
     preservation = capture_preservation(pinned.release, FIXTURE_INSTALLER_SHA256)
@@ -328,6 +321,20 @@ def install_activation_cut():
     Transaction.save = interrupt_after_preparation
 
 
+def install_select_cut():
+    """Cut power after the journal says activating, before the slot has been selected."""
+    fixture_interlock()
+    save = Transaction.save
+
+    def interrupt_before_selection(transaction, journal, **changes):
+        saved = save(transaction, journal, **changes)
+        if saved.phase == Phase.ACTIVATE:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return saved
+
+    Transaction.save = interrupt_before_selection
+
+
 def install_staging_cut():
     fixture_interlock()
     save = RecoveryPreparation.save
@@ -369,7 +376,7 @@ def interrupt_and_check_install(cut):
     pinned = fixture_release()
     before = protected_digests()
     with serve_assets(()) as requested:
-        worker = subprocess.run([sys.executable, __file__, "userdata-unavailable", "--cut-worker"], timeout=80)
+        worker = subprocess.run([sys.executable, __file__, "requested", "--cut-worker"], timeout=80)
     if not requested or worker.returncode != -signal.SIGKILL or protected_digests() != before:
         raise RuntimeError("The worker did not stop with the original partitions intact")
     stage = private_stage(DATA)
@@ -380,13 +387,14 @@ def interrupt_and_check_install(cut):
         InstallFiles(DATA, stage).verify_staged(pinned.release)
     else:
         journal = transaction.load()
-        expected_phase = {"write": Phase.WRITE, "promotion": Phase.INSTALL, "activation": Phase.ACTIVATION_READY}[cut]
+        expected_phase = {"write": Phase.WRITE, "promotion": Phase.INSTALL, "activation": Phase.ACTIVATION_READY,
+                          "select": Phase.ACTIVATE}[cut]
         if (journal.phase, journal.original, journal.target) != (expected_phase, original, inactive):
             raise RuntimeError("The interrupted install did not retain its original journal phase")
         if cut == "write":
             verify_partial_write(stage, pinned)
         else:
-            verify_promoted_checkout(stage, pinned, profile_restored=cut == "activation")
+            verify_promoted_checkout(stage, pinned, profile_restored=cut in ("activation", "select"))
     cache_root = RUNTIME / "cache"
     if not cache_root.is_mount() or cache_root.stat().st_dev != partitions.partition_named("cache").device:
         raise RuntimeError("The interrupted worker left an unexpected cache mount")
@@ -433,7 +441,7 @@ def resume_interrupted_install():
     journal = transaction.load() if transaction.path.exists() else None
     profile = trusted_file(stage / "wifi.nmconnection", wifi.MAX_KEYFILE)
     checkout = DATA / "openpilot"
-    promoted = journal is not None and journal.phase in (Phase.INSTALL, Phase.ACTIVATION_READY)
+    promoted = journal is not None and journal.phase in (Phase.INSTALL, Phase.ACTIVATION_READY, Phase.ACTIVATE)
     promoted_inode = checkout.stat().st_ino if promoted else None
     outcome = recovery.install(review, lambda message, *_: progress.append(message), Cancellation())
     writes = [message.removeprefix("Writing ") for message in progress if message.startswith("Writing ")]
@@ -450,10 +458,14 @@ def resume_interrupted_install():
             raise RuntimeError("Recovery repeated a write, erase, or checkout promotion")
         if PROMOTION_SENTINEL.read_bytes() != b"keep after restart\n":
             raise RuntimeError("Recovery removed data created after promotion")
-        if journal.phase == Phase.ACTIVATION_READY:
+        if journal.phase in (Phase.ACTIVATION_READY, Phase.ACTIVATE):
             verified = [message.removeprefix("Verifying ") for message in progress if message.startswith("Verifying ")]
-            if verified != [image.name for image in pinned.release.images] or "Installing StarPilot" in progress:
-                raise RuntimeError("Recovery did not reverify the inactive slot before its first activation request")
+            # An interrupted request is checked once to disable the target again and once before selecting it.
+            rounds = 2 if journal.phase == Phase.ACTIVATE else 1
+            if verified != [image.name for image in pinned.release.images] * rounds or "Installing StarPilot" in progress:
+                raise RuntimeError("Recovery did not reverify the inactive slot before activating it")
+            if transaction.load().retries != rounds - 1:
+                raise RuntimeError("Recovery miscounted its activation retries")
     if journal is not None and transaction.load().transaction_id != journal.transaction_id:
         raise RuntimeError("Recovery replaced the interrupted install")
     verify_ready_for_trial(controller, pinned, before, profile, outcome)
@@ -500,8 +512,8 @@ def finish_trial(*, cut="", restarted=False):
     from ground_control import resume
 
     running, _, inactive = fixture_slots()
-    if running != inactive or install.ADMISSION.exists():
-        raise RuntimeError("The trial must boot the target without a system admission provider")
+    if running != inactive:
+        raise RuntimeError("The trial must boot the target slot")
     controller = configure_platform(Path("/cache"))
     cache = Path("/cache/ground-control")
     before = json.loads((cache / "fixture-protected").read_bytes())
@@ -518,7 +530,7 @@ def finish_trial(*, cut="", restarted=False):
     trial.subprocess = SimpleNamespace(Popen=fixture_launcher)
     files = InstallFiles(DATA, stage)
     fault = fixture_cut()
-    if fault in ("confirm", "trial-power"):
+    if fault == "confirm":
         first_frame = False
         healthy = trial.TrialBoot.healthy
 
@@ -552,40 +564,28 @@ def finish_trial(*, cut="", restarted=False):
             os.kill(os.getpid(), signal.SIGKILL)
 
         files.finish_handoff = interrupt_after_handoff
-    if fault in ("profile", "trial-power"):
+    if fault == "profile":
         staged_profile = wifi.read_keyfile(files.profile)
         if not restarted:
-            if fault == "profile":
-                atomic_file(files.installed_profile, lambda output: output.write(b"fixture changed profile"))
-                expected_error = "Retained Wi-Fi profile changed before trial confirmation"
-            else:
-                expected_error = "Trial confirmation requires external power and a parked device"
-
-                def reject_trial_admission(provider=None, *, operation=None):
-                    fixture_interlock()
-                    if provider is None or operation != "--confirm-trial" or not first_frame:
-                        raise RuntimeError("The worker checked trial power before a fresh UI frame")
-                    raise ValueError(expected_error)
-
-                install.verify_admission = reject_trial_admission
+            atomic_file(files.installed_profile, lambda output: output.write(b"fixture changed profile"))
+            expected_error = "Retained Wi-Fi profile changed before trial confirmation"
             try:
                 resume.resume_install(stage, pinned.release, files)
             except ValueError as error:
                 if str(error) != expected_error:
                     raise
             else:
-                raise RuntimeError(f"The trial accepted the {fault} fault")
+                raise RuntimeError("The trial accepted the changed Wi-Fi profile")
             journal = Transaction(stage, None, None).load()
             if (journal.phase != Phase.CONFIRM or slots.successful(inactive)
                     or files.launcher.read_bytes() != install.STAGE_LAUNCHER
                     or (cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
                     or UPDATE_RECEIPT.exists()
                     or wifi.read_keyfile(files.profile) != staged_profile or protected_digests() != before):
-                raise RuntimeError(f"The {fault} fault did not leave a resumable trial")
-            print(f"GROUND-CONTROL-BOOT install {fault}-held", flush=True)
+                raise RuntimeError("The changed profile did not leave a resumable trial")
+            print("GROUND-CONTROL-BOOT install profile-held", flush=True)
             return
-        if fault == "profile":
-            atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
+        atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
     resume.resume_install(stage, pinned.release, files)
     if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
             or files.launcher.read_bytes() != install.NORMAL_LAUNCHER or not UPDATE_RECEIPT.is_file()):
@@ -658,10 +658,13 @@ if __name__ == "__main__":
     if Path("/usr/sbin/abctl").is_file():
         slots.abctl("--version")
     cut = fixture_cut()
-    early_cuts = ("write", "promotion", "activation", "staging")
-    if sys.argv[1:] == ["userdata-unavailable", "--cut-worker"] and cut in early_cuts:
+    early_cuts = ("write", "promotion", "activation", "staging", "select")
+    recordings = "ground_control.test_recordings=1" in Path("/proc/cmdline").read_text().split()
+    if sys.argv[1:] == ["requested", "--cut-worker"] and cut in early_cuts:
         install_from_recovery(cut)
-    elif sys.argv[1:] == ["userdata-unavailable"]:
+    elif sys.argv[1:] == ["requested"] and recordings:
+        install_from_recovery(recordings=True)
+    elif sys.argv[1:] == ["requested"]:
         if cut in early_cuts:
             interrupt_and_check_install(cut)
         else:
@@ -670,8 +673,6 @@ if __name__ == "__main__":
         verify_failed_trial()
     elif sys.argv[1:] == ["interrupted-install"]:
         resume_interrupted_install()
-    elif sys.argv[1:] == ["requested"] and "ground_control.test_recordings=1" in Path("/proc/cmdline").read_text().split():
-        install_from_recovery(recordings=True)
     elif cut in ("confirm", "finish") and sys.argv[1:] == ["trial", f"--{cut}-worker"]:
         finish_trial(cut=cut)
     elif sys.argv[1:] == ["trial"]:

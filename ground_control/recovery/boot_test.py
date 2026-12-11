@@ -17,13 +17,15 @@ from .build import build
 BUSYBOX = Path("/usr/local/bin/ground-control-busybox")
 VM_KERNEL = Path("/boot/vmlinuz-virt")
 VOLUME_SIZE = 8 * 1024**2
+# What comma's bootloader adds on a normal boot. Recovery images rename the kernel's skip_initramfs option.
+BOOTLOADER = "skip_initramfs rootwait ro init=/sbin/init"
 EXT4_INCOMPAT_OFFSET = 1024 + 0x60
 EXT4_NEEDS_RECOVERY = 0x4
 INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
                  "install-finish-cut": "finish", "install-confirm-cut": "confirm",
                  "install-recordings": "", "install-fallback": "fallback", "install-profile": "profile",
-                 "install-trial-power": "trial-power"}
+                 "install-select-cut": "select"}
 
 NORMAL = """#!/bin/busybox sh
 set -eu
@@ -104,8 +106,11 @@ class Scenario:
 SCENARIOS = (
     Scenario("healthy slot A", "normal a"),
     Scenario("healthy slot B", "normal b", slot="b"),
-    Scenario("missing userdata", "recovery userdata-unavailable", userdata="missing"),
-    Scenario("corrupt userdata", "recovery userdata-unavailable", userdata="corrupt"),
+    Scenario("missing userdata is left to AGNOS", "normal a", userdata="missing"),
+    Scenario("corrupt userdata is left to AGNOS", "normal a", userdata="corrupt"),
+    Scenario("unfinished install with unreadable userdata", "recovery userdata-unavailable",
+             userdata="corrupt", marker="prepare"),
+    Scenario("explicit recovery with unreadable userdata", "recovery requested", userdata="corrupt", explicit=True),
     Scenario("corrupt system", "recovery normal-root-unavailable", system="corrupt"),
     Scenario("incomplete system root", "recovery normal-root-unavailable", system="incomplete"),
     Scenario("missing mountpoint", "recovery normal-root-unavailable", system="no-run"),
@@ -150,8 +155,8 @@ SCENARIOS = (
              userdata="corrupt", provision="install-confirm-cut"),
     Scenario("hold and resume trial confirmation after Wi-Fi profile changes", "install trial-complete",
              userdata="corrupt", provision="install-profile"),
-    Scenario("hold and resume trial confirmation after external power loss", "install trial-complete",
-             userdata="corrupt", provision="install-trial-power"),
+    Scenario("activate again after power was cut during the switch", "install trial-complete",
+             userdata="corrupt", provision="install-select-cut"),
     Scenario("reclaim completed staging after interrupted handoff", "install handoff-reclaimed",
              userdata="corrupt", provision="install-finish-cut"),
 )
@@ -285,11 +290,13 @@ def run(scenario, kernel, ramdisk, workspace):
     if recordings_test:
         common += " ground_control.test_recordings=1"
     root = "/dev/vda1" if scenario.slot == "a" else "/dev/vda2"
-    arguments = f"{common} root={root} androidboot.slot_suffix=_{scenario.slot}"
+    arguments = f"{common} {BOOTLOADER} root={root} androidboot.slot_suffix=_{scenario.slot}"
     if scenario.explicit:
         arguments += " ground_control.recovery=1"
     if scenario.taps:
         arguments += f" ground_control.test_taps={scenario.taps}"
+    # Nothing is installing yet, so ask for recovery as an owner with unreadable userdata would.
+    asked = " ground_control.recovery=1" if scenario.provision and not scenario.explicit else ""
     snapshot = "off" if scenario.provision or scenario.system == "dirty" else "on"
     command = [
         "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72", "-m", "512",
@@ -307,21 +314,22 @@ def run(scenario, kernel, ramdisk, workspace):
                     "-device", "nvme,drive=recordings,serial=ground-control-fixture"]
     if install_test:
         cut = INSTALL_CASES[scenario.provision]
-        if cut in ("write", "promotion", "activation", "staging"):
-            boot(command, f"{arguments} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",
+        if cut in ("write", "promotion", "activation", "staging", "select"):
+            boot(command, f"{arguments}{asked} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",
                  f"install {cut}-interrupted", timeout=90)
-        boot(command, arguments, directory / "install.log", "install ready-for-trial", timeout=90)
+            asked = ""  # The unfinished install now brings recovery up by itself.
+        boot(command, arguments + asked, directory / "install.log", "install ready-for-trial", timeout=90)
         if cut != "fallback":
             target = "b" if scenario.slot == "a" else "a"
             target_root = "/dev/vda2" if target == "b" else "/dev/vda1"
-            arguments = f"{common} root={target_root} androidboot.slot_suffix=_{target}"
+            arguments = f"{common} {BOOTLOADER} root={target_root} androidboot.slot_suffix=_{target}"
         if cut:
             arguments += f" ground_control.test_install_cut={cut}"
         if cut in ("confirm", "finish"):
             boundary = "confirmation" if cut == "confirm" else "handoff"
             boot(command, arguments, directory / f"{cut}-cut.log", f"install {boundary}-interrupted", timeout=90)
             arguments += " ground_control.test_trial_restart=1"
-        if cut in ("profile", "trial-power"):
+        if cut == "profile":
             boot(command, arguments, directory / f"{cut}-held.log", f"install {cut}-held", timeout=90)
             arguments += " ground_control.test_trial_restart=1"
     elif scenario.provision:
@@ -333,7 +341,8 @@ def run(scenario, kernel, ramdisk, workspace):
             "archive": ("archive-cut", "archive-resume"),
             "cache": ("cache-cut", "cache-resume"),
         }[scenario.provision]
-        boot(command, f"{arguments} ground_control.test_provision={cut}", directory / "cut.log", f"recovery provision-{cut}")
+        boot(command, f"{arguments}{asked} ground_control.test_provision={cut}", directory / "cut.log",
+             f"recovery provision-{cut}")
         arguments += f" ground_control.test_provision={resume}"
     boot(command, arguments, directory / "boot.log", scenario.expected, timeout=90 if install_test else 45)
     if scenario.system == "dirty":

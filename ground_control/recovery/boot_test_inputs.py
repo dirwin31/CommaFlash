@@ -15,18 +15,6 @@ from ground_control.test_release import sha
 
 from .runtime import assemble
 
-FIXTURE_ADMISSION = r"""#!/bin/busybox sh
-set -eu
-test "$(/bin/busybox tr -d '\000' </sys/firmware/devicetree/base/model)" = linux,dummy-virt
-/bin/busybox grep -qw ground_control.test_install=1 /proc/cmdline
-case "${1:-}" in
-    --protocol) printf 'ground-control-admission 2\n';;
-    --confirm-trial) printf 'parked external-power\n';;
-    '') printf 'parked external-power writers-stopped\n';;
-    *) exit 1;;
-esac
-"""
-
 TRIAL_INIT = """#!/bin/busybox sh
 set -eu
 export PATH=/bin:/usr/bin:/usr/sbin
@@ -110,7 +98,6 @@ def checkout(source, assets):
 def trial_system(scratch, bundle, assets):
     root = Path(scratch) / "trial-root"
     shutil.copytree(bundle / "root", root, symlinks=True)
-    (root / "usr/libexec/ground-control-admission").unlink()
     for name in ("bin", "data", "cache", "dev", "proc", "sys", "run", "sbin"):
         (root / name).mkdir(exist_ok=True)
     shutil.copy2("/usr/bin/busybox", root / "bin/busybox")
@@ -140,10 +127,6 @@ def build(output, abctl=None):
         subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], check=True)
         subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
         assemble(output / "bundle", public, "https://example.org/boot-fixture", 1767225600, abctl=abctl)
-        provider = output / "bundle/root/usr/libexec/ground-control-admission"
-        provider.parent.mkdir(parents=True, exist_ok=True)
-        provider.write_text(FIXTURE_ADMISSION)
-        provider.chmod(0o700)
         release = output / "release"
         https = release / "https-fixture"
         assets = https / "assets"

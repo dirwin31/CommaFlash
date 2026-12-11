@@ -22,17 +22,17 @@ from ground_control.release import CHUNK, atomic_file, check_space, file_matches
 
 ROOT = Path("/recovery")
 PHASES = {
-    "cut": ("userdata-unavailable", "provision-cut"),
+    "cut": ("requested", "provision-cut"),
     "resume": ("interrupted-install", "provision-resumed"),
-    "download-cut": ("userdata-unavailable", "provision-download-cut"),
+    "download-cut": ("requested", "provision-download-cut"),
     "download-resume": ("interrupted-install", "provision-download-resumed"),
-    "kill-cut": ("userdata-unavailable", "provision-kill-cut"),
+    "kill-cut": ("requested", "provision-kill-cut"),
     "kill-resume": ("interrupted-install", "provision-kill-resumed"),
-    "checkout-cut": ("userdata-unavailable", "provision-checkout-cut"),
+    "checkout-cut": ("requested", "provision-checkout-cut"),
     "checkout-resume": ("interrupted-install", "provision-checkout-resumed"),
-    "archive-cut": ("userdata-unavailable", "provision-archive-cut"),
+    "archive-cut": ("requested", "provision-archive-cut"),
     "archive-resume": ("interrupted-install", "provision-archive-resumed"),
-    "cache-cut": ("userdata-unavailable", "provision-cache-cut"),
+    "cache-cut": ("requested", "provision-cache-cut"),
     "cache-resume": ("interrupted-install", "provision-cache-resumed"),
 }
 RESERVATION = "fixture-space-reservation"

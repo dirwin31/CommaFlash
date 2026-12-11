@@ -4,8 +4,9 @@ import argparse
 import subprocess
 from pathlib import Path
 
-from ground_control.partitions import hardware_model
+from ground_control.partitions import hardware_model, running_slot
 from ground_control.release import fetch_release, require
+from ground_control.recovery import modem
 from ground_control.recovery.clock import set_clock
 from ground_control.recovery.install import RecoveryInstaller, cached_release, profile_for
 from ground_control.recovery.provision import PinnedRelease
@@ -28,8 +29,7 @@ def partitions():
     return result
 
 
-def setup_firmware():
-    parts = partitions()
+def setup_firmware(parts):
     # As AGNOS's boot.sh does, whichever slot is running: updates never write the _b copies.
     for label, directory, filesystem, options in (
         ("modem_a", "/firmware", "vfat", "ro,nosuid,nodev,noexec"),
@@ -53,7 +53,10 @@ class Recovery:
         self.offline = False
 
     def start(self):
-        setup_firmware()
+        parts = partitions()
+        setup_firmware(parts)
+        running = running_slot()
+        modem.start(parts, (running, "b" if running == "a" else "a"))
         self.wifi.start()
 
     def connect(self, network, password):

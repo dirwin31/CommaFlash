@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BUILDER = "ground-control-builder"
 EXTRACT = """set -e
 mkdir /rootfs
-for name in usr etc; do debugfs -R "rdump /$name /rootfs" /system.img >/dev/null 2>&1; done
+for name in usr etc system; do debugfs -R "rdump /$name /rootfs" /system.img >/dev/null 2>&1; done
 test -x /rootfs/usr/bin/bash
 cd /rootfs
 for name in bin sbin lib; do ln -s usr/$name $name; done
