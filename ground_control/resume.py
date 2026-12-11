@@ -65,8 +65,11 @@ def resume_install(directory, release, files):
         files.finalize()
     print("Ground Control installation complete.", flush=True)
     if platform.trial is not None:
-        platform.trial.close()
-        platform.trial.process.wait()
+        try:
+            platform.trial.allow_updates()
+            platform.trial.process.wait()
+        finally:
+            platform.trial.close()
     else:
         os.execv("/usr/sbin/runuser", ["runuser", "-u", "comma", "--", str(files.launcher)])
 

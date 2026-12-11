@@ -56,7 +56,7 @@
      ])
 --- /dev/null
 +++ b/openpilot/starpilot/ground_control.py
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +"""Hand the display and updater service to the signed Ground Control installer."""
 +
 +import os
@@ -64,12 +64,14 @@
 +from pathlib import Path
 +
 +from openpilot.selfdrive.ui.ui_state import ui_state
++from openpilot.starpilot.ground_control_trial import trial_updates_allowed
 +
 +INSTALLER = Path(__file__).resolve().with_name("ground-control-installer")
 +
 +
 +def available() -> bool:
-+  return Path("/AGNOS").exists() and INSTALLER.is_file() and not INSTALLER.is_symlink() and os.access(INSTALLER, os.X_OK)
++  return (Path("/AGNOS").exists() and trial_updates_allowed() and INSTALLER.is_file()
++          and not INSTALLER.is_symlink() and os.access(INSTALLER, os.X_OK))
 +
 +
 +def launch() -> None:

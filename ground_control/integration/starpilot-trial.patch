@@ -1,6 +1,8 @@
+diff --git a/launch_chffrplus.sh b/launch_chffrplus.sh
+index edd4b01..40bdaec 100755
 --- a/launch_chffrplus.sh
 +++ b/launch_chffrplus.sh
-@@ -4,7 +4,12 @@
+@@ -4,7 +4,12 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null && pwd )"
 
  source "$DIR/launch_env.sh"
 
@@ -14,7 +16,7 @@
    python3 "$DIR/scripts/branch_migration.py" --repo "$DIR" || echo "Branch migration deferred; keeping installed software."
  fi
 
-@@ -26,8 +31,14 @@
+@@ -26,8 +31,14 @@ function agnos_init {
    sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
    rm -f /data/scons_cache/config.lock
 
@@ -31,6 +33,26 @@
 
    # TODO: do this without udev in AGNOS
    # udev does this, but sometimes we startup faster
+@@ -125,7 +136,7 @@ function launch {
+   # 2. The FINALIZED consistent file has to exist, indicating there's an update
+   #    that completed successfully and synced to disk.
+
+-  if [ -f "${DIR}/.overlay_init" ]; then
++  if ! ground_control_trial && [ -f "${DIR}/.overlay_init" ]; then
+     find "${DIR}/.git" -newer "${DIR}/.overlay_init" | grep -q '.' 2> /dev/null
+     if [ $? -eq 0 ]; then
+       echo "${DIR} has been modified, skipping overlay update installation"
+@@ -170,7 +181,7 @@ function launch {
+   # hardware specific init
+   if [ -f /AGNOS ]; then
+     agnos_init || return $?
+-    if ! "$DIR/scripts/install_boot_logo.sh"; then
++    if ! ground_control_trial && ! "$DIR/scripts/install_boot_logo.sh"; then
+       echo "StarPilot boot image update failed; continuing startup."
+     fi
+   fi
+diff --git a/openpilot/selfdrive/ui/ui.py b/openpilot/selfdrive/ui/ui.py
+index 07f7875..259d887 100755
 --- a/openpilot/selfdrive/ui/ui.py
 +++ b/openpilot/selfdrive/ui/ui.py
 @@ -1,5 +1,6 @@
@@ -40,12 +62,10 @@
  import sys
  import time
 
-@@ -36,6 +37,16 @@
-     gui_app.measure_frame_phase("controllers", controllers.poll)
-   if preview is not None:
+@@ -38,6 +39,16 @@ def update_frame(preview=None, controllers=None, star=None, game_mode=None, arab
      preview.poll()
-+
-+
+
+
 +def notify_ground_control(path, token):
 +  try:
 +    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
@@ -54,10 +74,12 @@
 +  except (OSError, ValueError):
 +    return False
 +  return True
-
-
++
++
  def main():
-@@ -92,9 +103,21 @@
+   device_type = HARDWARE.get_device_type() if COMMA_HARDWARE else ""
+   camera_core_ui = device_type in ("mici", "tici", "tizi")
+@@ -92,9 +103,21 @@ def main():
    close_layout = getattr(layout, "close", None)
    try:
      poll_arabesque = getattr(layout, "poll_arabesque", None) if BIG_UI else None
@@ -80,3 +102,57 @@
      ):
        if should_render:
          if camera_core_ui and not main_thread_configured:
+diff --git a/openpilot/starpilot/ground_control_trial.py b/openpilot/starpilot/ground_control_trial.py
+new file mode 100644
+index 0000000..dd0dc93
+--- /dev/null
++++ b/openpilot/starpilot/ground_control_trial.py
+@@ -0,0 +1,16 @@
++"""Hold normal update actions until Ground Control finishes a trial boot."""
++
++import os
++import stat
++
++
++def trial_updates_allowed() -> bool:
++  trial_socket = os.environ.get("GROUND_CONTROL_TRIAL_SOCKET")
++  if trial_socket is None:
++    return True
++  marker = os.path.join(os.path.dirname(trial_socket), "complete")
++  try:
++    status = os.stat(marker, follow_symlinks=False)
++  except OSError:
++    return False
++  return stat.S_ISREG(status.st_mode) and status.st_uid == 0 and status.st_mode & 0o022 == 0
+diff --git a/openpilot/system/manager/process_config.py b/openpilot/system/manager/process_config.py
+index 9ea6b4b..0e27088 100644
+--- a/openpilot/system/manager/process_config.py
++++ b/openpilot/system/manager/process_config.py
+@@ -10,6 +10,7 @@ from openpilot.starpilot.maps.shadow_lifecycle import MapdShadowProcess
+ from openpilot.starpilot.models.recovery_process import ModeldProcess
+ from openpilot.starpilot.system.jetlink.process import JetlinkProcess
+ from openpilot.starpilot.sentry_mode.preferences import enabled as sentry_enabled
++from openpilot.starpilot.ground_control_trial import trial_updates_allowed
+ from openpilot.starpilot.galaxy.camera_request import requested as camera_requested
+ from openpilot.starpilot.spot_monitor.preferences import enabled as vasm_enabled
+ from openpilot.starpilot.spot_monitor.inference import DEFAULT_MODEL_PATH
+@@ -124,6 +125,10 @@ def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
+   return not started
+
+
++def update_allowed(started: bool, params: Params, CP: car.CarParams) -> bool:
++  return not started and trial_updates_allowed()
++
++
+ def sentry_motion(started: bool, params: Params, CP: car.CarParams) -> bool:
+   return not started and sentry_enabled(params)
+
+@@ -235,7 +240,7 @@ procs = [
+   PythonProcess("modem", "openpilot.common.hardware.comma.modem", always_run, enabled=COMMA_HARDWARE),
+   PythonProcess("usage_stats", "openpilot.starpilot.analytics.runtime", always_run, enabled=COMMA_HARDWARE),
+   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
+-  PythonProcess("updated", "openpilot.system.updated.updated", only_offroad, enabled=not PC),
++  PythonProcess("updated", "openpilot.system.updated.updated", update_allowed, enabled=not PC),
+   PythonProcess("uploader", "openpilot.system.loggerd.uploader", always_run),
+   # debug procs
+   PythonProcess("webrtcd", "openpilot.system.webrtc.webrtcd", or_(livestream, notcar)),

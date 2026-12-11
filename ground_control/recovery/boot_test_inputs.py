@@ -48,6 +48,7 @@ exec /bin/busybox poweroff -f
 """
 TRIAL_UI = """import os
 import socket
+import stat
 import time
 from pathlib import Path
 
@@ -55,10 +56,16 @@ def after_trial_frame():
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
         channel.sendto(bytes.fromhex(os.environ["GROUND_CONTROL_TRIAL_TOKEN"]), os.environ["GROUND_CONTROL_TRIAL_SOCKET"])
 
+marker = Path(os.environ["GROUND_CONTROL_TRIAL_SOCKET"]).with_name("complete")
+assert not marker.exists()
 after_trial_frame()
 deadline = time.monotonic() + 10
-while b"/data/.ground-control/resume.pyz" in Path("/data/continue.sh").read_bytes() and time.monotonic() < deadline:
+while not marker.exists() and time.monotonic() < deadline:
     time.sleep(0.05)
+status = marker.lstat()
+assert stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o022
+assert b"/data/.ground-control/resume.pyz" not in Path("/data/continue.sh").read_bytes()
+Path("/data/openpilot/fixture-normal-updates").touch()
 """
 
 

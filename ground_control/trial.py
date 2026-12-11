@@ -16,6 +16,7 @@ SOCKET_ENV = "GROUND_CONTROL_TRIAL_SOCKET"
 TOKEN_ENV = "GROUND_CONTROL_TRIAL_TOKEN"
 CREDENTIALS = struct.Struct("=iii")
 RUNTIME = Path("/run/ground-control-trial")
+COMPLETE_MARKER = "complete"
 
 
 class TrialSignal:
@@ -62,6 +63,11 @@ class TrialSignal:
     def close(self):
         self.channel.close()
         self.location.cleanup()
+
+    def allow_updates(self):
+        marker = self.path.with_name(COMPLETE_MARKER)
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        os.close(fd)
 
     def __enter__(self):
         return self
@@ -116,3 +122,7 @@ class TrialBoot:
         if self.signal is not None:
             self.signal.close()
             self.signal = None
+
+    def allow_updates(self):
+        require(self.signal is not None and self.presented, "StarPilot trial did not present a frame")
+        self.signal.allow_updates()

@@ -109,6 +109,17 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
     launch = git(repo, "show", f"{revision}:launch_chffrplus.sh")
     ui = git(repo, "show", f"{revision}:openpilot/selfdrive/ui/ui.py")
     supports_trial = b"function ground_control_trial" in launch and b"after_trial_frame" in ui
+    if recovery:
+        manager = git(repo, "show", f"{revision}:openpilot/system/manager/process_config.py")
+        require(supports_trial and b'if ! ground_control_trial && [ -f "${DIR}/.overlay_init" ]' in launch
+                and b'if ! ground_control_trial && ! "$DIR/scripts/install_boot_logo.sh"' in launch
+                and b"trial_updates_allowed()" in manager,
+                "Recovery releases require the StarPilot trial update and boot-logo interlocks")
+        settings = git(repo, "show", f"{revision}:openpilot/starpilot/ground_control.py")
+        require(b"trial_updates_allowed()" in settings and b'"--from-settings"' in settings,
+                "Recovery releases require the StarPilot Settings handoff")
+        installer_entry = git(repo, "ls-tree", revision, "--", "openpilot/starpilot/ground-control-installer")
+        require(installer_entry.startswith(b"100755 blob "), "Recovery releases require an executable StarPilot installer")
     env = git(repo, "show", f"{revision}:launch_env.sh").decode()
     match = re.search(r"^\s*export AGNOS_VERSION=[\"']?(\d+(?:\.\d+)+)[\"']?\s*$", env, re.M)
     require(match, "Release does not declare an AGNOS version")
@@ -128,6 +139,7 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
             binary = git(repo, "show", f"{revision}:openpilot/starpilot/ground-control-installer", stderr=subprocess.DEVNULL)
         except subprocess.CalledProcessError:
             binary = None
+        require(not recovery or binary is not None, "Recovery releases require the factory and Settings installer")
         if binary is not None:
             verify_installer(binary, public_key, artifact_base)
             (directory / "installer").write_bytes(binary)
