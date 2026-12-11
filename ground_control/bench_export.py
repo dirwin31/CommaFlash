@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .deploy import collect, signed_factory_installer, verify_checkout_installer, verify_recovery_prerequisites
 from .release import file_matches, require
@@ -23,6 +24,7 @@ def export(output, candidates, public_key, base):
     require(candidates and candidates.keys() <= {"stable", "testing"}, "Select Stable, Testing, or both")
     require(not output.exists() and not output.is_symlink(), "Choose a new bench export directory")
     base = base.rstrip("/")
+    require(urlsplit(base).path == "/ground-control", "Use /ground-control at the root of the bench hostname")
     publications = {channel: collect(directory, public_key, channel, base) for channel, directory in candidates.items()}
     for publication in publications.values():
         verify_checkout_installer(publication)

@@ -144,6 +144,9 @@ class DeploymentTests(unittest.TestCase):
             self.assertFalse(any(site.rglob("*.pem")))
             with self.assertRaisesRegex(ValueError, "new bench export directory"):
                 bench_export.export(site, {"stable": directory}, public, BASE)
+            with self.assertRaisesRegex(ValueError, "at the root of the bench hostname"):
+                bench_export.export(directory / "other-site", {"stable": directory}, public,
+                                    "https://flash.example.org/bench/ground-control")
             with self.assertRaisesRegex(ValueError, "qualification must match"):
                 qualify(publication, {})
             legacy = {**pointer, "models": {
