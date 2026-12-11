@@ -285,13 +285,21 @@ def interrupt_preparation(cache, pinned, model):
     verify_active_hash(cache)
 
 
+def verify_prepared_filesystem(storage, plan):
+    # An abrupt shutdown can leave a valid filesystem needing journal replay.
+    # Check it after the installer's normal mount and a clean unmount.
+    subprocess.run(["/bin/busybox", "umount", storage.live_mount], check=True, timeout=15)
+    if not storage.already_formatted(plan.filesystem):
+        raise RuntimeError("The resumed userdata filesystem failed its clean check")
+
+
 def resume_download(cache, pinned, model):
     release = pinned.release
     storage = ResumeStorage(model, fixture_interlock, cache)
     transaction = RecoveryPreparation(cache, storage, stage_download)
     plan = transaction.load()
-    if plan.phase != Phase.PREPARE or not storage.already_formatted(plan.filesystem):
-        raise RuntimeError("The prepared filesystem did not survive the interrupted download")
+    if plan.phase != Phase.PREPARE:
+        raise RuntimeError("The interrupted download did not leave a preparation record")
     reservation = private_stage(storage.mount(plan.filesystem)) / RESERVATION
     reserved_bytes = reservation.stat().st_size if reservation.is_file() else None
     with serve_assets(()) as requested:
@@ -309,6 +317,7 @@ def resume_download(cache, pinned, model):
     if ((stage / "image.xz").exists() or list(stage.glob(".image.xz-*"))
             or (reserved_bytes is not None and reservation.stat().st_size != reserved_bytes)):
         raise RuntimeError("Staging cleanup did not reclaim only the abandoned transfer")
+    verify_prepared_filesystem(storage, plan)
     verify_active_hash(cache)
 
 
@@ -317,8 +326,8 @@ def resume_checkout(cache, pinned, model):
     storage = ResumeStorage(model, fixture_interlock, cache)
     transaction = RecoveryPreparation(cache, storage, stage_download)
     plan = transaction.load()
-    if plan.phase != Phase.PREPARE or not storage.already_formatted(plan.filesystem):
-        raise RuntimeError("The prepared filesystem did not survive the checkout interruption")
+    if plan.phase != Phase.PREPARE:
+        raise RuntimeError("The interrupted checkout did not leave a preparation record")
     stage = private_stage(storage.mount(plan.filesystem))
     reserved_bytes = (stage / RESERVATION).stat().st_size
     transaction.run(pinned)
@@ -328,6 +337,7 @@ def resume_checkout(cache, pinned, model):
     verify_checkout(stage / "checkout", release)
     if list(stage.glob(".checkout-*")) or (stage / RESERVATION).stat().st_size != reserved_bytes:
         raise RuntimeError("Staging cleanup did not reclaim only the interrupted checkout")
+    verify_prepared_filesystem(storage, plan)
     verify_active_hash(cache)
 
 

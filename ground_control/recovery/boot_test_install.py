@@ -120,9 +120,6 @@ def configure_platform(cache):
     slots.selected_slot = controller.selected
     slots.read_flags = controller.read_flags
     slots.abctl = controller.abctl
-    model = fixture_option("model", ("tici", "tizi", "mici"))
-    partitions.MODEL_PATH = Path("/run/ground-control-fixture-model")
-    partitions.MODEL_PATH.write_bytes(f"comma {model}\0".encode())
 
     def fixture_admission(provider=None, *, operation=None):
         fixture_interlock()
@@ -637,6 +634,9 @@ def reclaim_handoff():
 
 if __name__ == "__main__":
     fixture_interlock()
+    model = fixture_option("model", ("tici", "tizi", "mici"))
+    partitions.MODEL_PATH = Path("/run/ground-control-fixture-model")
+    partitions.MODEL_PATH.write_bytes(f"comma {model}\0".encode())
     if Path("/usr/sbin/abctl").is_file():
         slots.abctl("--version")
     cut = fixture_cut()
