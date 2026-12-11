@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .bench import qualification_layout
 from .build_installer import verify_installer
-from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_recovery_tools
+from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_boot_signature, verify_recovery_tools
 from .release import (
     MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, Release, digest, expand_image, https, require, transfer_verified,
     verify_descriptor,
@@ -283,7 +283,7 @@ def verify_upstream(publication):
             raise ValueError(f"No AGNOS mirror served the signed bytes for {label}")
 
 
-def verify_recovery_prerequisites(publication):
+def verify_recovery_prerequisites(publication, *, check_tools=True):
     require(publication.recovery_boots, "The signed candidate has no recovery boot image")
     with tempfile.TemporaryDirectory() as work:
         raw = Path(work, "boot.img")
@@ -292,8 +292,10 @@ def verify_recovery_prerequisites(publication):
             asset, = publication.releases[f"gc-file-{image.artifact.sha256}"]
             try:
                 expand_image(asset.path, image, raw)
-                verify_recovery_tools(raw)
-            except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error) as error:
+                verify_boot_signature(raw)
+                if check_tools:
+                    verify_recovery_tools(raw)
+            except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error, subprocess.SubprocessError) as error:
                 raise ValueError(f"{model} recovery boot image: {error}") from error
 
 
@@ -314,8 +316,10 @@ def main():
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--activate", action="store_true")
     parser.add_argument("--verify-serving", action="store_true", help="check staged public assets and AGNOS mirrors")
+    parser.add_argument("--verify-boot-signatures", action="store_true",
+                        help="verify recovery boot signatures against the AGNOS boot public key")
     parser.add_argument("--verify-recovery-tools", action="store_true",
-                        help="check for recovery admission and slot tools in the signed boot images")
+                        help="verify recovery boot signatures and bundled admission and slot tools")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--qualification", type=Path, help="validate this hardware report against the signed candidate")
     report.add_argument("--qualification-template", action="store_true", help="print an empty report for the signed candidate")
@@ -331,6 +335,8 @@ def main():
             qualify(bundle, read_json(args.qualification, MAX_DESCRIPTOR))
         if args.verify_recovery_tools or (args.activate and bundle.recovery):
             verify_recovery_prerequisites(bundle)
+        elif args.verify_boot_signatures:
+            verify_recovery_prerequisites(bundle, check_tools=False)
         if args.activate:
             verify_current_revision(args.channel, bundle.revision)
         if args.upload:

@@ -218,15 +218,22 @@ class DeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "signed bytes for system for comma tici"):
                 deploy.verify_upstream(publication)
 
-    def test_verifies_required_recovery_tools_in_the_signed_boot_image(self):
+    def test_verifies_boot_signature_and_required_recovery_tools(self):
         with tempfile.TemporaryDirectory() as work, patch.object(boot_image, "ABCTL_SHA256", sha(b"test")):
-            packed = Path(work, "boot.xz")
+            directory = Path(work)
+            packed = directory / "boot.xz"
+            public, private, other = (directory / name for name in ("public.pem", "private.pem", "other.pem"))
+            for key in (private, other):
+                subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                                "-out", key], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
             admission = "usr/libexec/ground-control-admission"
             tools = {admission: 0o755, ABCTL_ENTRY: 0o755}
             for case, path, mode in (("valid", None, None), ("missing helper", admission, None),
                                      ("writable executable", ABCTL_ENTRY, 0o777),
-                                     ("different slot tool", None, None)):
-                with self.subTest(case=case):
+                                     ("different slot tool", None, None), ("wrong signer", None, None),
+                                     ("modified signed payload", None, None), ("modified signature padding", None, None)):
+                with self.subTest(case=case), patch.object(boot_image, "AGNOS_BOOT_PUBLIC_KEY", public):
                     entries = tools.copy()
                     if path is not None:
                         if mode is None:
@@ -244,8 +251,18 @@ class DeploymentTests(unittest.TestCase):
                     ramdisk = gzip.compress(content.getvalue())
                     page = 4096
                     header = HEADER.pack(b"ANDROID!", 1, 0, len(ramdisk), 0, 0, 0, 0, page, 0, 0)
-                    raw = header.ljust(2 * page, b"\0") + ramdisk.ljust(align(len(ramdisk), page), b"\0")
-                    raw += bytes(SIGNATURE_BYTES)
+                    body = header.ljust(2 * page, b"\0") + ramdisk.ljust(align(len(ramdisk), page), b"\0")
+                    key = other if case == "wrong signer" else private
+                    signature = subprocess.run(
+                        ["openssl", "pkeyutl", "-sign", "-inkey", key,
+                         "-pkeyopt", "digest:sha256", "-pkeyopt", "rsa_padding_mode:pkcs1"],
+                        input=hashlib.sha256(body).digest(), check=True, capture_output=True,
+                    ).stdout
+                    if case == "modified signed payload":
+                        body = body[:page] + b"\x01" + body[page + 1:]
+                    raw = body + signature.ljust(SIGNATURE_BYTES, b"\0")
+                    if case == "modified signature padding":
+                        raw = raw[:-1] + b"\x01"
                     packed.write_bytes(lzma.compress(raw))
                     asset = deploy.File.from_path(packed)
                     image = Image("boot", Artifact((BASE,), asset.size, asset.sha256), False, sha(raw), len(raw), sha(raw))
@@ -253,10 +270,19 @@ class DeploymentTests(unittest.TestCase):
                                                 True, {}, {image: "comma mici"})
                     if case == "valid":
                         deploy.verify_recovery_prerequisites(bundle)
-                    else:
-                        error = f"root-owned executable /{path}" if path else "pinned AGNOS slot tool"
-                        with self.assertRaisesRegex(ValueError, error):
-                            deploy.verify_recovery_prerequisites(bundle)
+                        continue
+                    if case == "missing helper":
+                        deploy.verify_recovery_prerequisites(bundle, check_tools=False)
+                    errors = {
+                        "missing helper": f"root-owned executable /{admission}",
+                        "writable executable": f"root-owned executable /{ABCTL_ENTRY}",
+                        "different slot tool": "pinned AGNOS slot tool",
+                        "wrong signer": "AGNOS boot signature verification failed",
+                        "modified signed payload": "AGNOS boot signature verification failed",
+                        "modified signature padding": "Invalid AGNOS boot signature padding",
+                    }
+                    with self.assertRaisesRegex(ValueError, errors[case]):
+                        deploy.verify_recovery_prerequisites(bundle)
 
     def test_serving_dry_run_and_activation_wait_for_recovery_tools_and_upstream_bytes(self):
         publication = deploy.Publication("a" * 40, "b" * 64, {}, {}, True, {})
@@ -278,6 +304,11 @@ class DeploymentTests(unittest.TestCase):
             serving.assert_called_once_with(BASE, publication)
             upstream.assert_called_once_with(publication)
             prerequisites.assert_not_called()
+            github.assert_not_called()
+            with patch.object(sys, "argv", [*args, "--verify-boot-signatures"]):
+                deploy.main()
+            prerequisites.assert_called_once_with(publication, check_tools=False)
+            prerequisites.reset_mock()
             github.assert_not_called()
             with (
                 patch.object(sys, "argv", [*args, "--qualification-template", "--upload", "--repo", "StarPilotHQ/flash"]),

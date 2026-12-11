@@ -18,7 +18,7 @@ from .release import (
     download, expand_image, git, https, materialize_checkout, require, tree_budget, verify_descriptor,
 )
 
-from .recovery.boot_image import BOOT_PARTITION_BYTES, build as build_boot_image
+from .recovery.boot_image import BOOT_PARTITION_BYTES, build as build_boot_image, verify_boot_signature
 
 HARDWARE = "openpilot/common/hardware/comma"
 
@@ -68,7 +68,9 @@ def recovery_boot(stock, directory, ramdisk, address, boot_key, artifact_base):
     image = Image.parse("boot", stock)
     download(image.artifact, archive)
     expand_image(archive, image, raw)
+    verify_boot_signature(raw, recovery=False)
     build_boot_image(raw, image.raw_sha256, ramdisk, address, boot_key, candidate, BOOT_PARTITION_BYTES)
+    verify_boot_signature(candidate)
     with candidate.open("rb") as source:
         raw_hash = hashlib.file_digest(source, "sha256").hexdigest()
     name = f"boot-recovery-{raw_hash}.xz"

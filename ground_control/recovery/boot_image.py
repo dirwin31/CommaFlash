@@ -11,11 +11,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ground_control.release import atomic_file, require
+from ground_control.release import CHUNK, atomic_file, require
 
 HEADER = struct.Struct("<8s10I")
 ID_OFFSET = 576
 SIGNATURE_BYTES = 2048
+RSA_SIGNATURE_BYTES = 256
+AGNOS_BOOT_PUBLIC_KEY = Path(__file__).with_name("agnos-boot.pub.pem")
 BOOT_PARTITION_BYTES = 64 * 1024**2
 ABCTL_ENTRY = "usr/sbin/abctl"
 MAX_ABCTL_BYTES = 128 * 1024
@@ -73,17 +75,52 @@ def build(base, expected_sha256, ramdisk, address, signing_key, output, partitio
     atomic_file(output, lambda target: target.write(unsigned + signature.ljust(SIGNATURE_BYTES, b"\0")))
 
 
+def boot_layout(source, *, recovery):
+    header = source.read(HEADER.size)
+    require(len(header) == HEADER.size, "AGNOS boot header is truncated")
+    magic, kernel, _, ramdisk, _, second, _, _, page, version, _ = HEADER.unpack(header)
+    require(magic == b"ANDROID!" and page == 4096 and version == second == 0 and kernel > 0,
+            "Expected an AGNOS boot v0 image")
+    require(bool(ramdisk) == recovery, "Unexpected ramdisk in the AGNOS boot image")
+    start = page + align(kernel, page)
+    unsigned = start + align(ramdisk, page)
+    require(source.seek(0, io.SEEK_END) == unsigned + SIGNATURE_BYTES <= BOOT_PARTITION_BYTES,
+            "Unexpected AGNOS boot image length")
+    return start, ramdisk, unsigned
+
+
+def verify_boot_signature(boot, *, recovery=True):
+    """Verify the complete AGNOS boot payload against the stock boot public key."""
+    with boot.open("rb") as source:
+        _, _, unsigned = boot_layout(source, recovery=recovery)
+        source.seek(unsigned)
+        trailer = source.read(SIGNATURE_BYTES)
+        require(len(trailer) == SIGNATURE_BYTES and trailer[RSA_SIGNATURE_BYTES:] == bytes(
+            SIGNATURE_BYTES - RSA_SIGNATURE_BYTES,
+        ), "Invalid AGNOS boot signature padding")
+        source.seek(0)
+        hasher = hashlib.sha256()
+        remaining = unsigned
+        while remaining:
+            chunk = source.read(min(remaining, CHUNK))
+            require(chunk, "AGNOS boot payload is truncated")
+            hasher.update(chunk)
+            remaining -= len(chunk)
+    with tempfile.TemporaryDirectory() as work:
+        signature = Path(work, "boot.sig")
+        signature.write_bytes(trailer[:RSA_SIGNATURE_BYTES])
+        result = subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", AGNOS_BOOT_PUBLIC_KEY, "-sigfile", signature,
+             "-pkeyopt", "digest:sha256", "-pkeyopt", "rsa_padding_mode:pkcs1"],
+            input=hasher.digest(), capture_output=True, timeout=10, check=False,
+        )
+    require(result.returncode == 0, "AGNOS boot signature verification failed")
+
+
 def verify_recovery_tools(boot):
     """Inspect the canonical initramfs without installing or executing its files."""
     with boot.open("rb") as source:
-        header = source.read(HEADER.size)
-        require(len(header) == HEADER.size, "Recovery boot header is truncated")
-        magic, kernel, _, ramdisk, _, second, _, _, page, version, _ = HEADER.unpack(header)
-        require(magic == b"ANDROID!" and page == 4096 and version == second == 0 and kernel > 0 and ramdisk > 0,
-                "Expected a recovery ramdisk in an AGNOS boot v0 image")
-        start = page + align(kernel, page)
-        require(start + align(ramdisk, page) + SIGNATURE_BYTES == boot.stat().st_size,
-                "Unexpected recovery boot image length")
+        start, ramdisk, _ = boot_layout(source, recovery=True)
         source.seek(start)
         payload = source.read(ramdisk)
 
