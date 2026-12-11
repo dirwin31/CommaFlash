@@ -1,5 +1,9 @@
 import unittest
 
+from pathlib import Path
+from unittest.mock import patch
+
+from . import wifi
 from .wifi import sanitize
 
 UUID = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
@@ -33,6 +37,38 @@ class WiFiTests(unittest.TestCase):
         self.assertNotIn("seen-bssids", result)
         self.assertNotIn("permissions", result)
         self.assertNotIn("dns=", result)
+
+    def test_active_profile_accepts_runtime_and_persistent_keyfiles(self):
+        result = sanitize(PROFILE.encode(), UUID)
+        for directory, expected_directory in (
+            (wifi.RUNTIME_PROFILE_DIR, wifi.RUNTIME_PROFILE_DIR),
+            (wifi.PROFILE_DIR, wifi.PROFILE_DIR),
+            (wifi.SYSTEM_PROFILE_DIR, wifi.PROFILE_DIR),
+        ):
+            with self.subTest(directory=directory):
+                rows = [[f"{UUID}:802-11-wireless:wlan0"], [f"{UUID}:{directory}/profile.nmconnection"]]
+                with patch.object(wifi, "nmcli", side_effect=rows), patch.object(
+                    wifi, "read_keyfile", return_value=PROFILE.encode(),
+                ) as read_keyfile:
+                    self.assertEqual(wifi.active_profile(), result)
+                read_keyfile.assert_called_once_with(expected_directory / "profile.nmconnection")
+
+    def test_active_profile_rejects_keyfiles_outside_known_directories(self):
+        filename = Path("/tmp/example/private-network.nmconnection")
+        rows = [[f"{UUID}:802-11-wireless:wlan0"], [f"{UUID}:{filename}"]]
+        with patch.object(wifi, "nmcli", side_effect=rows), patch.object(wifi, "read_keyfile") as read_keyfile:
+            with self.assertRaisesRegex(ValueError, "^Unsupported NetworkManager profile directory$"):
+                wifi.active_profile()
+        read_keyfile.assert_not_called()
+
+    def test_export_preserves_ipv6_modes_without_static_configuration(self):
+        for method in ("auto", "ignore", "disabled"):
+            with self.subTest(method=method):
+                profile = PROFILE + f"\n[ipv6]\nmethod={method}\n"
+                self.assertIn(f"[ipv6]\nmethod={method}\n", sanitize(profile.encode(), UUID).decode())
+        for profile in (PROFILE.replace("method=auto", "method=manual"), PROFILE + "\n[ipv6]\nmethod=manual\n"):
+            with self.assertRaisesRegex(ValueError, "automatic IPv4"):
+                sanitize(profile.encode(), UUID)
 
     def test_missing_credentials_fail_before_erase(self):
         with self.assertRaisesRegex(ValueError, "saved WPA2"):

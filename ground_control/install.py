@@ -110,6 +110,7 @@ class InstallFiles:
         self.checkout = root / "openpilot"
         self.staged_checkout = directory / "checkout"
         self.profile = directory / "wifi.nmconnection"
+        self.installed_profile = root / wifi.PROFILE_SUBDIR / "ground-control.nmconnection"
 
     def verify_staged(self, release):
         verify_trial_support(self.staged_checkout, release)
@@ -141,11 +142,16 @@ class InstallFiles:
                 "Installed StarPilot checkout has unexpected ownership")
         profile = trusted_file(self.profile, wifi.MAX_KEYFILE)
         guard()
-        profile_dir = self.root / "etc/NetworkManager/system-connections"
+        profile_dir = self.installed_profile.parent
         profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         require(profile_dir.resolve(strict=True) == profile_dir, "Unsafe Wi-Fi restore directory")
-        atomic_file(profile_dir / "ground-control.nmconnection", lambda target: target.write(profile))
+        atomic_file(self.installed_profile, lambda target: target.write(profile))
         os.sync()
+
+    def verify_wifi_profile(self):
+        expected = trusted_file(self.profile, wifi.MAX_KEYFILE)
+        require(wifi.read_keyfile(self.installed_profile) == expected,
+                "Retained Wi-Fi profile changed before trial confirmation")
 
     def install_handoff(self):
         executable(self.launcher, STAGE_LAUNCHER)
@@ -281,6 +287,7 @@ class NativePlatform:
         return slots.successful(target)
 
     def mark_successful(self, target):
+        self.files.verify_wifi_profile()
         slots.mark_successful(target)
 
     def finish(self):

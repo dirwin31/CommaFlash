@@ -8,9 +8,12 @@ import subprocess
 from pathlib import Path
 from uuid import UUID
 
-from .release import atomic_file, require
+from .release import require
 
-PROFILE_DIR = Path("/data/etc/NetworkManager/system-connections")
+PROFILE_SUBDIR = Path("etc/NetworkManager/system-connections")
+PROFILE_DIR = Path("/data") / PROFILE_SUBDIR
+SYSTEM_PROFILE_DIR = Path("/") / PROFILE_SUBDIR
+RUNTIME_PROFILE_DIR = Path("/run/NetworkManager/system-connections")
 MAX_KEYFILE = 65536
 
 
@@ -25,19 +28,29 @@ def active_profile():
     candidates = [line.split(":")[0] for line in connections if line.endswith(":802-11-wireless:wlan0")]
     require(len(candidates) == 1, "Connect wlan0 to one Wi-Fi network")
     identity = str(UUID(candidates[0]))
-    directory = PROFILE_DIR.resolve(strict=True)
-    require(directory == PROFILE_DIR, "Unexpected NetworkManager profile directory")
     rows = nmcli("-t", "-e", "no", "-f", "UUID,FILENAME", "connection", "show")
     filenames = [Path(line.partition(":")[2]) for line in rows if line.startswith(identity + ":")]
-    require(len(filenames) == 1 and filenames[0].parent in (directory, Path("/etc/NetworkManager/system-connections")),
-            "The active Wi-Fi profile is not stored in userdata")
-    filename = directory / filenames[0].name
-    with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-        status = os.fstat(source.fileno())
-        require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and status.st_mode & 0o077 == 0,
-                "Wi-Fi profile permissions are unsafe")
-        keyfile = source.read(MAX_KEYFILE + 1)
-    return sanitize(keyfile, identity)
+    require(len(filenames) == 1, "The active Wi-Fi profile has no unique keyfile")
+    filename = filenames[0]
+    if filename.parent == SYSTEM_PROFILE_DIR:
+        filename = PROFILE_DIR / filename.name
+    require(filename.parent in (PROFILE_DIR, RUNTIME_PROFILE_DIR), "Unsupported NetworkManager profile directory")
+    return sanitize(read_keyfile(filename), identity)
+
+
+def read_keyfile(filename):
+    """Read only a bounded, root-owned keyfile from a canonical directory."""
+    try:
+        require(filename.parent.resolve(strict=True) == filename.parent, "Unexpected NetworkManager profile directory")
+        with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            status = os.fstat(source.fileno())
+            require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and status.st_mode & 0o077 == 0,
+                    "Wi-Fi profile permissions are unsafe")
+            keyfile = source.read(MAX_KEYFILE + 1)
+    except OSError:
+        raise ValueError("Could not read the Wi-Fi profile") from None
+    require(0 < len(keyfile) <= MAX_KEYFILE, "Wi-Fi profile has an invalid size")
+    return keyfile
 
 
 def sanitize(keyfile, identity):
@@ -56,9 +69,10 @@ def sanitize(keyfile, identity):
     wifi = source["wifi"]
     require(wifi.get("mode", "infrastructure") == "infrastructure" and bool(wifi.get("ssid")),
             "Unsupported Wi-Fi network mode")
-    for family in ("ipv4", "ipv6"):
-        method = source.get(family, "method", fallback="auto")
-        require(method == "auto", "Wi-Fi retention requires automatic IP configuration")
+    ipv4_method = source.get("ipv4", "method", fallback="auto")
+    ipv6_method = source.get("ipv6", "method", fallback="auto")
+    require(ipv4_method == "auto" and ipv6_method in ("auto", "ignore", "disabled"),
+            "Wi-Fi retention requires automatic IPv4 and no manual IPv6 configuration")
     require(source.get("proxy", "method", fallback="none") == "none"
             and not source.get("proxy", "pac-url", fallback=""), "Wi-Fi retention requires a direct connection")
 
@@ -77,13 +91,8 @@ def sanitize(keyfile, identity):
         result["wifi-security"] = {name: security[name] for name in ("key-mgmt", "psk", "pmf", "proto", "pairwise", "group")
                                    if name in security}
     result["ipv4"] = {"method": "auto"}
-    result["ipv6"] = {"method": "auto"}
+    result["ipv6"] = {"method": ipv6_method}
 
     with io.StringIO() as output:
         result.write(output, space_around_delimiters=False)
         return output.getvalue().encode("utf-8")
-
-
-def restore(destination, keyfile):
-    require(destination.parent.resolve(strict=True) == PROFILE_DIR, "Unexpected Wi-Fi restore directory")
-    atomic_file(destination, lambda target: target.write(keyfile))

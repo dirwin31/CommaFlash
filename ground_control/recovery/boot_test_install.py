@@ -449,7 +449,7 @@ def verify_failed_trial():
     print("GROUND-CONTROL-BOOT install trial-fallback-held", flush=True)
 
 
-def finish_trial(*, cut=""):
+def finish_trial(*, cut="", restarted=False):
     from ground_control import resume
 
     running, _, inactive = fixture_slots()
@@ -504,6 +504,26 @@ def finish_trial(*, cut=""):
             os.kill(os.getpid(), signal.SIGKILL)
 
         files.finish_handoff = interrupt_after_handoff
+    if fixture_cut() == "profile":
+        staged_profile = wifi.read_keyfile(files.profile)
+        if not restarted:
+            atomic_file(files.installed_profile, lambda output: output.write(b"fixture changed profile"))
+            try:
+                resume.resume_install(stage, pinned.release, files, None)
+            except ValueError as error:
+                if str(error) != "Retained Wi-Fi profile changed before trial confirmation":
+                    raise
+            else:
+                raise RuntimeError("The trial accepted a changed Wi-Fi profile")
+            journal = Transaction(stage, None, None).load()
+            if (journal.phase != Phase.CONFIRM or slots.successful(inactive)
+                    or files.launcher.read_bytes() != install.STAGE_LAUNCHER
+                    or (cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
+                    or wifi.read_keyfile(files.profile) != staged_profile or protected_digests() != before):
+                raise RuntimeError("The changed Wi-Fi profile did not leave a resumable trial")
+            print("GROUND-CONTROL-BOOT install profile-held", flush=True)
+            return
+        atomic_file(files.installed_profile, lambda output: output.write(staged_profile))
     resume.resume_install(stage, pinned.release, files, None)
     if ((cache / "pending").exists() or set(path.name for path in stage.iterdir()) != {install.STAGING_LOCK}
             or files.launcher.read_bytes() != install.NORMAL_LAUNCHER):
@@ -596,6 +616,6 @@ if __name__ == "__main__":
         elif cut == "confirm" and not restarted:
             interrupt_confirmation()
         else:
-            finish_trial()
+            finish_trial(restarted=restarted)
     else:
         raise RuntimeError(f"Unexpected install fixture entry {sys.argv[1:]}")

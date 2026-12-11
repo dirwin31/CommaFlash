@@ -10,7 +10,7 @@ from unittest.mock import patch
 from . import install, mounted, userdata
 from .install import InstallFiles, NativePlatform
 from .recovery.install import Cancellation
-from .release import PARTITIONS, Image, Release, git
+from .release import PARTITIONS, Image, Release, atomic_file, git
 from .transaction import BootState, Journal, Phase, Transaction
 
 
@@ -87,6 +87,33 @@ class InstallTests(unittest.TestCase):
                 self.assertFalse(files.staged_checkout.exists())
                 self.assertEqual((files.checkout / "fixture").read_text(), "checkout fixture")
                 self.assertEqual(profile.read_bytes(), b"profile fixture")
+
+    def test_trial_confirmation_requires_the_private_restored_profile(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            files = InstallFiles(root, install.private_stage(root))
+            expected = b"staged profile"
+            atomic_file(files.profile, lambda output: output.write(expected))
+            restored = files.installed_profile
+            restored.parent.mkdir(parents=True)
+            worker = NativePlatform(files)
+            with patch.object(install.slots, "mark_successful") as mark:
+                with self.assertRaisesRegex(ValueError, "Could not read"):
+                    worker.mark_successful("b")
+                restored.symlink_to(files.profile)
+                with self.assertRaisesRegex(ValueError, "Could not read"):
+                    worker.mark_successful("b")
+                atomic_file(restored, lambda output: output.write(b"changed profile"))
+                with self.assertRaisesRegex(ValueError, "Retained Wi-Fi profile changed"):
+                    worker.mark_successful("b")
+                atomic_file(restored, lambda output: output.write(expected))
+                restored.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "permissions are unsafe"):
+                    worker.mark_successful("b")
+                mark.assert_not_called()
+                restored.chmod(0o600)
+                worker.mark_successful("b")
+                mark.assert_called_once_with("b")
 
     def test_completed_install_can_resume_each_side_of_launcher_handoff(self):
         with tempfile.TemporaryDirectory() as work:
