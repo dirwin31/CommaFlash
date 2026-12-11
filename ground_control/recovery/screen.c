@@ -6,6 +6,7 @@
 #include FT_FREETYPE_H
 #include <linux/input.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -22,22 +23,50 @@ static uint32_t connector;
 static struct drm_mode_create_dumb buffer;
 static drmModeCrtc *previous;
 static uint8_t *pixels;
-static uint8_t *shadow;
+static uint32_t *canvas;  /* Landscape, as the owner sees the mounted device. */
+static int canvas_width, canvas_height;
+static int canonical_zero;
 static FT_Library freetype;
 static FT_Face font;
 static struct input_absinfo x_axis, y_axis;
 static int touch_slot;
 static int x, y, touching, last_touching;
 
-int gc_width(void) { return (int) buffer.width; }
-int gc_height(void) { return (int) buffer.height; }
+int gc_width(void) { return canvas_width; }
+int gc_height(void) { return canvas_height; }
+
+/*
+ * comma panels scan out in portrait and are mounted landscape. Boards whose som_id is 1 are turned the other way.
+ * These two transforms match comma's display driver:
+ * https://github.com/commaai/raylib/blob/eed079308644246c9655b74422c1a4cec26d65c1/src/platforms/rcore_comma.c
+ */
+static void from_panel(int panel_x, int panel_y, int *left, int *top) {
+  *left = canonical_zero ? (int) buffer.height - 1 - panel_y : panel_y;
+  *top = canonical_zero ? panel_x : (int) buffer.width - 1 - panel_x;
+}
+
+static int read_orientation(const char *path) {
+  FILE *source = fopen(path, "r");
+  if (!source) return 0;
+  int origin = 0;
+  int read = fscanf(source, "%d", &origin);
+  fclose(source);
+  return read == 1 ? origin == 1 : -1;
+}
+
+static int create_canvas(void) {
+  canvas_width = (int) buffer.height;
+  canvas_height = (int) buffer.width;
+  canvas = calloc((size_t) canvas_width * (size_t) canvas_height, sizeof(*canvas));
+  return canvas ? 0 : -1;
+}
 
 void gc_close(void) {
   if (previous && previous->mode_valid)
     drmModeSetCrtc(card, previous->crtc_id, previous->buffer_id, previous->x, previous->y,
                    &connector, 1, &previous->mode);
   if (previous) drmModeFreeCrtc(previous);
-  if (shadow) free(shadow);
+  free(canvas);
   if (pixels) munmap(pixels, buffer.size);
   if (framebuffer) drmModeRmFB(card, framebuffer);
   if (buffer.handle) {
@@ -101,14 +130,14 @@ int gc_open(const char *card_path, const char *input_path, const char *font_path
   void *mapped = mmap(NULL, buffer.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (off_t) map.offset);
   if (mapped == MAP_FAILED) return -4;
   pixels = mapped;
-  shadow = calloc(1, buffer.size);
-  if (!shadow) return -4;
+  canonical_zero = read_orientation("/sys/devices/platform/vendor/vendor:gpio-som-id/som_id");
+  if (canonical_zero < 0 || create_canvas() < 0) return -4;
   previous = drmModeGetCrtc(card, crtc);
   return drmModeSetCrtc(card, crtc, framebuffer, 0, 0, &connector, 1, &mode) < 0 ? -4 : 0;
 }
 
 static uint32_t *pixel(int left, int top) {
-  return (uint32_t *) (shadow + (size_t) top * buffer.pitch) + left;
+  return canvas + (size_t) top * (size_t) canvas_width + left;
 }
 
 void gc_rect(int left, int top, int width, int height, uint32_t color) {
@@ -127,6 +156,15 @@ static uint32_t blend(uint32_t foreground, uint32_t background, unsigned alpha) 
     color |= ((f * alpha + b * (255u - alpha) + 127u) / 255u) << shift;
   }
   return color;
+}
+
+int gc_measure(int size, const char *text) {
+  if (FT_Set_Pixel_Sizes(font, 0, (FT_UInt) size)) return 0;
+  int width = 0;
+  for (const unsigned char *character = (const unsigned char *) text; *character; ++character) {
+    if (!FT_Load_Char(font, *character, FT_LOAD_DEFAULT)) width += (int) (font->glyph->advance.x >> 6);
+  }
+  return width;
 }
 
 void gc_text(int left, int baseline, int size, const char *text, uint32_t color) {
@@ -154,7 +192,14 @@ void gc_text(int left, int baseline, int size, const char *text, uint32_t color)
 }
 
 void gc_present(void) {
-  memcpy(pixels, shadow, buffer.size);
+  for (int row = 0; row < (int) buffer.height; ++row) {
+    uint32_t *panel = (uint32_t *) (pixels + (size_t) row * buffer.pitch);
+    for (int col = 0; col < (int) buffer.width; ++col) {
+      int left, top;
+      from_panel(col, row, &left, &top);
+      panel[col] = *pixel(left, top);
+    }
+  }
 }
 
 int gc_touch(int *left, int *top) {
@@ -167,8 +212,9 @@ int gc_touch(int *left, int *top) {
       if (event.code == ABS_MT_POSITION_X) x = event.value;
       if (event.code == ABS_MT_POSITION_Y) y = event.value;
     } else if (event.type == EV_SYN && event.code == SYN_REPORT && (touching || last_touching)) {
-      *left = (int) ((int64_t) (x - x_axis.minimum) * (gc_width() - 1) / (x_axis.maximum - x_axis.minimum));
-      *top = (int) ((int64_t) (y - y_axis.minimum) * (gc_height() - 1) / (y_axis.maximum - y_axis.minimum));
+      int panel_x = (int) ((int64_t) (x - x_axis.minimum) * ((int) buffer.width - 1) / (x_axis.maximum - x_axis.minimum));
+      int panel_y = (int) ((int64_t) (y - y_axis.minimum) * ((int) buffer.height - 1) / (y_axis.maximum - y_axis.minimum));
+      from_panel(panel_x, panel_y, left, top);
       int state = touching ? (last_touching ? 2 : 1) : 3;
       last_touching = touching;
       return state;

@@ -19,11 +19,28 @@ CARD = 0x24343F
 PRIMARY = 0x3B635E
 TEXT = 0xF2F7F4
 MUTED = 0xB6CAC7
+# Layouts use the comma four's screen and scale up to the comma 3 and 3X.
+DESIGN_WIDTH, DESIGN_HEIGHT = 536, 240
+MARGIN = 16
+CONTENT = DESIGN_WIDTH - 2 * MARGIN
+BACKLIGHT = Path("/sys/class/backlight/panel0-backlight")
 KEY_ROWS = (
     ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
     ("QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"),
-    ("1234567890", "!@#$%^&*()", "-_=+[]{};:", "'\"\\|,.<>/?", "`~"),
+    ("1234567890", "!@#$%^&*()", "-_=+[]{};:"),
+    ("'\"\\|,.<>/?", "`~"),
 )
+KEY_LABELS = ("ABC", "123", "More", "abc")  # Each names the keyboard that follows.
+
+
+def wake_panel(backlight=BACKLIGHT):
+    """Light the panel as comma's UI does. Nothing else does this in the recovery ramdisk."""
+    try:
+        (backlight / "bl_power").write_text("0")
+        maximum = int((backlight / "max_brightness").read_text().strip())
+        (backlight / "brightness").write_text(str(maximum * 65 // 100))
+    except (OSError, ValueError):
+        pass
 
 
 def borrow_drm_card():
@@ -54,6 +71,7 @@ class Display:
         self.lib.gc_rect.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
         self.lib.gc_text.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
         self.lib.gc_open.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+        self.lib.gc_measure.argtypes = (ctypes.c_int, ctypes.c_char_p)
         touchscreen = next((event for event in sorted(Path("/sys/class/input").glob("event*"))
                             if (event / "device/name").read_text().strip() == "fts_ts"), None)
         require(touchscreen is not None, "Recovery touchscreen was not detected")
@@ -68,6 +86,7 @@ class Display:
             self.close()
             raise ValueError(f"Recovery could not open the built-in display ({result})")
         self.width, self.height = self.lib.gc_width(), self.lib.gc_height()
+        wake_panel()
 
     def close(self):
         self.lib.gc_close()
@@ -79,6 +98,12 @@ class Display:
 
     def text(self, x, baseline, size, text, color=TEXT):
         self.lib.gc_text(x, baseline, size, text.encode("ascii", "replace"), color)
+
+    def measure(self, size, text):
+        return self.lib.gc_measure(size, text.encode("ascii", "replace"))
+
+    def present(self):
+        self.lib.gc_present()
 
     def poll(self):
         x, y = ctypes.c_int(), ctypes.c_int()
@@ -134,13 +159,16 @@ class Screen:
         self.cancellation = None
         self.track = None
         self.transfer = ("", 0, 0)
-        self.width = display.width
-        self.scale = max(1, min(self.width // 240, self.display.height // 520))
+        self.scale = min(display.width / DESIGN_WIDTH, display.height / DESIGN_HEIGHT)
+        self.left = int((display.width - DESIGN_WIDTH * self.scale) / 2)
+        self.top = int((display.height - DESIGN_HEIGHT * self.scale) / 2)
+        self.installing = False
 
     def submit(self, message, job, result, after_error, *, retry=None):
         self.press = None
         self.slider = Slide()
         self.transfer = ("", 0, 0)
+        self.installing = False
         self.stage = "wait"
         self.message = message
         self.result = result
@@ -230,119 +258,190 @@ class Screen:
         self.submit("Preparing installation", lambda: self.recovery.install(plan, self.report, cancellation),
                     self.ready_to_reboot, "Installation paused. Try again or use USB recovery.",
                     retry=self.begin if self.offline else None)
+        self.installing = True
 
     def ready_to_reboot(self, _):
         self.stage = "reboot"
 
-    def button(self, x, y, width, height, label, action, primary=False):
-        self.display.rect(x, y, width, height, PRIMARY if primary else CARD)
-        self.display.text(x + max(4, 5 * self.scale), y + (height + 12 * self.scale) // 2,
-                          12 * self.scale, label)
-        self.buttons.append(((x, y, x + width, y + height), action))
+    def box(self, x, y, width, height):
+        """Convert a design rectangle to screen edges."""
+        return (self.left + int(x * self.scale), self.top + int(y * self.scale),
+                self.left + int((x + width) * self.scale), self.top + int((y + height) * self.scale))
 
-    def title(self, text, y, size=22, color=TEXT):
-        self.display.text(16 * self.scale, y * self.scale, size * self.scale, text, color)
+    def fill(self, x, y, width, height, color):
+        left, top, right, bottom = self.box(x, y, width, height)
+        self.display.rect(left, top, right - left, bottom - top, color)
 
-    def line_button(self, y, label, action, primary=False):
-        inset = 16 * self.scale
-        self.button(inset, y * self.scale, self.width - 2 * inset, 38 * self.scale, label, action, primary)
+    def fit(self, text, size, width):
+        """Shorten text that would run past its space."""
+        pixels, limit = int(size * self.scale), int(width * self.scale)
+        if self.display.measure(pixels, text) <= limit:
+            return text
+        while text and self.display.measure(pixels, text + "...") > limit:
+            text = text[:-1]
+        return text + "..."
+
+    def label(self, x, baseline, text, size=16, color=TEXT, width=None):
+        text = self.fit(text, size, DESIGN_WIDTH - MARGIN - x if width is None else width)
+        self.display.text(self.left + int(x * self.scale), self.top + int(baseline * self.scale),
+                          int(size * self.scale), text, color)
+
+    def centered(self, x, y, width, height, text, size, color=TEXT):
+        text = self.fit(text, size, width - 8)
+        left, top, right, bottom = self.box(x, y, width, height)
+        pixels = int(size * self.scale)
+        self.display.text((left + right - self.display.measure(pixels, text)) // 2,
+                          (top + bottom) // 2 + pixels * 3 // 8, pixels, text, color)
+
+    def paragraph(self, x, baseline, text, size=16, color=MUTED, width=None, lines=4):
+        width = DESIGN_WIDTH - MARGIN - x if width is None else width
+        pixels = int(size * self.scale)
+        rows = []
+        for word in text.split():
+            joined = f"{rows[-1]} {word}" if rows else word
+            if rows and self.display.measure(pixels, joined) <= int(width * self.scale):
+                rows[-1] = joined
+            else:
+                rows.append(word)
+        for index, row in enumerate(rows[:lines]):
+            self.label(x, baseline + index * (size + 6), row, size, color, width)
+
+    def button(self, x, y, width, height, label, action, primary=False, size=16):
+        self.fill(x, y, width, height, PRIMARY if primary else CARD)
+        self.centered(x, y, width, height, label, size)
+        self.buttons.append((self.box(x, y, width, height), action))
+
+    def row(self, y, height, entries, size=16):
+        """Lay out equal-width buttons from (label, action, primary) entries."""
+        gap = 8
+        width = (CONTENT - gap * (len(entries) - 1)) / len(entries)
+        for index, (label, action, primary) in enumerate(entries):
+            self.button(MARGIN + index * (width + gap), y, width, height, label, action, primary, size)
+
+    def header(self, text):
+        self.label(MARGIN, 26, text, 20, width=380)
+        if self.stage == "password":
+            self.button(424, 4, 96, 32, "Back", lambda: self.show_networks(self.networks), size=14)
+        elif self.reason == "agnos" and self.stage in ("networks", "channel", "review", "error"):
+            self.button(424, 4, 96, 32, "Exit", self.stop, size=14)
 
     def draw(self):
         self.buttons.clear()
         self.track = None
-        self.display.rect(0, 0, self.width, self.display.height, BACKGROUND)
-        self.title("Ground Control", 41)
-        if self.stage == "wait":
-            message, done, total = self.transfer
-            self.title(message or self.message, 96, 15, MUTED)
-            if total > 0:
-                width = self.width - 32 * self.scale
-                self.display.rect(16 * self.scale, 120 * self.scale, width, 8 * self.scale, CARD)
-                self.display.rect(16 * self.scale, 120 * self.scale, width * min(done, total) // total, 8 * self.scale, PRIMARY)
-            if self.cancellation and self.cancellation.available():
-                self.line_button(170, "Cancel", self.cancellation.cancel)
-        elif self.stage == "error":
-            import textwrap
-            for index, line in enumerate(textwrap.wrap(self.error, width=25)):
-                self.title(line, 100 + 24 * index, 14, MUTED)
-            if self.retry is not None:
-                self.line_button(215, "Try again", self.retry)
-            elif self.error.startswith("Wi-Fi could not start"):
-                self.title("Use USB recovery", 190, 14, MUTED)
-            else:
-                self.line_button(215, "Scan Wi-Fi", self.scan)
-        elif self.stage == "networks":
-            self.title("Connect to Wi-Fi", 80, 16)
-            for index, network in enumerate(self.networks[self.page:self.page + 6]):
-                self.line_button(101 + 43 * index, network.name[:24], lambda selected=network: self.choose(selected))
-            if not self.networks:
-                self.title("No supported networks found", 110, 12, MUTED)
-            if self.page:
-                self.line_button(362, "Previous networks", lambda: self.change_page(-6))
-            if len(self.networks) > self.page + 6:
-                self.line_button(408, "More networks", lambda: self.change_page(6))
-            self.line_button(454, "Scan again", self.scan)
-        elif self.stage == "password":
-            self.title(self.network.name[:19], 79, 15, MUTED)
-            self.title("Wi-Fi password", 110, 16)
-            self.title("*" * min(24, len(self.password)), 140, 14, MUTED)
-            for index, row in enumerate(KEY_ROWS[self.keys]):
-                cell = (self.width - 16 * self.scale) // len(row)
-                for col, key in enumerate(row):
-                    self.button(8 * self.scale + cell * col, (156 + 35 * index) * self.scale,
-                                cell - 2 * self.scale, 31 * self.scale, key, lambda value=key: self.enter(value))
-            self.line_button(335, "Keyboard mode", self.cycle_keys)
-            self.line_button(378, "Space", lambda: self.enter(" "))
-            self.line_button(421, "Delete last character", self.backspace)
-            self.line_button(464, "Join Wi-Fi", self.connect, primary=True)
-        elif self.stage == "channel":
-            self.title("Choose StarPilot release", 86, 15)
-            self.line_button(110, "Stable", lambda: self.channel("stable"), primary=True)
-            self.line_button(155, "Testing", lambda: self.channel("testing"))
-            self.line_button(220, "Change Wi-Fi", self.scan)
-        elif self.stage == "review":
-            release = self.selected
-            self.title("Verified " + release.channel.title(), 88, 16)
-            self.title("AGNOS " + release.agnos_version, 119, 14, MUTED)
-            self.title("Revision " + release.revision[:12], 146, 13, MUTED)
-            if self.plan is None:
-                import textwrap
-                for index, line in enumerate(textwrap.wrap(self.admission_error, width=27)[:6]):
-                    self.title(line, 186 + 22 * index, 13, MUTED)
-            else:
-                plan = self.plan
-                self.title(f"{plan.model}  {plan.original.upper()} to {plan.target.upper()}", 184, 14)
-                if self.offline:
-                    self.title("Resume the saved installation", 218, 13, MUTED)
-                    self.title("Saved Wi-Fi profile retained", 326, 13)
-                else:
-                    self.title("Software, accounts and", 218, 13, MUTED)
-                    self.title("recordings will be erased.", 242, 13, MUTED)
-                    if plan.reformat:
-                        self.title("Userdata will be reformatted.", 266, 13, MUTED)
-                    self.title("Wi-Fi network to keep", 304, 13, MUTED)
-                    self.title(self.network.name[:22], 326, 13)
-                if plan.media:
-                    self.title("Recording volume included.", 284, 13, MUTED)
-                x, y = 16 * self.scale, 344 * self.scale
-                self.track = (x, y, self.width - x, y + 42 * self.scale)
-                self.display.rect(x, y, self.width - 2 * x, 42 * self.scale, PRIMARY)
-                handle = x if self.slider.position is None else min(self.slider.position, self.width - x - 20 * self.scale)
-                self.display.rect(handle, y, 20 * self.scale, 42 * self.scale, CARD)
-                label = "Slide to reformat" if plan.reformat else "Slide to erase and install"
-                self.title("Slide to resume" if self.offline else label, 412, 14)
+        self.display.rect(0, 0, self.display.width, self.display.height, BACKGROUND)
+        draw = getattr(self, f"draw_{self.stage}", None)
+        if draw is None:
+            self.header("Ground Control")
+        else:
+            draw()
+        self.display.present()
+
+    def draw_wait(self):
+        self.header("Ground Control")
+        message, done, total = self.transfer
+        self.label(MARGIN, 76, message or self.message, 18)
+        if total > 0:
+            done = max(0, min(done, total))
+            self.fill(MARGIN, 94, CONTENT, 14, CARD)
+            self.fill(MARGIN, 94, CONTENT * done / total, 14, PRIMARY)
+            self.label(MARGIN, 134, f"{done * 100 // total}%", 16, MUTED)
+        if self.installing:
+            self.label(MARGIN, 162, "Keep external power connected.", 16, MUTED)
+        if self.cancellation and self.cancellation.available():
+            self.row(182, 46, [("Cancel", self.cancellation.cancel, False)])
+
+    def draw_error(self):
+        self.header("Ground Control")
+        self.paragraph(MARGIN, 72, self.error, 18)
+        if self.retry is not None:
+            self.row(182, 46, [("Try again", self.retry, False)])
+        elif self.error.startswith("Wi-Fi could not start"):
+            self.label(MARGIN, 212, "Use USB recovery", 18, MUTED)
+        else:
+            self.row(182, 46, [("Scan Wi-Fi", self.scan, False)])
+
+    def draw_networks(self):
+        self.header("Connect to Wi-Fi")
+        for index, network in enumerate(self.networks[self.page:self.page + 3]):
+            self.button(MARGIN, 42 + 46 * index, CONTENT, 40, network.name,
+                        lambda selected=network: self.choose(selected))
+        if not self.networks:
+            self.label(MARGIN, 90, "No supported networks found", 16, MUTED)
+        entries = []
+        if self.page:
+            entries.append(("Previous", lambda: self.change_page(-3), False))
+        if len(self.networks) > self.page + 3:
+            entries.append(("More networks", lambda: self.change_page(3), False))
+        entries.append(("Scan again", self.scan, False))
+        self.row(188, 44, entries)
+
+    def draw_password(self):
+        self.header(self.network.name)
+        self.label(MARGIN, 54, "Password  " + "*" * len(self.password), 16, MUTED)
+        rows = KEY_ROWS[self.keys]
+        pitch = 126 / len(rows)
+        for index, row in enumerate(rows):
+            cell = CONTENT / len(rows[0])
+            for column, key in enumerate(row):
+                self.button(MARGIN + cell * column, 62 + pitch * index, cell - 3, pitch - 4, key,
+                            lambda value=key: self.enter(value), size=18)
+        self.row(192, 44, [(KEY_LABELS[self.keys], self.cycle_keys, False),
+                           ("Space", lambda: self.enter(" "), False), ("Delete", self.backspace, False),
+                           ("Join", self.connect, True)])
+
+    def draw_channel(self):
+        self.header("Choose a StarPilot release")
+        self.row(60, 100, [("Stable", lambda: self.channel("stable"), True),
+                           ("Testing", lambda: self.channel("testing"), False)], size=24)
+        self.row(182, 46, [("Change Wi-Fi", self.scan, False)])
+
+    def draw_review(self):
+        release, plan = self.selected, self.plan
+        self.header("Verified " + release.channel.title())
+        facts = [release.model, f"AGNOS {release.agnos_version}", f"Revision {release.revision[:12]}"]
+        if plan is not None:
+            facts.append(f"Slot {plan.original.upper()} to {plan.target.upper()}")
+        for index, fact in enumerate(facts):
+            self.label(MARGIN, 54 + 21 * index, fact, 14, width=204)
+        column = 228
+        if plan is None:
+            self.paragraph(column, 54, self.admission_error, 15, lines=5)
+        else:
             if self.offline:
-                if self.plan is None:
-                    self.line_button(454, "Check again", self.begin)
+                self.paragraph(column, 54, "Resume the saved installation with its saved Wi-Fi profile.", 15)
             else:
-                self.line_button(454, "Choose another release", lambda: self.joined(None))
-        elif self.stage == "reboot":
-            self.title("Installation staged", 94, 16)
-            self.title("StarPilot will check its first boot.", 124, 12, MUTED)
-            self.line_button(150, "Reboot into StarPilot", self.recovery.reboot, primary=True)
-        if self.reason == "agnos" and self.stage in ("networks", "channel", "review", "error"):
-            self.line_button(494, "Exit Ground Control", self.stop)
-        self.display.lib.gc_present()
+                self.label(column, 54, "Erases software, settings,", 15)
+                self.label(column, 75, "recordings, accounts, SSH keys", 15)
+                self.label(column, 96, "and other saved Wi-Fi.", 15)
+                self.label(column, 117, "Keeps Wi-Fi: " + self.network.name, 15, MUTED)
+            extra = {(True, True): "Reformats userdata, erases recording drive.",
+                     (True, False): "Userdata will be reformatted.",
+                     (False, True): "Also erases the recording drive."}.get((plan.reformat, plan.media))
+            if extra:
+                self.label(column, 138, extra, 13, MUTED)
+            self.draw_slider("Slide to resume" if self.offline else
+                             "Slide to reformat and install" if plan.reformat else "Slide to erase and install")
+        if not self.offline:
+            self.row(200, 36, [("Choose another release", lambda: self.joined(None), False)], size=14)
+        elif plan is None:
+            self.row(200, 36, [("Check again", self.begin, False)], size=14)
+
+    def draw_slider(self, text):
+        top, height = 146, 48
+        self.track = self.box(MARGIN, top, CONTENT, height)
+        left, upper, right, lower = self.track
+        handle = lower - upper
+        self.display.rect(left, upper, right - left, handle, PRIMARY)
+        self.centered(MARGIN + height, top, CONTENT - height, height, text, 18)
+        start = left if self.slider.position is None else max(left, min(self.slider.position - handle // 2, right - handle))
+        self.display.rect(start, upper, handle, handle, TEXT)
+        self.display.text(start + handle // 3, upper + handle * 2 // 3, int(22 * self.scale), ">", BACKGROUND)
+
+    def draw_reboot(self):
+        self.header("Installation staged")
+        self.label(MARGIN, 80, "StarPilot checks its first boot after restart.", 18)
+        self.label(MARGIN, 108, "Keep external power connected.", 18, MUTED)
+        self.row(164, 60, [("Reboot into StarPilot", self.recovery.reboot, True)], size=20)
 
     def stop(self):
         self.running = False

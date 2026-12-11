@@ -91,7 +91,7 @@ class RecoveryTests(unittest.TestCase):
                 backend = Mock()
                 backend.saved_install.return_value = saved
                 backend.wifi.scan.return_value = []
-                screen = Screen(SimpleNamespace(width=240, height=536), backend, "interrupted-install")
+                screen = Screen(SimpleNamespace(width=536, height=240), backend, "interrupted-install")
                 self.addCleanup(screen.executor.shutdown)
                 screen.begin()
                 screen.task.result(timeout=3)

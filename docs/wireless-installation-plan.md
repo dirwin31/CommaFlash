@@ -18,6 +18,8 @@ docker build --platform linux/arm64 -t ground-control-settings-test -f ground_co
 python3 ground_control/integration/check_settings_handoff.py
 ```
 
+Every comma panel scans out in portrait and is mounted landscape. The [screen library](../ground_control/recovery/screen.c) draws on a landscape canvas and applies the same panel and touch transforms as comma's display driver, including the reversed boards identified by `som_id`. The layouts fit the comma four's 536×240 canvas and scale to 2160×1080 on comma 3 and 3X. [Display tests](../ground_control/test_screen.py) run that code against a memory panel and check that every page fits and that only a left-to-right swipe confirms. Orientation, legibility and key size still need to be seen on each model. [comma display driver](https://github.com/commaai/raylib/blob/eed079308644246c9655b74422c1a4cec26d65c1/src/platforms/rcore_comma.c)
+
 Above the slider, show the detected model, channel, pinned revision, AGNOS version and the active Wi-Fi network to retain. Spell out the loss of software, settings, recordings, SSH keys and other saved networks. Clean files from userdata. This is a logical deletion. Device identity and calibration partitions stay outside the write set. Returning to the previous OS slot cannot restore deleted files.
 
 ## Existing code and integration points
