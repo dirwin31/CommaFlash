@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from pathlib import Path
 
-from .bench import qualification_layout, qualification_readback
+from .bench import qualification_layout, qualification_preservation, qualification_readback
 from .build_installer import verify_installer
 from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_boot_signature, verify_recovery_tools
 from .release import (
@@ -325,13 +325,16 @@ def main():
     report.add_argument("--qualification-template", action="store_true", help="print an empty report for the signed candidate")
     report.add_argument("--qualification-layout", type=Path, help="check a read-only probe layout against the signed candidate")
     report.add_argument("--qualification-readback", type=Path, help="validate bench read-back against the signed candidate")
+    report.add_argument("--qualification-preservation", type=Path, nargs=2, metavar=("BASELINE", "TRIAL"),
+                        help="compare protected partitions before and after a recovery install")
     args = parser.parse_args()
     try:
         bundle = collect(args.directory, args.public_key, args.channel, args.base)
         require(not args.activate or args.upload and args.qualification is not None,
                 "Channel activation requires upload and hardware qualification")
         report_requested = args.qualification_template or any(
-            path is not None for path in (args.qualification_layout, args.qualification_readback)
+            path is not None for path in (args.qualification_layout, args.qualification_readback,
+                                          args.qualification_preservation)
         )
         require(not report_requested or not args.upload, "Hardware report generation cannot upload a release")
         if args.qualification is not None:
@@ -361,6 +364,8 @@ def main():
             result = qualification_layout(bundle, args.qualification_layout)
         elif args.qualification_readback is not None:
             result = qualification_readback(bundle, args.qualification_readback)
+        elif args.qualification_preservation is not None:
+            result = qualification_preservation(bundle, *args.qualification_preservation)
         print(json.dumps(result, sort_keys=True, indent=2 if report_requested else None))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")

@@ -260,6 +260,24 @@ python3 -m ground_control.deploy <output-directory> --channel stable \
   --public-key <key> --base <https-endpoint> --qualification-readback readback.json
 ```
 
+For the independent recovery install, capture the original slot and `persist` before confirming installation and again when **Reboot into StarPilot** appears. Use a root bench console in the same recovery boot for both commands. Make the candidate's `release.json` and `release.sig` available on a read-only evidence volume for the baseline. Save the console output into separate `baseline.json` and `trial.json` files on the workstation. Each capture reads all seven original partitions and `persist` in full with exclusive read-only opens. Keep those volumes unmounted throughout. Normal AGNOS on the surveyed comma four mounted the system as read-only ext4 and `persist` as read-only SquashFS. Ext4 can replay its journal even on a read-only mount. [Linux ext4 mount options](https://docs.kernel.org/admin-guide/ext4.html#options) · [Linux exclusive block-device open](https://man7.org/linux/man-pages/man2/open.2.html)
+
+```sh
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/recovery TMPDIR=/run
+/usr/bin/python3 -m ground_control.bench_readback --public-key /recovery/release.pub.pem \
+  --preservation-baseline /bench/release.json --channel stable
+# After the install schedules the trial, before booting it:
+/usr/bin/python3 -m ground_control.bench_readback --public-key /recovery/release.pub.pem \
+  --preservation-trial
+```
+
+On the workstation, compare the captures against the exact signed candidate. Save the comparison beside the original captures and the inactive-slot read-back for the same transaction. A mismatch in partition geometry or contents, model, boot, or signed release invalidates the comparison.
+
+```sh
+python3 -m ground_control.deploy <output-directory> --channel stable \
+  --public-key <key> --base <https-endpoint> --qualification-preservation baseline.json trial.json
+```
+
 | Field under each model | Required results |
 | --- | --- |
 | `installs.<entry point>.<target slot>` | Record slots `a` and `b` under both `factory` and `settings`. Each combination needs `power_and_offroad`, `inactive_slot_readback`, `userdata_and_recordings`, `wifi_reconnected`, and `trial_boot`. |

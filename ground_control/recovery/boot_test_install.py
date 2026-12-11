@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ground_control import install, partitions, slots, trial, wifi
-from ground_control.bench_readback import capture_readback
+from ground_control.bench_readback import capture_preservation, capture_readback
 from ground_control.install import InstallFiles, private_stage, trusted_file, verify_admission
 from ground_control.recovery import install as recovery_install
 from ground_control.recovery import service as recovery_service
@@ -30,6 +30,7 @@ DATA = Path("/data")
 SLOT_LABELS = tuple(f"{image}_{slot}" for slot in ("a", "b") for image in PARTITIONS if image != "system")
 LABELS = ("system_a", "system_b", "userdata", "cache", *SLOT_LABELS, "persist")
 PROMOTION_SENTINEL = DATA / "fixture-resume-sentinel"
+FIXTURE_INSTALLER_SHA256 = hashlib.sha256(b"fixture installer").hexdigest()
 
 
 def fixture_cut():
@@ -184,7 +185,7 @@ def reviewed_install(pinned, *, reformat=True, media_id=""):
     return worker, review
 
 
-def verify_ready_for_trial(controller, pinned, before, profile, outcome):
+def verify_ready_for_trial(controller, pinned, before, profile, outcome, *, preservation=None):
     _, original, inactive = fixture_slots()
     if outcome != "reboot" or protected_digests() != before:
         raise RuntimeError("Recovery did not reach its trial boundary with the active slot intact")
@@ -206,11 +207,16 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome):
     if (DATA / "media/old-recording").exists() or (DATA / ".ssh/authorized_keys").exists():
         raise RuntimeError("Seeded old userdata survived recovery")
     with recoverable_cache() as cache:
-        readback = capture_readback(pinned.release, hashlib.sha256(b"fixture installer").hexdigest(), transaction.path)
+        readback = capture_readback(pinned.release, FIXTURE_INSTALLER_SHA256, transaction.path)
         expected = {image.name: {"bytes": image.raw_size, "sha256": image.raw_sha256}
                     for image in pinned.release.images}
         if readback["images"] != expected or readback["transaction_id"] != journal.transaction_id:
             raise RuntimeError("Bench read-back did not capture all signed extents from the pending transaction")
+        if preservation is not None:
+            trial = capture_preservation(pinned.release, FIXTURE_INSTALLER_SHA256, transaction.path)
+            if (trial["partitions"] != preservation["partitions"] or trial["boot_id"] != preservation["boot_id"]
+                    or trial["transaction_id"] != journal.transaction_id or trial["selected_slot"] != inactive):
+                raise RuntimeError("Bench preservation did not capture the original slot and persist on the same boot")
         if ((cache / "pending").read_bytes() != f"trial-{inactive}\n".encode()
                 or trusted_file(cache / "channel", 16) != channel or controller.selected() != inactive):
             raise RuntimeError("Recovery did not preserve the selected channel and verified slot")
@@ -243,6 +249,9 @@ def install_from_recovery(cut="", *, recordings=False):
          "staging": install_staging_cut}[cut]()
         worker.run(pinned, review, profile, lambda *_: None, Cancellation())
         raise RuntimeError(f"The fixture did not reach the {cut} interruption")
+    preservation = capture_preservation(pinned.release, FIXTURE_INSTALLER_SHA256)
+    if {label: entry["sha256"] for label, entry in preservation["partitions"].items()} != before:
+        raise RuntimeError("Bench preservation did not read the complete protected partitions")
     with serve_assets(()) as requested:
         outcome = worker.run(pinned, review, profile, lambda *_: None, Cancellation())
     if not requested:
@@ -262,7 +271,7 @@ def install_from_recovery(cut="", *, recordings=False):
             raise RuntimeError("Recovery left old userdata files beneath the recording mount")
         if any(Path("/run").glob("ground-control-userdata-*")):
             raise RuntimeError("Recovery left its temporary userdata bind mount")
-    verify_ready_for_trial(controller, pinned, before, profile, outcome)
+    verify_ready_for_trial(controller, pinned, before, profile, outcome, preservation=preservation)
 
 
 def install_write_cut():

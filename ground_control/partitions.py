@@ -94,17 +94,33 @@ def partition_table():
             if (entry / "partition").is_file()]
 
 
-def validate_target(target, image, table, mounts):
-    require(target.size >= image.raw_size, f"Insufficient partition capacity for {image.name}")
+def validate_extent(target, table, mounts):
     require(f"{os.major(target.device)}:{os.minor(target.device)}" not in mounts,
-            f"The target partition for {image.name} is mounted")
+            f"The {target.label} partition is mounted")
     matches = [entry for entry in table if entry.device == target.device]
     require(len(matches) == 1 and matches[0].parent == target.parent and
             matches[0].start == target.start and matches[0].size == target.size and matches[0].label == target.label, "Target geometry changed")
     for entry in table:
         require(entry.device == target.device or entry.parent != target.parent
                 or entry.start + entry.size <= target.start or target.start + target.size <= entry.start,
-                f"Target partition for {image.name} overlaps another volume")
+                f"The {target.label} partition overlaps another volume")
+
+
+def validate_target(target, image, table, mounts):
+    require(target.size >= image.raw_size, f"Insufficient partition capacity for {image.name}")
+    validate_extent(target, table, mounts)
+
+
+def partition_digest(source, size):
+    hasher = hashlib.sha256()
+    remaining = size
+    while remaining:
+        block = source.read(min(CHUNK, remaining))
+        if not block:
+            return None
+        hasher.update(block)
+        remaining -= len(block)
+    return hasher.hexdigest()
 
 
 class InactivePartitions:
@@ -138,16 +154,8 @@ class InactivePartitions:
     def image_digest(self, slot, image):
         require(slot == self.target and self.entries[image.name][0] == image, "Unexpected read-back request")
         partition = self.entries[image.name][1]
-        hasher = hashlib.sha256()
-        count = 0
         with os.fdopen(partition.open(os.O_RDONLY | os.O_EXCL), "rb") as source:
-            while count < image.raw_size:
-                block = source.read(min(CHUNK, image.raw_size - count))
-                if not block:
-                    return None
-                hasher.update(block)
-                count += len(block)
-        return hasher.hexdigest()
+            return partition_digest(source, image.raw_size)
 
     def image_matches(self, slot, image):
         return self.image_digest(slot, image) == image.raw_sha256

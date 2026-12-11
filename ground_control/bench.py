@@ -101,3 +101,58 @@ def qualification_readback(publication, path):
                 and match["bytes"] == image.raw_size and match["sha256"] == image.raw_sha256,
                 f"Bench read-back differs from the signed {image.name} image")
     return {**capture, "readback_sha256": hashlib.sha256(data).hexdigest()}
+
+
+def qualification_preservation(publication, baseline_path, trial_path):
+    """Verify preservation evidence from before and after a same-boot recovery install."""
+    require(publication.recovery and digest(publication.pointer.get("installer_sha256")),
+            "Partition preservation requires a signed recovery candidate and factory installer")
+    fields = set(publication.pointer) | {
+        "schema", "channel", "model", "boot_id", "running_slot", "selected_slot", "transaction_id", "partitions",
+    }
+    captures = []
+    file_hashes = []
+    for path in (baseline_path, trial_path):
+        with path.open("rb") as source:
+            raw = source.read(MAX_LAYOUT + 1)
+        require(len(raw) <= MAX_LAYOUT, "Partition preservation capture exceeds its size limit")
+        capture = json.loads(raw, object_pairs_hook=unique_object)
+        require(type(capture) is dict and capture.keys() == fields and type(capture["schema"]) is int
+                and capture["schema"] == 1, "Invalid partition preservation capture")
+        require(all(capture[key] == value for key, value in publication.pointer.items()),
+                "Partition preservation must match the exact signed release and installer")
+        model = capture["model"]
+        require(type(model) is str and model in publication.variants
+                and capture["channel"] == publication.variants[model].channel,
+                "Invalid partition preservation model or channel")
+        require(type(capture["boot_id"]) is str and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",
+                                                               capture["boot_id"]),
+                "Invalid partition preservation boot identifier")
+        captures.append(capture)
+        file_hashes.append(hashlib.sha256(raw).hexdigest())
+    before, after = captures
+    running = before["running_slot"]
+    require(running in ("a", "b") and after["running_slot"] == running and before["selected_slot"] == running
+            and after["selected_slot"] == ("b" if running == "a" else "a"),
+            "Partition preservation requires a baseline and a scheduled inactive trial")
+    require(before["boot_id"] == after["boot_id"] and before["model"] == after["model"],
+            "Partition preservation captures must come from the same recovery boot and model")
+    transaction_id = after["transaction_id"]
+    require(before["transaction_id"] is None and type(transaction_id) is str
+            and re.fullmatch(r"[a-f0-9]{32}", transaction_id), "Invalid partition preservation transaction")
+    labels = (*(f"{name}_{running}" for name in PARTITIONS), "persist")
+    for capture in captures:
+        volumes = capture["partitions"]
+        require(type(volumes) is dict and volumes.keys() == set(labels),
+                "Partition preservation must cover the entire original slot and persist")
+        for label in labels:
+            volume = volumes[label]
+            require(type(volume) is dict and volume.keys() == {"parent", "start_bytes", "bytes", "sha256"}
+                    and type(volume["parent"]) is str and BLOCK_NAME.fullmatch(volume["parent"])
+                    and all(type(volume[key]) is int and 0 < volume[key] < 2**63 and volume[key] % 512 == 0
+                            for key in ("start_bytes", "bytes")) and digest(volume["sha256"]),
+                    f"Invalid geometry or digest for {label}")
+    for label in labels:
+        require(before["partitions"][label] == after["partitions"][label],
+                f"Protected partition {label} changed during installation")
+    return {**after, "baseline_sha256": file_hashes[0], "trial_capture_sha256": file_hashes[1]}

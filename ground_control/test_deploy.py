@@ -148,12 +148,12 @@ class DeploymentTests(unittest.TestCase):
             self.assertNotIn("models", result)
             with self.subTest(layout="inactive partition mounted"):
                 layout.write_text("\n".join([*rows, "mount\t8:8"]) + "\n")
-                with self.assertRaisesRegex(ValueError, "target partition for xbl is mounted"):
+                with self.assertRaisesRegex(ValueError, "xbl_b partition is mounted"):
                     deploy.qualification_layout(publication, layout)
             with self.subTest(layout="overlaps an unlabeled partition"):
                 overlap = "partition\tsda15\tsda\t8:15\t263\t8\t"
                 layout.write_text("\n".join([*rows, overlap]) + "\n")
-                with self.assertRaisesRegex(ValueError, "Target partition for xbl overlaps"):
+                with self.assertRaisesRegex(ValueError, "xbl_b partition overlaps"):
                     deploy.qualification_layout(publication, layout)
             with self.subTest(layout="duplicate device"):
                 duplicate = "partition\tother\tsda\t8:8\t4096\t8\t"
