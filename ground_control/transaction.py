@@ -47,6 +47,7 @@ class Journal:
     phase: Phase
     trial_boot_id: str = ""
     attempts: int = 0
+    retries: int = 0  # Times activation was started again after a reboot interrupted it.
 
     @classmethod
     def read(cls, path):
@@ -60,7 +61,7 @@ class Journal:
             and journal.original in ("a", "b") and journal.target in ("a", "b")
             and journal.original != journal.target and journal.transaction_id
             and journal.boot_id and journal.filesystem_id and type(journal.attempts) is int
-            and 0 <= journal.attempts <= 3,
+            and 0 <= journal.attempts <= 3 and type(journal.retries) is int and 0 <= journal.retries <= 3,
             "Invalid transaction journal",
         )
         return journal
@@ -137,6 +138,18 @@ class Transaction:
                     "Transaction storage or hardware changed")
             return self.resume(journal)
 
+    def rearm(self, journal):
+        """The original slot rebooted before the switch took effect. Disable the target and activate it again."""
+        require(journal.retries < 3, "Activation was interrupted too many times. Recovery required")
+        platform = self.platform
+        platform.preflight(self.release, journal)
+        require(all(platform.image_matches(journal.target, image) for image in self.release.images),
+                "Inactive slot changed before activation")
+        platform.preflight(self.release, journal)
+        platform.make_unbootable(journal.target)
+        return self.save(journal, phase=Phase.ACTIVATION_READY, retries=journal.retries + 1,
+                         boot_id=platform.boot_state().boot_id)
+
     def resume(self, journal):
         platform = self.platform
         release = self.release
@@ -164,6 +177,10 @@ class Transaction:
             platform.preflight(release, journal)
             platform.install_checkout(release)
             journal = self.save(journal, phase=Phase.ACTIVATION_READY, boot_id=platform.boot_state().boot_id)
+        if journal.phase == Phase.ACTIVATE:
+            boot = platform.boot_state()
+            if boot.running == boot.selected == journal.original and boot.boot_id != journal.boot_id:
+                journal = self.rearm(journal)
         if journal.phase == Phase.ACTIVATION_READY:
             boot = platform.boot_state()
             require(boot.running == boot.selected == journal.original, "Boot slot changed before activation")
@@ -182,7 +199,6 @@ class Transaction:
                 require(boot.running == journal.original and boot.selected in (journal.original, journal.target),
                         "Unknown slot state during activation")
                 if boot.selected == journal.original:
-                    require(boot.boot_id == journal.boot_id, "Original slot rebooted during activation. Recovery required")
                     platform.preflight(release, journal)
                     platform.select(journal.target)
                 platform.verify_selection(journal.target)

@@ -8,6 +8,7 @@ import pwd
 import re
 import stat
 import subprocess
+import threading
 import time
 import zipfile
 from contextlib import contextmanager
@@ -30,6 +31,12 @@ RESUME_CAPSULE = "resume.pyz"
 MAX_RESUME_CAPSULE = 8 * 1024**2
 RESUME_MEMBERS = ("__main__.py", "ground_control/resume.py", "ground_control/release.pub.pem")
 STAGING_LOCK = ".stage.lock"
+# Held for as long as an installer process is open, so a resume worker started beneath it waits its turn.
+INSTALLER_LOCK = ".installer.lock"
+LOCKS = (STAGING_LOCK, INSTALLER_LOCK)
+ORIGINAL_LAUNCHER = "continue.original"
+MAX_LAUNCHER = 65536
+WATCHDOG = Path("/var/tmp/power_watchdog")
 
 
 def executable(path, data):
@@ -77,19 +84,49 @@ def blkid(path, field):
 
 
 @contextmanager
-def staging_lock(directory):
-    fd = os.open(directory / STAGING_LOCK, os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR, 0o600)
+def staging_lock(directory, name=STAGING_LOCK, *, wait=False):
+    fd = os.open(directory / name, os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR, 0o600)
     with os.fdopen(fd, "r+b") as lock:
         status = os.fstat(lock.fileno())
         require(stat.S_ISREG(status.st_mode) and status.st_uid == 0 and not status.st_mode & 0o077,
                 "Unsafe staging lock")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+
+
+@contextmanager
+def keep_awake(watchdog=WATCHDOG, period=60):
+    """AGNOS powers off after an hour without openpilot or a touch. Tell its power monitor we are busy."""
+    stop = threading.Event()
+
+    def beat():
+        while True:
+            try:
+                # O_CREAT is refused on another user's file in a sticky directory, so only pass it for a new one.
+                missing = not watchdog.exists()
+                fd = os.open(watchdog, os.O_WRONLY | os.O_NOFOLLOW | (os.O_CREAT if missing else 0), 0o666)
+                with os.fdopen(fd, "w") as output:
+                    if missing:
+                        os.fchmod(fd, 0o666)  # StarPilot writes this too, as another user.
+                    output.truncate()
+                    output.write(str(time.monotonic()))
+            except OSError:
+                pass  # Not AGNOS.
+            if stop.wait(period):
+                return
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 def discard_uncommitted_stage(stage):
     require(not os.path.lexists(stage / JOURNAL_FILE), "Cannot discard a pending install")
-    clear_stage(stage, (STAGING_LOCK,))
+    clear_stage(stage, LOCKS)
 
 
 def clear_stage(stage, preserve):
@@ -162,11 +199,33 @@ class InstallFiles:
 
     def verify_wifi_profile(self):
         expected = trusted_file(self.profile, wifi.MAX_KEYFILE)
-        require(wifi.read_keyfile(self.installed_profile) == expected,
-                "Retained Wi-Fi profile changed before trial confirmation")
+        wifi.verify_retained(self.installed_profile, expected,
+                             (self.installed_profile.parent, wifi.RUNTIME_PROFILE_DIR))
 
     def install_handoff(self):
+        saved = self.directory / ORIGINAL_LAUNCHER
+        if os.path.lexists(self.launcher) and not os.path.lexists(saved):
+            with os.fdopen(os.open(self.launcher, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+                current = source.read(MAX_LAUNCHER + 1)
+            require(len(current) <= MAX_LAUNCHER, "The existing boot launcher is unexpectedly large")
+            if current != STAGE_LAUNCHER:
+                atomic_file(saved, lambda output: output.write(current))
         executable(self.launcher, STAGE_LAUNCHER)
+
+    def abort(self):
+        """Give up before userdata changes: restore what ran at boot and discard the staged files."""
+        journal = self.directory / JOURNAL_FILE
+        require(Journal.read(journal).phase == Phase.WRITE,
+                "Userdata has already changed, so this install has to finish")
+        saved = self.directory / ORIGINAL_LAUNCHER
+        if os.path.lexists(saved):
+            executable(self.launcher, trusted_file(saved, MAX_LAUNCHER))
+        else:
+            self.launcher.unlink(missing_ok=True)  # Factory setup had none, and comes back without it.
+        sync_directory(self.root)
+        journal.unlink()
+        sync_directory(self.directory)
+        clear_stage(self.directory, LOCKS)
 
     def finish_handoff(self):
         executable(self.launcher, NORMAL_LAUNCHER)
@@ -184,14 +243,14 @@ class InstallFiles:
     def cleanup_completed(self):
         """Reclaim retired metadata while holding the staging lock."""
         require(self.completed_handoff(), "Cannot reclaim an unfinished install")
-        clear_stage(self.directory, (JOURNAL_FILE, STAGING_LOCK))
+        clear_stage(self.directory, (JOURNAL_FILE, *LOCKS))
         (self.directory / JOURNAL_FILE).unlink()
         sync_directory(self.directory)
 
     def finalize(self):
         """Restore normal boot while preserving enough state to retry every step."""
         require(Journal.read(self.directory / JOURNAL_FILE).phase == Phase.DONE, "Cannot finalize an unfinished install")
-        clear_stage(self.directory, ("resume.pyz", "channel", "pinned-release", JOURNAL_FILE, "transaction.lock", STAGING_LOCK))
+        clear_stage(self.directory, ("resume.pyz", "channel", "pinned-release", JOURNAL_FILE, "transaction.lock", *LOCKS))
         self.finish_handoff()
         self.cleanup_completed()
 

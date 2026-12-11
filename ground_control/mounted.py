@@ -2,6 +2,7 @@
 
 import argparse
 import configparser
+import contextlib
 import importlib.resources
 import os
 import subprocess
@@ -11,11 +12,12 @@ from pathlib import Path
 
 from . import slots, userdata, wifi
 from .install import (
-    MAX_RESUME_CAPSULE, RESUME_CAPSULE, InstallFiles, NativePlatform, check_resume_capsule,
-    discard_uncommitted_stage, private_stage, staging_lock, trusted_file,
+    INSTALLER_LOCK, MAX_RESUME_CAPSULE, RESUME_CAPSULE, InstallFiles, NativePlatform, check_resume_capsule,
+    discard_uncommitted_stage, keep_awake, private_stage, staging_lock, trusted_file,
 )
 from .partitions import InactivePartitions, hardware_model
 from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_release, verify_descriptor
+from .recovery.cancel import InstallCancelled
 from .recovery.network import Network
 from .recovery.provision import PinnedRelease
 from .recovery.assets import extract
@@ -57,6 +59,17 @@ class MountedInstaller:
         self.wifi = ActiveWiFi()
         self.pinned = None
         self.profile = None
+        self.locks = contextlib.ExitStack()
+        self.stage = None
+
+    def close(self):
+        """Leaving without a started install frees the downloads, which can be several gigabytes."""
+        try:
+            if self.stage is not None and not os.path.lexists(self.stage / JOURNAL_FILE):
+                with staging_lock(self.stage):
+                    discard_uncommitted_stage(self.stage)
+        finally:
+            self.locks.close()
 
     def start(self):
         require(os.geteuid() == 0 and Path("/AGNOS").exists(), "Start Ground Control from AGNOS setup or StarPilot")
@@ -107,8 +120,17 @@ class MountedInstaller:
         require(wifi.active_profile() == self.profile, "The active Wi-Fi profile changed")
         userdata.mounts_at_userdata()
         stage = private_stage(root)
-        with staging_lock(stage):
-            return self.run_install(root, stage, review, progress, cancellation)
+        if self.stage is None:
+            # Held until this process exits: factory setup runs the resume worker while we are still open.
+            self.locks.enter_context(staging_lock(stage, INSTALLER_LOCK))
+            self.stage = stage
+        with staging_lock(stage), keep_awake():
+            try:
+                return self.run_install(root, stage, review, progress, cancellation)
+            except InstallCancelled:
+                if not os.path.lexists(stage / JOURNAL_FILE):
+                    discard_uncommitted_stage(stage)
+                raise
 
     def run_install(self, root, stage, review, progress, cancellation):
         files = InstallFiles(root, stage)
@@ -155,4 +177,7 @@ def main():
         extract(importlib.resources.files("ground_control") / "assets", assets)
         installer = MountedInstaller(assets)
         display = Display(assets, use_agnos_display=True)
-        Screen(display, installer, "agnos").run()
+        try:
+            Screen(display, installer, "agnos").run()
+        finally:
+            installer.close()

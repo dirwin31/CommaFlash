@@ -1,7 +1,9 @@
+import contextlib
 import hashlib
 import os
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -193,6 +195,60 @@ class InstallTests(unittest.TestCase):
             self.assertEqual((stage / "pinned-release").read_bytes(), b"signaturenew release")
             self.assertEqual((stage / "channel").read_text(), "testing\n")
             self.assertEqual(files.launcher.read_bytes(), install.NORMAL_LAUNCHER)
+
+    def test_giving_up_restores_the_launcher_only_while_userdata_is_untouched(self):
+        for original in (b"#!/bin/sh\nexec old-software\n", None):
+            with self.subTest(original=original), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                stage = install.private_stage(root)
+                files = InstallFiles(root, stage)
+                if original is not None:
+                    install.executable(files.launcher, original)
+                (stage / "system").write_bytes(b"download")
+                files.install_handoff()
+                files.install_handoff()  # Resuming repeats this and must keep the first copy.
+                transaction = Transaction(stage, None, None)
+                journal = transaction.save(Journal("id", "b" * 64, "comma mici", "fs", "a", "b", "boot", Phase.CLEAN))
+                with self.assertRaisesRegex(ValueError, "has to finish"):
+                    files.abort()
+                self.assertEqual(files.launcher.read_bytes(), install.STAGE_LAUNCHER)
+
+                transaction.save(journal, phase=Phase.WRITE)
+                files.abort()
+                self.assertEqual(files.launcher.read_bytes() if original else files.launcher.exists(),
+                                 original or False)
+                self.assertFalse((stage / "system").exists())
+                self.assertFalse(transaction.path.exists())
+
+    def test_leaving_the_installer_discards_downloads_that_never_started(self):
+        with tempfile.TemporaryDirectory() as work:
+            stage = install.private_stage(Path(work))
+            (stage / "system").write_bytes(b"download")
+            installer = mounted.MountedInstaller.__new__(mounted.MountedInstaller)
+            installer.locks, installer.stage = contextlib.ExitStack(), stage
+            installer.locks.enter_context(install.staging_lock(stage, install.INSTALLER_LOCK))
+            with self.assertRaises(BlockingIOError), install.staging_lock(stage, install.INSTALLER_LOCK):
+                self.fail("A resume worker did not wait for the installer")
+            installer.close()
+            self.assertFalse((stage / "system").exists())
+            with install.staging_lock(stage, install.INSTALLER_LOCK):
+                (stage / "system").write_bytes(b"started")
+                (stage / "transaction.json").write_bytes(b"{}")
+            installer.close()
+            self.assertTrue((stage / "system").exists())
+
+    def test_busy_installer_keeps_agnos_awake(self):
+        with tempfile.TemporaryDirectory() as work:
+            watchdog = Path(work, "power_watchdog")
+            before = time.monotonic()
+            with install.keep_awake(watchdog):
+                pass
+            self.assertGreaterEqual(float(watchdog.read_text()), before)
+            self.assertEqual(watchdog.stat().st_mode & 0o777, 0o666)
+            watchdog.write_text("0" * 40)
+            with install.keep_awake(watchdog):
+                pass
+            self.assertGreaterEqual(float(watchdog.read_text()), before)
 
     def test_staging_lock_blocks_competing_preparation(self):
         with tempfile.TemporaryDirectory() as work:

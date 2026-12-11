@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 
 from pathlib import Path
@@ -73,6 +74,26 @@ class WiFiTests(unittest.TestCase):
     def test_missing_credentials_fail_before_erase(self):
         with self.assertRaisesRegex(ValueError, "saved WPA2"):
             sanitize(PROFILE.replace("psk=private-secret", "psk-flags=1").encode(), UUID)
+
+    def test_retained_network_is_found_after_netplan_renames_its_keyfile(self):
+        expected = sanitize(PROFILE.encode(), UUID)
+        with tempfile.TemporaryDirectory() as work:
+            saved, runtime = Path(work, "saved"), Path(work, "run")
+            saved.mkdir()
+            runtime.mkdir()
+            installed = saved / "ground-control.nmconnection"
+            with self.assertRaisesRegex(ValueError, "Could not read"):
+                wifi.verify_retained(installed, expected, (saved, runtime))
+            renamed = runtime / "netplan-NM.nmconnection"
+            renamed.write_bytes(expected.replace(b"\nid=Private Wi-Fi\n", b"\nid=netplan-NM\n"))
+            renamed.chmod(0o600)
+            unrelated = saved / "unsafe.nmconnection"
+            unrelated.write_bytes(b"ignored")
+            unrelated.chmod(0o644)
+            wifi.verify_retained(installed, expected, (saved, runtime))
+            renamed.write_bytes(expected.replace(b"private-secret", b"another-secret"))
+            with self.assertRaisesRegex(ValueError, "Could not read"):
+                wifi.verify_retained(installed, expected, (saved, runtime))
 
     def test_parse_errors_keep_profile_contents_private(self):
         with self.assertRaisesRegex(ValueError, "^Active Wi-Fi profile is invalid$"):

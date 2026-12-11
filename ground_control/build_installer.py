@@ -63,7 +63,7 @@ def build(output, public_key, release_base):
         assets.mkdir()
         shutil.copyfile(public_key, assets / "release.pub.pem")
         (assets / "release-url").write_text(release_base.rstrip("/") + "\n")
-        build_resume(assets / "resume.pyz", public_key)
+        build_resume(assets / "resume.pyz", public_key, screen=True)
         build_display(assets, for_agnos=True)
         payload = work / "installer.pyz"
         zipapp.create_archive(work / "app", payload, main="ground_control.mounted:main", compressed=True)

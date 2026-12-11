@@ -204,7 +204,7 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(worker.load().transaction_id, saved.transaction_id)
             self.assertEqual(worker.load().boot_id, "boot-after-cut")
 
-    def test_cold_boot_after_an_uncertain_activation_request_stays_on_original(self):
+    def test_power_cut_during_activation_disables_the_target_and_activates_again(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             platform = FixturePlatform(root, "before-selection")
@@ -215,10 +215,38 @@ class TransactionTests(unittest.TestCase):
                 worker.run(consent=consent)
             saved = worker.load()
             self.assertEqual(saved.phase, Phase.ACTIVATE)
+
             platform.boot = BootState("a", "a", "boot-after-cut")
-            with self.assertRaisesRegex(ValueError, "Original slot rebooted during activation"):
+            target = root / "boot_b"
+            target.write_bytes(b"changed since preparation")
+            with self.assertRaisesRegex(ValueError, "Inactive slot changed before activation"):
                 worker.run()
             self.assertEqual(worker.load(), saved)
+            self.assertEqual(platform.boot.selected, "a")
+
+            target.write_bytes(b"boot")
+            self.assertEqual(worker.run(), "reboot")
+            self.assertEqual(platform.boot.selected, "b")
+            self.assertEqual(platform.cleanups, 1)
+            self.assertEqual((worker.load().phase, worker.load().retries), (Phase.TRIAL, 1))
+
+    def test_activation_that_keeps_failing_stops_for_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            platform = FixturePlatform(root, "before-selection")
+            release = fixture_release()
+            worker = Transaction(root, release, platform)
+            consent = (release.descriptor_sha256, platform.model(), platform.filesystem_id())
+            with self.assertRaises(PowerCut):
+                worker.run(consent=consent)
+            for boot in range(3):
+                platform.boot = BootState("a", "a", f"boot-after-cut-{boot}")
+                platform.cut = "before-selection"
+                with self.assertRaises(PowerCut):
+                    worker.run()
+            platform.boot = BootState("a", "a", "boot-after-the-last-cut")
+            with self.assertRaisesRegex(ValueError, "interrupted too many times"):
+                worker.run()
             self.assertEqual(platform.boot.selected, "a")
 
     def test_new_process_rewrites_partial_image_with_durable_intent(self):

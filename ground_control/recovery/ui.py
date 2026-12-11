@@ -113,6 +113,17 @@ class Screen:
         """Opened from a running AGNOS, where leaving returns to whatever started Ground Control."""
         return self.reason in ("agnos", "preview")
 
+    @property
+    def abort(self):
+        """Give up on a resumed install, while that is still possible."""
+        if self.reason == "resume" and self.recovery.can_abort():
+            return self.recovery.abort
+        return None
+
+    def cancel_install(self):
+        self.submit("Cancelling", self.abort, self.ready_to_reboot, "Could not cancel the installation.",
+                    retry=self.begin)
+
     def submit(self, message, job, result, after_error, *, retry=None):
         self.transfer = ("", 0, 0)
         self.installing = False
@@ -144,7 +155,10 @@ class Screen:
 
     def begin(self):
         self.offline = False
-        if self.can_exit:
+        if self.reason == "resume":
+            self.offline, self.plan = True, None
+            self.install()
+        elif self.can_exit:
             self.start_wifi()
         else:
             self.submit("Checking saved installation", self.recovery.saved_install, self.open_saved,
@@ -214,6 +228,8 @@ class Screen:
     def install(self):
         plan = self.plan
         cancellation = self.cancellation = Cancellation()
+        if self.reason == "resume":
+            cancellation.commit()  # It already started. The error page offers giving up instead.
         self.submit("Preparing installation", lambda: self.recovery.install(plan, self.report, cancellation),
                     self.ready_to_reboot, "Installation paused. Try again or use USB recovery.",
                     retry=self.begin if self.offline else None)

@@ -53,6 +53,36 @@ def read_keyfile(filename):
     return keyfile
 
 
+def credentials(keyfile):
+    """What identifies a saved network and lets the device join it."""
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read_string(keyfile.decode("utf-8"))
+        return (config["connection"]["uuid"], config["wifi"]["ssid"],
+                config.get("wifi-security", "key-mgmt", fallback=""), config.get("wifi-security", "psk", fallback=""))
+    except (ValueError, KeyError, configparser.Error):
+        return None
+
+
+def verify_retained(installed, expected, directories):
+    """Require NetworkManager to still have the staged network. AGNOS may have moved the keyfile into netplan."""
+    wanted = credentials(expected)
+    if os.path.lexists(installed):
+        found = read_keyfile(installed)
+        require(found == expected or wanted is not None and credentials(found) == wanted,
+                "Retained Wi-Fi profile changed before trial confirmation")
+        return
+    for directory in directories:
+        for filename in sorted(directory.glob("*.nmconnection")):
+            try:
+                found = credentials(read_keyfile(filename))
+            except ValueError:
+                continue
+            if wanted is not None and found == wanted:
+                return
+    raise ValueError("Could not read the Wi-Fi profile")
+
+
 def sanitize(keyfile, identity):
     """Keep an infrastructure Wi-Fi profile with DHCP and built-in credentials."""
     require(0 < len(keyfile) <= MAX_KEYFILE, "Active Wi-Fi profile is invalid")

@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 from pathlib import Path
+from signal import SIGKILL, SIGTERM
 
 from .release import require, verify_checkout
 
@@ -122,6 +123,18 @@ class TrialBoot:
         if self.signal is not None:
             self.signal.close()
             self.signal = None
+
+    def stop(self):
+        """End the trial StarPilot, which has its own session, and free the display."""
+        if self.process is not None and self.process.poll() is None:
+            for number in (SIGTERM, SIGKILL):
+                os.killpg(self.process.pid, number)
+                try:
+                    self.process.wait(timeout=10)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        self.close()
 
     def allow_updates(self):
         require(self.signal is not None and self.presented, "StarPilot trial did not present a frame")

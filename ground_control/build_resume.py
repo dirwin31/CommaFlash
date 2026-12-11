@@ -9,6 +9,7 @@ import zipapp
 import zipfile
 from pathlib import Path
 
+from .recovery.assets import UI_MODULES, build_display
 from .release import MAX_DESCRIPTOR, atomic_file, require
 
 MODULES = ("__init__.py", "install.py", "partitions.py", "release.py", "resume.py", "slots.py", "transaction.py",
@@ -33,7 +34,8 @@ def verify_resume_public_key(capsule, public_key, context):
     require(key == public_key, f"{context} and its resume worker have different release public keys")
 
 
-def build(output, public_key):
+def build(output, public_key, screen=False):
+    """The installer's capsule carries the screen. Recovery's cannot: its boot partition is nearly full."""
     subprocess.run(["openssl", "pkey", "-pubin", "-in", public_key, "-noout"], check=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory, "root")
@@ -42,6 +44,12 @@ def build(output, public_key):
         for module in MODULES:
             shutil.copyfile(Path(__file__).with_name(module), package / module)
         shutil.copyfile(public_key, package / "release.pub.pem")
+        if screen:
+            (package / "recovery").mkdir()
+            for module in ("assets.py", *UI_MODULES):
+                shutil.copyfile(Path(__file__).with_name("recovery") / module, package / "recovery" / module)
+            (package / "assets").mkdir()
+            build_display(package / "assets", for_agnos=True)
         atomic_file(output, lambda target: zipapp.create_archive(root, target, main="ground_control.resume:main",
                                                                 compressed=True))
 

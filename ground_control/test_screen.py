@@ -11,7 +11,7 @@ import unittest
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ground_control.recovery import art, big, mici
 from ground_control.recovery.assets import compile_screen, copy_art
@@ -361,6 +361,32 @@ class ScreenTests(unittest.TestCase):
                 now[0] = 301.0
                 screen.tick(0.01)
                 self.assertFalse(screen.running)
+
+
+    def test_a_failed_resume_offers_retry_and_giving_up_while_userdata_is_untouched(self):
+        for name, panel in PANELS.items():
+            for untouched in (True, False):
+                with self.subTest(panel=name, untouched=untouched):
+                    job = Mock()
+                    job.install.side_effect = ValueError("Inactive slot changed")
+                    job.can_abort.return_value = untouched
+                    screen = Screen(self.display(panel), job, "resume", clock=lambda: 0.0)
+                    self.addCleanup(screen.executor.shutdown)
+                    for attempt in (1, 2):
+                        screen.begin() if attempt == 1 else screen.view.error_retry()[1]()
+                        screen.task.exception(timeout=5)
+                        with patch("traceback.print_exc"):
+                            screen.poll_job()
+                        self.assertEqual((screen.stage, screen.detail), ("error", "Inactive slot changed"))
+                        self.assertEqual(job.install.call_count, attempt)
+                    screen.draw()
+                    screen.scroll = screen.scroll_max
+                    screen.draw()
+                    self.assertEqual(screen.cancel_install in [action for _, action in screen.buttons], untouched)
+                    if untouched:
+                        screen.cancel_install()
+                        screen.task.result(timeout=5)
+                        job.abort.assert_called_once_with()
 
 
 class KeyboardTests(unittest.TestCase):

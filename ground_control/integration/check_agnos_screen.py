@@ -9,6 +9,7 @@ Run from the repository root after building ground-control-builder, with an expa
 import argparse
 import subprocess
 import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,7 +26,7 @@ tar -C /rootfs -cf - .
 """
 LOAD = """import importlib, sys, tempfile, zipfile
 from pathlib import Path
-package, entry = sys.argv[1:]
+package, entry, *show = sys.argv[1:]
 sys.path.insert(0, package)
 importlib.import_module(entry)
 from ground_control.recovery.assets import FONTS
@@ -40,6 +41,9 @@ with tempfile.TemporaryDirectory() as directory:
         assert lib.gc_font(index, bytes(Path(directory) / name)) == 0, name
     assert lib.gc_measure(0, 60, "Ground Control".encode()) > 0
 print(f"{entry}: imports, screen.so and fonts load")
+if show:
+    from ground_control import resume
+    assert not resume.show_screen(resume.ScreenJob()), "A container has no panel"
 """
 # The installer is never published, so a throwaway key and a reserved host name are enough.
 BUILD = """set -e
@@ -79,13 +83,21 @@ def main():
         (Path(directory) / "load.py").write_text(LOAD)
         run = ["run", "--rm", "--platform", "linux/arm64", "--network", "none", "-v", f"{directory}:/out:ro",
                arguments.tag]
-        for name, entry in (("preview", "ground_control.recovery.preview"), ("installer", "ground_control.mounted")):
+        # The installer carries the worker that AGNOS runs from /data after an interruption.
+        with zipfile.ZipFile(Path(directory) / "installer") as installer:
+            (Path(directory) / "resume").write_bytes(installer.read("ground_control/assets/resume.pyz"))
+        for name, entry in (("preview", "ground_control.recovery.preview"), ("installer", "ground_control.mounted"),
+                            ("resume", "ground_control.resume")):
             docker(*run, "/usr/local/venv/bin/python3", "-I", "/out/load.py", f"/out/{name}", entry, check=True)
+        opened = docker(*run, "/usr/local/venv/bin/python3", "-I", "/out/load.py", "/out/resume",
+                        "ground_control.recovery.ui", "show", capture_output=True, text=True, check=True)
+        if "The touchscreen was not detected" not in opened.stdout:
+            raise SystemExit(f"FAIL: the resume screen stopped early\n{opened.stdout}{opened.stderr}")
         started = docker(*run, "/out/preview", capture_output=True, text=True)
         # A container has no panel, so getting as far as looking for the touchscreen is a pass.
         if "The touchscreen was not detected" not in started.stderr:
             raise SystemExit(f"FAIL: the preview stopped early\n{started.stdout}{started.stderr}")
-        print("PASS: both packages load on this AGNOS system; the preview stops only for lack of a panel")
+        print("PASS: the packages load on this AGNOS system and stop only for lack of a panel")
 
 
 if __name__ == "__main__":

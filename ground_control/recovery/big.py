@@ -265,7 +265,10 @@ class BigView(View):
         self.label(screen.error, left, 400, width, 220, 80, color=TEXT, alpha=255)
         if screen.detail and screen.detail != screen.error:
             self.label(screen.detail, left, 650, width, 160, 48, color=GREY, alpha=255)
-        self.bottom(("Exit", screen.stop) if screen.can_exit else None, self.error_retry())
+        leave = ("Exit", screen.stop) if screen.can_exit else None
+        if screen.abort:
+            leave = ("Cancel install", screen.cancel_install)
+        self.bottom(leave, self.error_retry())
 
     def draw_reboot(self):
         self.label("Installation staged", 165, 260, self.width - 330, 115, 90, "bold", TEXT, 255)

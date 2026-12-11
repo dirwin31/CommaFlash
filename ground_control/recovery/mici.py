@@ -252,12 +252,14 @@ class MiciView(View):
             items.append(self.pill(retry[0].lower(), retry[1]))
         if screen.can_exit:
             items.append(self.pill("exit", screen.stop))
+        if screen.abort:
+            items.append(self.pill("cancel install", screen.cancel_install))
         self.scroller(items)
 
     def draw_reboot(self):
         self.scroller([
             self.card("install staged", "StarPilot checks\nits first boot", "green_info"),
-            self.card("", "Keep external\npower connected."),
+            self.card("", "Keep the comma\nplugged in."),
             self.pill("reboot", self.screen.recovery.reboot, green=True),
         ])
 
