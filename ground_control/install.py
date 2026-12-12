@@ -60,6 +60,12 @@ def activation_intent(target):
     return f"trial-{target}\nintent".encode()
 
 
+def parse_marker(data):
+    require(data in (b"prepare\n", b"trial-a\n", b"trial-b\n", b"trial-a\nintent\n", b"trial-b\nintent\n"),
+            "Invalid recovery marker. Use USB recovery.")
+    return data[:-1]
+
+
 def check_resume_capsule(data):
     """Require a bounded zipapp that can verify the pinned release and resume it."""
     require(0 < len(data) <= MAX_RESUME_CAPSULE, "Ground Control resume capsule exceeds its size limit")
@@ -321,7 +327,7 @@ class NativePlatform:
 
     def verify_activation_retry(self, target):
         if self.marker:
-            pending = trusted_file(self.marker, 16).strip()
+            pending = parse_marker(trusted_file(self.marker, 16))
             require(pending in (b"prepare", activation_intent(target)),
                     "The trial slot is no longer selected. Use USB recovery.")
         slots.verify_activation_retry(target)
@@ -358,7 +364,7 @@ class NativePlatform:
 
     def launch_trial(self, release, target):
         if self.trial is None:
-            if self.marker and trusted_file(self.marker, 16).strip() == activation_intent(target):
+            if self.marker and parse_marker(trusted_file(self.marker, 16)) == activation_intent(target):
                 atomic_file(self.marker, lambda output: output.write(f"trial-{target}\n".encode()))
             self.trial = TrialBoot(self.files.checkout, release)
             self.trial.start()

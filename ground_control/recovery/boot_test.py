@@ -126,6 +126,8 @@ SCENARIOS = (
              cache="corrupt", marker="prepare"),
     Scenario("missing cache stays in recovery", "recovery cache-unavailable", cache="missing"),
     Scenario("invalid pending marker stays in recovery", "recovery cache-unavailable", cache="invalid-marker"),
+    Scenario("malformed trial marker", "recovery cache-unavailable", slot="b", marker="trial-b\ngarbage"),
+    Scenario("trial intent target", "normal b", slot="b", marker="trial-b\nintent"),
     Scenario("trial target", "normal b", slot="b", marker="trial-b"),
     Scenario("failed trial fallback", "recovery interrupted-install", marker="trial-b"),
     Scenario("explicit recovery", "recovery requested", explicit=True),
@@ -389,6 +391,8 @@ def run(scenario, kernel, ramdisk, workspace):
         expected_replay = scenario.expected.startswith("normal ")
         if unchanged == expected_replay or recovered != expected_replay:
             raise RuntimeError(f"Unexpected system journal replay for {scenario.name}")
+    # Each case owns fresh virtual disks. Retire those before allocating another set.
+    shutil.rmtree(directory)
     print(f"{scenario.name} passed", flush=True)
 
 

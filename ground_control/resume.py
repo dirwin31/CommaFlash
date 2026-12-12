@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from . import slots, userdata
 from .install import (
-    INSTALLER_LOCK, InstallFiles, NativePlatform, keep_awake, private_stage, staging_lock, trusted_file,
+    INSTALLER_LOCK, InstallFiles, NativePlatform, keep_awake, parse_marker, private_stage, staging_lock, trusted_file,
 )
 from .partitions import hardware_model, partition_named
 from .release import MAX_DESCRIPTOR, require, verify_descriptor
@@ -31,6 +31,7 @@ def trial_marker(release):
         return None
     require(CACHE.is_mount() and directory.resolve(strict=True) == directory
             and CACHE.stat().st_dev == partition_named("cache").device, "Recovery cache mount changed")
+    parse_marker(trusted_file(marker, 16))
     pinned = trusted_file(directory / "pinned-release", MAX_DESCRIPTOR + 64)
     require(hashlib.sha256(pinned[64:]).hexdigest() == release.descriptor_sha256,
             "Recovery cache belongs to another release")

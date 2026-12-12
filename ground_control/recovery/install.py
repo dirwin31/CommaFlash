@@ -13,7 +13,7 @@ from uuid import uuid4
 from ground_control import slots, userdata, wifi, writers
 from ground_control.install import (
     MAX_RESUME_CAPSULE, RESUME_CAPSULE, InstallFiles, NativePlatform, activation_intent, blkid, check_resume_capsule,
-    discard_uncommitted_stage, private_stage, staging_lock, trusted_file,
+    discard_uncommitted_stage, parse_marker, private_stage, staging_lock, trusted_file,
 )
 from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
@@ -86,6 +86,7 @@ def cached_release(cache, key, model):
     path = cache / "pinned-release"
     if not os.path.lexists(cache / "pending"):
         return None
+    parse_marker(trusted_file(cache / "pending", 16))
     channel = trusted_file(cache / "channel", 16).strip().decode()
     return PinnedRelease.read(path, key, channel, model)
 
@@ -155,7 +156,7 @@ class RecoveryInstaller:
         storage = RecoveryStorage(self.model, writers.require_writers_stopped, cache)
         recovery = RecoveryPreparation(cache, storage, None)
         boot = slots.boot_state()
-        expected = trusted_file(cache / "pending", 16).strip() if os.path.lexists(cache / "pending") else b""
+        expected = parse_marker(trusted_file(cache / "pending", 16)) if os.path.lexists(cache / "pending") else b""
         target = "b" if boot.running == "a" else "a"
         intent, trial = activation_intent(target), f"trial-{target}".encode()
         require(expected not in (f"trial-{boot.running}".encode(), activation_intent(boot.running)),

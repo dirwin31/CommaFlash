@@ -108,10 +108,17 @@ if [ -z "$recovery" ] && [ -n "$root" ] && [ -n "$slot" ]; then
       if [ -L "$state" ] || { [ -e "$state" ] && [ ! -d "$state" ]; }; then
         recovery=cache-unavailable
       elif [ -e "$pending" ] || [ -L "$pending" ]; then
-        if [ -L "$pending" ] || [ ! -f "$pending" ] || ! marker="$(sed -n '1p' "$pending")"; then
+        if [ -L "$pending" ] || [ ! -f "$pending" ]; then
           recovery=cache-unavailable
-        elif [ "$marker" != "trial-$slot" ]; then
+        elif printf 'trial-%s\n' "$slot" | cmp -s - "$pending" ||
+             printf 'trial-%s\nintent\n' "$slot" | cmp -s - "$pending"; then
+          : # The selected target may boot on either side of the activation commit.
+        elif printf 'prepare\n' | cmp -s - "$pending" ||
+             printf 'trial-a\n' | cmp -s - "$pending" || printf 'trial-b\n' | cmp -s - "$pending" ||
+             printf 'trial-a\nintent\n' | cmp -s - "$pending" || printf 'trial-b\nintent\n' | cmp -s - "$pending"; then
           recovery=interrupted-install
+        else
+          recovery=cache-unavailable
         fi
       fi
       umount /run/ground-control-cache || recovery=cache-unavailable

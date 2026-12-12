@@ -175,6 +175,11 @@ class RecoveryTests(unittest.TestCase):
                 transaction.save(journal)
                 boot.return_value = BootState("b", "b", "boot")
                 self.assertEqual(installer.inspect(pinned, cache).target, "a")
+                for invalid in (b"trial-a", b"trial-a\ninvalid\n", b"trial-a\n\n", b"prepare\x00\n"):
+                    (cache / "pending").write_bytes(invalid)
+                    with self.assertRaisesRegex(ValueError, "Invalid recovery marker"):
+                        installer.inspect(pinned, cache)
+                (cache / "pending").write_bytes(b"trial-a\n")
                 boot.return_value = BootState("b", "b", "next-boot")
                 with self.assertRaisesRegex(ValueError, "trial slot is no longer selected"):
                     installer.inspect(pinned, cache)
