@@ -309,6 +309,30 @@ class ScreenTests(unittest.TestCase):
         self.swipe(screen, [(270, 40), (272, 90), (274, 200)])
         self.assertEqual(screen.stage, "channel")
 
+    def test_four_review_swipes_move_one_card_even_with_batched_input(self):
+        screen = self.screen(self.display(PANELS["comma four"]), "review")
+        stops = screen.view.card_stops()
+        self.assertGreater(len(stops), 4)
+        self.assertEqual(stops[-1], screen.scroll_max)
+        screen.clock = iter(i * 0.00001 for i in range(10000)).__next__
+
+        def swipe(points, expected):
+            self.swipe(screen, [(x, 120) for x in points])
+            for _ in range(30):
+                screen.tick(0.02)
+            self.assertEqual(screen.scroll, expected)
+            self.assertIsNone(screen.snap_target)
+            self.assertEqual(screen.stage, "review")
+            screen.draw()
+
+        swipe([300, 270], 0)
+        for stop in stops[1:]:
+            swipe([530, 460, 210, 2], stop)
+        swipe([500, 50], stops[-1])
+        for stop in reversed(stops[:-1]):
+            swipe([30, 140], stop)
+        swipe([25, 520], 0)
+
     def type_on(self, screen, text):
         """Find each character's key by its drawn position and tap it."""
         if screen.display.width < 1000:
@@ -334,6 +358,29 @@ class ScreenTests(unittest.TestCase):
                 screen.draw()
                 self.type_on(screen, "hunter")
                 self.assertEqual(screen.password, "hunter")
+
+    def test_four_password_arrow_accepts_tap_or_right_swipe_only_when_ready(self):
+        screen = self.screen(self.display(PANELS["comma four"]), "password-lower")
+        screen.connect = Mock()
+        arrow = (48, 32)
+        swipe = [arrow, (120, 36), (285, 41)]
+        screen.password = "1234567"
+        screen.draw()
+        self.swipe(screen, swipe)
+        self.swipe(screen, [arrow])
+        screen.connect.assert_not_called()
+        screen.password += "8"
+        screen.draw()
+        self.swipe(screen, [(250, 35), (380, 35)])
+        self.swipe(screen, [arrow, (150, 35), (260, 125)])
+        screen.connect.assert_not_called()
+        for points in ([arrow], [arrow, (70, 34)], swipe):
+            self.swipe(screen, points)
+            screen.connect.assert_called_once_with()
+            screen.connect.reset_mock()
+        self.swipe(screen, [arrow, (50, 165)])
+        screen.connect.assert_not_called()
+        self.assertEqual(screen.stage, "networks")
 
     def test_the_preview_walks_from_wifi_to_reboot_and_leaves_when_idle(self):
         for model, panel in PANELS.items():

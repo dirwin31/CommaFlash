@@ -103,6 +103,7 @@ class Screen:
         self.stage = stage
         self.press = self.point = self.gesture = self.candidate = None
         self.velocity = 0.0
+        self.snap_target = None
         self.slider.cancel()
         self.buttons, self.repeats = [], []
         self.track = None
@@ -291,6 +292,7 @@ class Screen:
             self.press = self.point = (x, y)
             self.gesture, self.velocity = None, 0.0
             self.pressed_at = self.repeated_at = self.clock()
+            self.snap_target = None
             self.scrolled_from = self.scroll
             self.samples = [(self.pressed_at, x, y)]
             if self.track:
@@ -326,6 +328,17 @@ class Screen:
                 self.gesture = "drag"
         if self.gesture == "scroll":
             moved = dx if self.scroll_axis == "x" else dy
+            if isinstance(self.view, MiciView):
+                # Touch events can arrive in one poll. Their processing times
+                # cannot tell us how fast the finger actually moved.
+                stops = self.view.card_stops()
+                current = min(range(len(stops)), key=lambda i: abs(stops[i] - self.scrolled_from))
+                previous = stops[max(0, current - 1)]
+                following = stops[min(len(stops) - 1, current + 1)]
+                self.scroll = clamp(self.scrolled_from - dx, previous, following)
+                if event == 3:
+                    self.snap_target = following if dx <= -60 else previous if dx >= 60 else stops[current]
+                return
             self.scroll = clamp(self.scrolled_from - moved, 0, self.scroll_max)
             self.samples = self.samples[-3:] + [(self.clock(), x, y)]
         if event != 3:
@@ -339,6 +352,9 @@ class Screen:
             action = self.view.back_action()
             if dy > self.view.back_distance and action:
                 action()
+        elif self.gesture == "drag" and self.stage == "password" and isinstance(self.view, MiciView):
+            if self.view.password_swipe(x, y):
+                self.connect()
         elif self.gesture is None:
             hit = self.button_at(*self.press)
             if hit and hit == self.button_at(x, y):
@@ -346,6 +362,13 @@ class Screen:
 
     def tick(self, elapsed):
         now = self.clock()
+        if self.snap_target is not None:
+            distance = self.snap_target - self.scroll
+            if abs(distance) <= 1:
+                self.scroll, self.snap_target = self.snap_target, None
+            else:
+                self.scroll += distance * (1 - math.exp(-elapsed / 0.055))
+            self.dirty = True
         if self.velocity:
             self.scroll = clamp(self.scroll + self.velocity * elapsed, 0, self.scroll_max)
             self.velocity *= math.exp(-elapsed / FRICTION)

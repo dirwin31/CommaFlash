@@ -72,6 +72,11 @@ class MiciView(View):
                 draw(left)
             x += width + SPACING
 
+    def card_stops(self):
+        # The two small action buttons at the end share the last page.
+        screen = self.screen
+        return sorted({min(x - PAD, screen.scroll_max) for x, _ in screen.items})
+
     def card(self, title="", value="", icon=None):
         """GreyBigButton: information that cannot be tapped."""
         def draw(x):
@@ -306,6 +311,15 @@ class MiciView(View):
             screen.set_keys({NUMBERS: "numbers", SYMBOLS: "specials", LETTERS: "lower"}[key])
         else:
             screen.type_key(key)
+
+    def password_swipe(self, x, y):
+        # The green enter arrow points right. Keep downward swipes for going back.
+        screen = self.screen
+        start = screen.button_at(*screen.press)
+        dx, dy = x - screen.press[0], y - screen.press[1]
+        return (screen.password_ready and start is not None and start[1] == screen.connect
+                and 0 <= y < KEYBOARD_TOP and dx > abs(dy)
+                and (dx >= 60 or screen.button_at(x, y) == start))
 
     def draw_password(self):
         screen = self.screen
