@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ground_control.bench_tls import bundle_bench_tls
 from ground_control.build_resume import build as build_resume
 from ground_control.release import require
 
@@ -43,7 +44,7 @@ def trim_python(path, names):
     return [name for name in names if name in IGNORED or name.endswith((".a", ".pyc"))]
 
 
-def assemble(output, public_key, release_base, build_epoch, abctl=None):
+def assemble(output, public_key, release_base, build_epoch, abctl=None, bench_cert=None):
     from ground_control.release import https
 
     require(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64"),
@@ -96,6 +97,7 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None):
 
     package = payload / "ground_control"
     package.mkdir()
+    bundle_bench_tls(package, release_base, bench_cert)
     for filename in ("__init__.py", "bench_readback.py", "install.py", "release.py", "partitions.py", "slots.py",
                      "transaction.py", "trial.py", "userdata.py", "wifi.py", "writers.py"):
         shutil.copy2(PROJECT / filename, package / filename)
@@ -119,5 +121,6 @@ if __name__ == "__main__":
     parser.add_argument("--release-base", required=True)
     parser.add_argument("--build-epoch", required=True, type=int)
     parser.add_argument("--abctl", type=Path)
+    parser.add_argument("--bench-cert", type=Path, help="self-signed TLS certificate for private bench delivery")
     args = parser.parse_args()
-    assemble(args.output, args.public_key, args.release_base, args.build_epoch, args.abctl)
+    assemble(args.output, args.public_key, args.release_base, args.build_epoch, args.abctl, args.bench_cert)

@@ -1,12 +1,28 @@
 # Ground Control wireless installation handoff
 
-## Where work stands
+The [private comma four runbook](comma-four-bench.md) covers the rebuilt local candidates, Docker delivery and read-only checks. Hardware qualification is still pending.
+
+## Comma four preview and download check, 11 December 2026
+
+The owner ran through the 536×240 preview on a parked comma four running AGNOS 20.8.3 and reported that the updated flow looked good. The password arrow now accepts a tap or a rightward swipe. A horizontal swipe moves one card at a time. The final preview exited successfully and `comma.service` was active afterward. During the initial launch, systemd had to kill remaining processes after the stop timeout. The latest Python suite passed 98 tests.
+
+Separately, the [download checker](agnos-download-check.md) verified all seven Stable images on this device in memory. The preview simulated installation. No partitions were flashed, and cold recovery networking and boot remain untested.
+
+## Changes since the signed checkpoint
+
+The historical signed candidates below predate strict pending-marker validation and the [signed Wi-Fi cache](wireless-installation-plan.md#build-the-recovery-wi-fi-archive). Rebuild both the installer and the ramdisk, update the companion checkouts, and sign fresh releases before bench testing. The old fixture endpoint remains suitable only for isolated testing. Upload rejects placeholder hosts, and recovery activation requires the Wi-Fi archive and a new hardware result for networking with both system slots unavailable.
+
+The device-free rerun passed 90 Python tests and all 48 ARM64 QEMU scenarios across runs. Seven focused boot cases passed again with the final rebuilt runtime. Isolated HTTPS delivery used temporary signing and TLS keys, with a 4,831,360-byte Wi-Fi archive from stock AGNOS 20.8.3. The stock container launched all four programs but lacked modem sockets. The rebuilt ramdisk measured 20,763,902 bytes. No new release was published or qualified on hardware.
+
+An exhausted trial still stops. Re-selecting a target that the bootloader has already rejected can cause another boot loop, and the original system slot cannot restore erased userdata. Keep independent USB recovery available.
+
+## Where work stood at the signed checkpoint
 
 The work is on `ground-control-wireless` in the main CommaFlash checkout at `/Volumes/Apps_and_Things/Github Projects/CommaFlash`. The latest fixes and test additions are local commits. The owner's public companion branches carry earlier trial and Settings patches without the installer binary, so the Settings button stays hidden. The signed candidates and their local companion checkouts are in `.work/full-branch-audit/preflight-fixes/final/`. The CommaFlash fork lists zero GitHub Actions workflows. The verification below ran locally in Docker.
 
-The software that can be finished without hardware or StarPilot maintainers has moved forward. **Ground Control cannot install anything yet**: no release is published where a device can find it, the companion patches are not in StarPilot's official branches, and no hardware test has run. What can be tried on a device today is the screen preview.
+The software that can be finished without hardware or StarPilot maintainers has moved forward. **Ground Control cannot install anything yet**: no release is published where a device can find it, the companion patches are not in StarPilot's official branches, and no hardware installation has run.
 
-Use `~/civic/tools/cr` for read-only probes over the existing relay. The owner's comma four is reachable and runs AGNOS 20.8.3. The owner requested read-only access, so the screen preview remains pending. **Do not wipe or flash that unit.** Installation, slot changes, firmware tests, and power-cut testing require dedicated sacrificial bench units. The owner currently has none available. Production activation remains pending.
+Use `~/civic/tools/cr` for read-only probes over the existing relay. The owner's comma four is reachable and runs AGNOS 20.8.3. **Do not wipe or flash that unit.** Installation, slot changes, firmware tests, and power-cut testing require dedicated sacrificial bench units. The owner currently has none available. Production activation remains pending.
 
 The [wireless installation plan](wireless-installation-plan.md) contains the installer design, build commands, and qualification matrix. This handoff records the restart point and the evidence still needed.
 
@@ -60,7 +76,7 @@ Check these on each model you have:
 
 ## Screens
 
-The screens follow openpilot's own, with its Inter fonts and textures: a large layout for comma 3 and 3X, and a card scroller for comma four. The [plan](wireless-installation-plan.md) describes them. Rotation, page flipping and touch handling follow [comma's display driver](https://github.com/commaai/raylib/blob/eed079308644246c9655b74422c1a4cec26d65c1/src/platforms/rcore_comma.c). All of it is derived from source and rendered in memory. **Nobody has seen it on a device.** Also open:
+The screens follow openpilot's own, with its Inter fonts and textures: a large layout for comma 3 and 3X, and a card scroller for comma four. The [plan](wireless-installation-plan.md) describes them. Rotation, page flipping and touch handling follow [comma's display driver](https://github.com/commaai/raylib/blob/eed079308644246c9655b74422c1a4cec26d65c1/src/platforms/rcore_comma.c). The owner tested the comma four preview. Still open:
 
 - That comma 3 and 3X expose their touchscreen as `fts_ts` or report `ABS_MT_POSITION_X`. Ground Control looks for either, while comma's driver opens `event2`.
 - That the backlight and panel come up in a cold recovery boot.
@@ -115,11 +131,7 @@ The latest packaged candidates are in `.work/full-branch-audit/preflight-fixes/f
 
 ## Still to do
 
-Nothing below has run on a comma. In order:
-
-**Test on your own comma (changes nothing, ask before running)**
-
-1. Run the [screen preview](#try-the-screens-on-a-device). Check orientation, touch, keyboard, slider and that StarPilot returns.
+1. Run the [screen preview](#try-the-screens-on-a-device) on comma 3 and 3X. Check orientation, touch, keyboard, slider and that StarPilot returns.
 
 **Test on a sacrificial unit only, with USB recovery ready**
 

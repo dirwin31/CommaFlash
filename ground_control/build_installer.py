@@ -9,6 +9,7 @@ import zipapp
 import zipfile
 from pathlib import Path
 
+from .bench_tls import bundle_bench_tls
 from .build_bootstrap import build as build_elf
 from .build_resume import MODULES, bundled_file, verify_resume_public_key, build as build_resume
 from .install import MAX_RESUME_CAPSULE, RESUME_CAPSULE, check_resume_capsule
@@ -48,7 +49,7 @@ def installer_recovery_config(binary):
     return key, url
 
 
-def build(output, public_key, release_base, wifi_stack=None):
+def build(output, public_key, release_base, wifi_stack=None, bench_cert=None):
     require(https(release_base) and "?" not in release_base, "Use an HTTPS release directory")
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -59,6 +60,7 @@ def build(output, public_key, release_base, wifi_stack=None):
             shutil.copyfile(ROOT / module, package / module)
         for module in ("assets.py", "install.py", "network.py", "provision.py", "storage.py", "wifi_cache.py", *UI_MODULES):
             shutil.copyfile(ROOT / "recovery" / module, modules / module)
+        bundle_bench_tls(package, release_base, bench_cert)
         assets = package / "assets"
         assets.mkdir()
         shutil.copyfile(public_key, assets / "release.pub.pem")
@@ -89,5 +91,6 @@ if __name__ == "__main__":
     parser.add_argument("--public-key", required=True, type=Path)
     parser.add_argument("--release-base", required=True)
     parser.add_argument("--wifi-stack", type=Path, help="stock AGNOS Wi-Fi archive for independent recovery")
+    parser.add_argument("--bench-cert", type=Path, help="self-signed TLS certificate for private bench delivery")
     args = parser.parse_args()
-    build(args.output, args.public_key, args.release_base, args.wifi_stack)
+    build(args.output, args.public_key, args.release_base, args.wifi_stack, args.bench_cert)

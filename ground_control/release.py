@@ -2,10 +2,12 @@
 
 import fcntl
 import hashlib
+import importlib.resources
 import json
 import lzma
 import os
 import re
+import ssl
 import stat
 import struct
 import subprocess
@@ -168,12 +170,37 @@ class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class BenchHTTPS(urllib.request.HTTPSHandler):
+    """Trust the bundled leaf only at the configured bench address."""
+
+    def __init__(self, host, certificate):
+        super().__init__()
+        self.host = host
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cadata=certificate)
+        self.bench = urllib.request.HTTPSHandler(context=context)
+
+    def https_open(self, request):
+        if request.host == self.host:
+            return self.bench.https_open(request)
+        return super().https_open(request)
+
+
+def release_opener():
+    config = importlib.resources.files("ground_control") / "bench-tls.json"
+    handlers = [HTTPSRedirect()]
+    if config.is_file():
+        settings = json.loads(config.read_bytes())
+        handlers.append(BenchHTTPS(settings["host"], settings["certificate"]))
+    return urllib.request.build_opener(*handlers)
+
+
 def fetch_release(base_url, public_key, channel, model):
     """Resolve the channel once and fetch its immutable signed descriptor."""
     require(channel in ("stable", "testing"), "Unsupported release channel")
     require(https(base_url) and "?" not in base_url, "Release base must be an HTTPS directory")
     base = base_url.rstrip("/")
-    opener = urllib.request.build_opener(HTTPSRedirect())
+    opener = release_opener()
 
     def read(url, limit):
         with opener.open(url, timeout=30) as response:
@@ -253,7 +280,7 @@ def transfer_verified(opener, url, artifact, write=lambda _: None, progress=lamb
 def download(artifact, path, progress=lambda *_: None):
     if file_matches(path, artifact.size, artifact.sha256):
         return
-    opener = urllib.request.build_opener(HTTPSRedirect())
+    opener = release_opener()
     errors = []
     for url in artifact.urls:
         try:

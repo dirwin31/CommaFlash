@@ -1,0 +1,77 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+b=$PWD/.work/bench-four
+ip=192.168.35.10
+base=https://$ip:8443/ground-control
+name=ground-control-four
+serve() {
+  docker run --rm -d --name "$name" "$@" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --user "$(id -u):$(id -g)" -v "$b/out/site:/site:ro" -v "$b/inputs/bench-tls.pem:/cert.pem:ro" \
+    -v "$b/secrets/tls.key:/tls.key:ro" -v "$PWD/ground_control/integration/bench_server.py:/server.py:ro" \
+    python:3.12-slim python -IB /server.py
+}
+verify() {
+  (cd "$b" && shasum -a 256 -c --quiet checksums)
+  cmp "$b/build/installer" "$b/out/site/ground-control/installer"
+  openssl x509 -in "$b/inputs/bench-tls.pem" -noout -checkend 3600
+}
+remote() {
+  ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+    -i "$HOME/.ssh/comma_github" comma@192.168.35.249 "$@"
+}
+probe() {
+  cat ground_control/integration/bench_preflight.py
+  python3 - "$b" "$base" <<'PY'
+import json, sys
+from pathlib import Path
+b = Path(sys.argv[1])
+print("check(%r, %r, %r)" % (sys.argv[2], (b / 'inputs/bench-tls.pem').read_text(), json.loads((b / 'pins.json').read_text())))
+PY
+}
+preflight() {
+  verify
+  docker inspect -f '{{.State.Running}}' "$name" | grep -qx true
+  probe | remote 'sudo -n /usr/local/venv/bin/python3 -IB -'
+  remote 'sh -s -- --qualification-layout' < ground_control/probe.sh > "$b/out/current-layout.tsv"
+  for ch in stable testing; do
+    docker run --rm --network none -v "$PWD/ground_control:/workspace/ground_control:ro" \
+      -v "$b/candidates:/candidates:ro" -v "$b/inputs/release.pub.pem:/public:ro" \
+      -v "$b/out/current-layout.tsv:/layout:ro" ground-control-builder python3 -B -m ground_control.deploy \
+      "/candidates/$ch" --channel "$ch" --public-key /public --base "$base" --qualification-layout /layout \
+      > "$b/out/current-$ch.json"
+  done
+  echo 'Preflight passed. Boot, Wi-Fi recovery and first boot remain unverified on hardware.'
+}
+case "${1:-}" in
+  verify) verify ;;
+  start)
+    verify
+    if ! /sbin/ifconfig | grep -F "inet $ip " >/dev/null; then
+      echo "Mac address must be $ip for this signed bundle." >&2
+      exit 1
+    fi
+    serve -p "$ip:8443:8443"
+    trap 'docker stop "$name" >/dev/null' EXIT
+    for ch in stable testing; do
+      curl --noproxy '*' --fail --silent --show-error --retry 4 --retry-connrefused --max-time 10 \
+        --cacert "$b/inputs/bench-tls.pem" "$base/channels/$ch.json" | cmp - "$b/candidates/$ch/channel.json"
+    done
+    trap - EXIT
+    echo "Serving $base on the LAN. Keep this Mac awake and connected."
+    ;;
+  check) preflight ;;
+  open)
+    echo 'Real installer on 192.168.35.249. Final on-screen slide erases data and flashes AGNOS.'
+    echo 'Use a dedicated bench device with stable power, backups and independent USB recovery.'
+    read -r -p 'Type OPEN REAL INSTALLER to continue: ' answer
+    [[ "$answer" == 'OPEN REAL INSTALLER' ]] || exit 1
+    preflight
+    digest=$(shasum -a 256 "$b/build/installer" | cut -d ' ' -f1)
+    launch=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.stdin.read()))' < ground_control/integration/bench_launch.sh)
+    remote "sudo -n /bin/sh -c $launch sh $digest" < "$b/build/installer"
+    echo 'Launch requested. Check the device display. No install gesture was sent.'
+    ;;
+  stop) docker stop "$name" ;;
+  *) echo 'Usage: scripts/bench-four {verify|start|check|open|stop}'; exit 2 ;;
+esac
