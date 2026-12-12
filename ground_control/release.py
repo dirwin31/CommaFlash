@@ -264,57 +264,64 @@ def download(artifact, path, progress=lambda *_: None):
     raise ValueError("Could not stage artifact. " + " | ".join(errors))
 
 
+def verify_image_stream(source, image, write_raw=None):
+    """Check the decoded and expanded hashes, optionally emitting raw bytes."""
+    decoded_hash = hashlib.sha256()
+    raw_hash = hashlib.sha256()
+    count = 0
+
+    def read(size):
+        data = source.read(size)
+        require(len(data) == size, "Truncated AGNOS image")
+        decoded_hash.update(data)
+        return data
+
+    def write(data):
+        nonlocal count
+        count += len(data)
+        require(count <= image.raw_size, "Image exceeds its declared raw size")
+        raw_hash.update(data)
+        if write_raw is not None:
+            write_raw(data)
+
+    if image.sparse:
+        magic, major, minor, header, chunk_header, block, blocks, chunks, _ = struct.unpack("<I4H4I", read(28))
+        require((magic, major, minor, header, chunk_header, block) == (0xED26FF3A, 1, 0, 28, 12, 4096)
+                and 0 < chunks <= blocks and blocks * block == image.raw_size, "Invalid sparse header")
+        for _ in range(chunks):
+            kind, _, blocks, total = struct.unpack("<2H2I", read(12))
+            left = blocks * block
+            require(0 < left <= image.raw_size - count, "Invalid sparse extent")
+            if kind == 0xCAC1 and total == 12 + left:
+                while left:
+                    piece = read(min(left, CHUNK))
+                    write(piece)
+                    left -= len(piece)
+            elif kind == 0xCAC2 and total == 16:
+                pattern = read(4) * (min(left, CHUNK) // 4)
+                while left:
+                    piece = pattern[:left]
+                    write(piece)
+                    left -= len(piece)
+            else:
+                raise ValueError("Unsupported sparse extent")
+        require(not source.read(1), "Trailing sparse data")
+    else:
+        while data := source.read(CHUNK):
+            decoded_hash.update(data)
+            write(data)
+    require(count == image.raw_size and decoded_hash.hexdigest() == image.decoded_sha256
+            and raw_hash.hexdigest() == image.raw_sha256, "AGNOS decoded or raw checksum mismatch")
+
+
 def expand_image(archive, image, output):
     """Write a bounded raw image and verify both AGNOS hashes."""
     if file_matches(output, image.raw_size, image.raw_sha256):
         return
 
     def expand(target):
-        decoded_hash = hashlib.sha256()
-        raw_hash = hashlib.sha256()
-        count = 0
         with lzma.open(archive) as source:
-            def read(size):
-                data = source.read(size)
-                require(len(data) == size, "Truncated AGNOS image")
-                decoded_hash.update(data)
-                return data
-
-            def write(data):
-                nonlocal count
-                count += len(data)
-                require(count <= image.raw_size, "Image exceeds its declared raw size")
-                raw_hash.update(data)
-                target.write(data)
-
-            if image.sparse:
-                magic, major, minor, header, chunk_header, block, blocks, chunks, _ = struct.unpack("<I4H4I", read(28))
-                require((magic, major, minor, header, chunk_header, block) == (0xED26FF3A, 1, 0, 28, 12, 4096)
-                        and 0 < chunks <= blocks and blocks * block == image.raw_size, "Invalid sparse header")
-                for _ in range(chunks):
-                    kind, _, blocks, total = struct.unpack("<2H2I", read(12))
-                    left = blocks * block
-                    require(0 < left <= image.raw_size - count, "Invalid sparse extent")
-                    if kind == 0xCAC1 and total == 12 + left:
-                        while left:
-                            piece = read(min(left, CHUNK))
-                            write(piece)
-                            left -= len(piece)
-                    elif kind == 0xCAC2 and total == 16:
-                        pattern = read(4) * (min(left, CHUNK) // 4)
-                        while left:
-                            piece = pattern[:left]
-                            write(piece)
-                            left -= len(piece)
-                    else:
-                        raise ValueError("Unsupported sparse extent")
-                require(not source.read(1), "Trailing sparse data")
-            else:
-                while data := source.read(CHUNK):
-                    decoded_hash.update(data)
-                    write(data)
-        require(count == image.raw_size and decoded_hash.hexdigest() == image.decoded_sha256
-                and raw_hash.hexdigest() == image.raw_sha256, "AGNOS decoded or raw checksum mismatch")
+            verify_image_stream(source, image, target.write)
 
     atomic_file(output, expand)
 

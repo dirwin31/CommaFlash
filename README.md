@@ -2,6 +2,8 @@
 
 Browser recovery for AGNOS-compatible comma devices. It uses the pinned [comma USB programmer](https://github.com/commaai/flash) and the current AGNOS version and hardware manifests from the selected StarPilot branch. The @commaai/qdl library is MIT licensed.
 
+To test the live AGNOS downloads on a running comma over SSH, use the [download-only checker](docs/agnos-download-check.md). It verifies all seven images in memory and leaves the device running.
+
 ```sh
 bun install --frozen-lockfile
 bun test
