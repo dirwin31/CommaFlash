@@ -17,6 +17,7 @@ from .install import (
 )
 from .partitions import InactivePartitions, hardware_model
 from .release import MAX_DESCRIPTOR, atomic_file, fetch_release, require, stage_release, verify_descriptor
+from .recovery import wifi_cache
 from .recovery.cancel import InstallCancelled
 from .recovery.network import Network
 from .recovery.provision import PinnedRelease
@@ -151,6 +152,8 @@ class MountedInstaller:
             self.stage_install(files, release, progress, cancellation)
         require(review == self.inspect(worker), "The reviewed install target changed")
         cancellation.commit()
+        if release.recovery and not os.path.lexists(transaction.path):
+            wifi_cache.store(Path("/cache"), files.staged_checkout, self.pinned)
         userdata.release_update_overlay()
         consent = (release.descriptor_sha256, self.model, review.filesystem)
         return transaction.run(consent=consent)

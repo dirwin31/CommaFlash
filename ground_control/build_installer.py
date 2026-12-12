@@ -12,13 +12,13 @@ from pathlib import Path
 from .build_bootstrap import build as build_elf
 from .build_resume import MODULES, bundled_file, verify_resume_public_key, build as build_resume
 from .install import MAX_RESUME_CAPSULE, RESUME_CAPSULE, check_resume_capsule
+from .recovery.wifi_cache import ARCHIVE, CHECKOUT_INSTALLER, MAX_STACK, unpack
 from .recovery.assets import UI_MODULES, build_display
 from .release import CHUNK, MAX_DESCRIPTOR, atomic_file, https, require
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = "ground_control/assets"
 MAX_INSTALLER = 32 * CHUNK
-CHECKOUT_INSTALLER = "openpilot/starpilot/ground-control-installer"
 
 
 def verify_installer(binary, public_key, release_base):
@@ -48,7 +48,7 @@ def installer_recovery_config(binary):
     return key, url
 
 
-def build(output, public_key, release_base):
+def build(output, public_key, release_base, wifi_stack=None):
     require(https(release_base) and "?" not in release_base, "Use an HTTPS release directory")
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -57,12 +57,16 @@ def build(output, public_key, release_base):
         modules.mkdir(parents=True)
         for module in (*MODULES, "mounted.py"):
             shutil.copyfile(ROOT / module, package / module)
-        for module in ("assets.py", "install.py", "network.py", "provision.py", "storage.py", *UI_MODULES):
+        for module in ("assets.py", "install.py", "network.py", "provision.py", "storage.py", "wifi_cache.py", *UI_MODULES):
             shutil.copyfile(ROOT / "recovery" / module, modules / module)
         assets = package / "assets"
         assets.mkdir()
         shutil.copyfile(public_key, assets / "release.pub.pem")
         (assets / "release-url").write_text(release_base.rstrip("/") + "\n")
+        if wifi_stack is not None:
+            require(0 < wifi_stack.stat().st_size <= MAX_STACK, "Invalid Wi-Fi stack size")
+            shutil.copyfile(wifi_stack, assets / ARCHIVE)
+            unpack((assets / ARCHIVE).read_bytes(), work / "check-stack")
         build_resume(assets / "resume.pyz", public_key, screen=True)
         build_display(assets, for_agnos=True)
         payload = work / "installer.pyz"
@@ -84,5 +88,6 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--public-key", required=True, type=Path)
     parser.add_argument("--release-base", required=True)
+    parser.add_argument("--wifi-stack", type=Path, help="stock AGNOS Wi-Fi archive for independent recovery")
     args = parser.parse_args()
-    build(args.output, args.public_key, args.release_base)
+    build(args.output, args.public_key, args.release_base, args.wifi_stack)

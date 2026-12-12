@@ -17,10 +17,13 @@ RUN = r"""
 import os, signal, stat, subprocess, sys, time
 from pathlib import Path
 sys.path.insert(0, "/workspace")
-from ground_control.recovery import modem
+from ground_control.recovery import modem, wifi_cache
 
 stack = Path("/tmp/stack")
-modem.copy_stack(Path("/"), stack)
+if Path("/wifi-stack.tar.gz").exists():
+    wifi_cache.unpack(Path("/wifi-stack.tar.gz").read_bytes(), stack)
+else:
+    modem.copy_stack(Path("/"), stack)
 # Record when the loader hands control to each real daemon. Some exit before a /proc poll sees them.
 (stack / "usr/bin/systemd-cat").write_text(
     '#!/bin/bash\nshift 2\nexport LD_DEBUG=libs LD_DEBUG_OUTPUT=/tmp/wifi-loader\nexec "$@"\n'
@@ -64,10 +67,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("system", type=Path, help="expanded AGNOS system partition image")
     parser.add_argument("--tag", default="ground-control-agnos-rootfs", help="image to import into, or reuse")
+    parser.add_argument("--wifi-stack", type=Path, help="test the packaged stack instead of copying from the system")
     arguments = parser.parse_args()
+    mounts = ["-v", f"{arguments.wifi_stack.resolve(strict=True)}:/wifi-stack.tar.gz:ro"] if arguments.wifi_stack else []
     import_rootfs(arguments.system.resolve(strict=True), arguments.tag)
     result = docker("run", "--rm", "--platform", "linux/arm64", "--network", "none", "-v", f"{ROOT}:/workspace:ro",
-                    arguments.tag, "/usr/local/venv/bin/python3", "-I", "-B", "-c", RUN, *DAEMONS, check=False)
+                    *mounts, arguments.tag, "/usr/local/venv/bin/python3", "-I", "-B", "-c", RUN, *DAEMONS, check=False)
     raise SystemExit(result.returncode)
 
 

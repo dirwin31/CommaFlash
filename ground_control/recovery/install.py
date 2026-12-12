@@ -19,6 +19,7 @@ from ground_control.partitions import InactivePartitions
 from ground_control.release import MAX_DESCRIPTOR, Release, atomic_file, require, stage_release
 from ground_control.transaction import Phase, Transaction
 from ground_control.trial import verify_trial_support
+from ground_control.recovery import wifi_cache
 from ground_control.recovery.assets import FONTS, LIBRARIES, UI_MODULES
 from ground_control.recovery.cancel import Cancellation, InstallCancelled
 from ground_control.recovery.provision import Phase as PreparationPhase, PinnedRelease, RecoveryPreparation
@@ -251,6 +252,7 @@ class RecoveryInstaller:
                         progress("Preparing release")
                         prepare(root, review.release)
                     cancellation.commit()
+                    wifi_cache.store(cache.parent, files.staged_checkout, pinned)
                     storage.retain_in_recovery()
                     consent = (review.release.descriptor_sha256, review.model, worker.filesystem_id())
                     return transaction.run(consent=consent)

@@ -12,6 +12,7 @@ import urllib.request
 from http.client import IncompleteRead
 from pathlib import Path
 
+from .recovery.wifi_cache import bundled_stack
 from .build_installer import CHECKOUT_INSTALLER, verify_installer
 from .release import (
     CHUNK, MAX_ARTIFACT, PARTITIONS, HTTPSRedirect, Image, atomic_file,
@@ -174,6 +175,9 @@ def publish(repo, output, channel, artifact_base, signing_key, public_key, *, ra
         }
         if installer is not None:
             descriptor["installer"] = installer
+            stack = bundled_stack(binary)
+            if recovery and stack is not None:
+                descriptor["wifi_stack_sha256"] = hashlib.sha256(stack).hexdigest()
         image_cache = {}
         boots = {}
         for family, filename in (("main", "agnos.json"), ("c3", "agnos-c3.json")):

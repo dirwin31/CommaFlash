@@ -1,11 +1,13 @@
 """Assemble boot lab inputs with an ephemeral test-only trust key."""
 
 import argparse
+import io
 import json
 import lzma
 import random
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -14,6 +16,7 @@ from ground_control.release import CHUNK, MODELS, PARTITIONS, git, tree_budget
 from ground_control.test_release import sha
 
 from .runtime import assemble
+from .wifi_cache import ASSET
 
 TRIAL_INIT = """#!/bin/busybox sh
 set -eu
@@ -49,7 +52,7 @@ def after_trial_frame():
 marker = Path(os.environ["GROUND_CONTROL_TRIAL_SOCKET"]).with_name("complete")
 assert not marker.exists()
 after_trial_frame()
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 45
 while not marker.exists() and time.monotonic() < deadline:
     time.sleep(0.05)
 status = marker.lstat()
@@ -75,7 +78,7 @@ def image(directory, raw, mirror):
     }
 
 
-def checkout(source, assets):
+def checkout(source, assets, stack):
     source.mkdir()
     git(source, "init", "-q", "--template=")
     launcher = source / "launch_openpilot.sh"
@@ -85,6 +88,10 @@ def checkout(source, assets):
     ui = source / "openpilot/selfdrive/ui/ui.py"
     ui.parent.mkdir(parents=True)
     ui.write_text(TRIAL_UI)
+    installer = source / "openpilot/starpilot/ground-control-installer"
+    installer.parent.mkdir()
+    with zipfile.ZipFile(installer, "w") as archive:
+        archive.writestr(ASSET, stack)
     (source / "fixture-data").write_bytes(random.Random(1).randbytes(2 * CHUNK))
     git(source, "add", ".")
     git(source, "-c", "user.name=Boot Test", "-c", "user.email=boot-test@example.org", "commit", "-qm", "Boot fixture")
@@ -136,12 +143,18 @@ def build(output, abctl=None):
                         "-addext", "subjectAltName=IP:127.0.0.1",
                         "-keyout", https / "server.key", "-out", https / "server.pem"],
                        check=True, capture_output=True)
-        revision, checkout_artifact = checkout(Path(scratch) / "source", assets)
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            script = tarfile.TarInfo("usr/comma/wifi.sh")
+            script.size = len(b"fixture")
+            archive.addfile(script, io.BytesIO(b"fixture"))
+        stack = buffer.getvalue()
+        revision, checkout_artifact = checkout(Path(scratch) / "source", assets, stack)
         large_image = random.Random(0).randbytes(2 * CHUNK)
         descriptor = {
             "schema": 1, "minimum_installer": 2, "channel": "stable",
             "revision": revision, "agnos_version": "1.2", "recovery": True,
-            "checkout": checkout_artifact,
+            "checkout": checkout_artifact, "wifi_stack_sha256": sha(stack),
             "images": {
                 family: {name: image(assets, (large_image if name == "xbl_config" else b"")
                                      + f"{family}/{name}".encode(), mirror=name == "xbl")

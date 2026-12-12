@@ -2,11 +2,13 @@
 
 import argparse
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
 
 from ground_control.partitions import hardware_model, running_slot
 from ground_control.release import fetch_release, require
-from ground_control.recovery import modem
+from ground_control.recovery import modem, wifi_cache
 from ground_control.recovery.clock import set_clock
 from ground_control.recovery.install import RecoveryInstaller, cached_release, profile_for
 from ground_control.recovery.provision import PinnedRelease
@@ -52,11 +54,26 @@ class Recovery:
         self.installer = RecoveryInstaller(model)
         self.offline = False
 
+    def cached_stack(self):
+        try:
+            with recoverable_cache(readonly=True) as cache:
+                stack = wifi_cache.load(cache.parent, BOOT_ROOT / "release.pub.pem", self.model)
+            with tempfile.TemporaryDirectory(dir=modem.STACK.parent) as work:
+                candidate = Path(work) / "stack"
+                wifi_cache.unpack(stack, candidate)
+                candidate.rename(modem.STACK)
+            return True
+        except (OSError, ValueError, KeyError, TypeError, EOFError, tarfile.TarError, subprocess.SubprocessError) as error:
+            print(f"Using installed Wi-Fi software. Cache unavailable ({error})", flush=True)
+            return False
+
     def start(self):
         parts = partitions()
         setup_firmware(parts)
         running = running_slot()
-        modem.start(parts, (running, "b" if running == "a" else "a"))
+        if not self.cached_stack():
+            modem.collect(parts, (running, "b" if running == "a" else "a"))
+        modem.start(parts)
         self.wifi.start()
 
     def connect(self, network, password):

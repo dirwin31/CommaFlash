@@ -10,11 +10,13 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from .publish import image_descriptor, publish
+from .recovery import wifi_cache
 from .recovery.provision import PinnedRelease
 from .release import (
     PARTITIONS, Image, expand_image, git, materialize_checkout, stage_release, tree_budget, verify_descriptor,
@@ -204,11 +206,27 @@ class ReleaseTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "does not contain"):
                 PinnedRelease.verify(signed, sig, public, "stable", "comma tici")
-            descriptor.update(recovery=True, minimum_installer=2)
+            stack = b"stock Wi-Fi fixture"
+            descriptor.update(recovery=True, minimum_installer=2, wifi_stack_sha256=sha(stack))
             manifest.write_text(json.dumps(descriptor))
             subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
                             "-in", manifest, "-out", signature], check=True)
             pinned = PinnedRelease.verify(manifest.read_bytes(), signature.read_bytes(), public, "stable", "comma tici")
+            installer = checkout / "openpilot/starpilot/ground-control-installer"
+            installer.parent.mkdir(parents=True)
+            with zipfile.ZipFile(installer, "w") as archive:
+                archive.writestr(wifi_cache.ASSET, stack)
+            with patch.object(wifi_cache, "trusted_file", side_effect=lambda path, _: path.read_bytes()):
+                wifi_cache.store(directory, checkout, pinned)
+                self.assertEqual(wifi_cache.load(directory, public, "comma tici"), stack)
+                path = directory / wifi_cache.CACHE_FILE
+                data = path.read_bytes()
+                for offset in (5, -1):
+                    corrupt = bytearray(data)
+                    corrupt[offset] ^= 1
+                    path.write_bytes(corrupt)
+                    with self.assertRaisesRegex(ValueError, "signature verification failed|digest mismatch"):
+                        wifi_cache.load(directory, public, "comma tici")
             pin_path = directory / "pinned"
             pinned.save(pin_path)
             self.assertEqual(PinnedRelease.read(pin_path, public, "stable", "comma tici"), pinned)

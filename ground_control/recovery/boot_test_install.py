@@ -233,6 +233,13 @@ def verify_ready_for_trial(controller, pinned, before, profile, outcome, *, pres
               or trusted_file(cache / "channel", 16) != channel):
             raise RuntimeError("Recovery did not preserve the selected channel and verified slot")
         atomic_file(cache / "fixture-protected", lambda destination: destination.write(json.dumps(before).encode()))
+    # Simulate the next boot. Recovery mounts cache read-only after AGNOS has released it.
+    if mounted:
+        subprocess.run(["/bin/busybox", "umount", "/cache"], check=True, timeout=15)
+    if not recovery_service.Recovery(pinned.release.model).cached_stack():
+        raise RuntimeError("Could not restore signed Wi-Fi stack independently of system slots")
+    if (recovery_service.modem.STACK / "usr/comma/wifi.sh").read_bytes() != b"fixture":
+        raise RuntimeError("Wrong cached Wi-Fi stack")
     print("GROUND-CONTROL-BOOT install ready-for-trial", flush=True)
 
 

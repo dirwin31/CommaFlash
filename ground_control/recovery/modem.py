@@ -1,7 +1,7 @@
 """Start AGNOS's Wi-Fi stack from the recovery ramdisk.
 
 comma's WLAN firmware runs on the modem subsystem, which only comes up with AGNOS's daemons. They do not fit in
-the boot partition, so copy them from an installed system slot into memory and run AGNOS's own wifi.sh there.
+the boot partition, so restore them from verified cache or an installed system slot and run AGNOS's own wifi.sh there.
 Copying leaves no system partition mounted while an install rewrites one.
 """
 
@@ -133,9 +133,8 @@ def prepare_kernel(partitions):
         firmware.symlink_to(STACK / "usr/lib/firmware")
 
 
-def start(partitions, slots, *, patience=60):
+def start(partitions, *, patience=60):
     """Boot the modem and wait for the Wi-Fi interface. The daemons stay up until the device restarts."""
-    collect(partitions, slots)
     prepare_kernel(partitions)
     for name in SHARED:
         mount("-o", "bind", f"/{name}", STACK / name)

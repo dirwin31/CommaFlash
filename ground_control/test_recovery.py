@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from ground_control.recovery import install as recovery_install
-from ground_control.recovery import storage as recovery_storage
+from ground_control.recovery import service, storage as recovery_storage
 from ground_control.recovery.ui import Screen, Slide
 from ground_control.recovery.install import Cancellation, InstallCancelled
 from ground_control.recovery.network import parse_scan, psk_for
@@ -53,6 +53,39 @@ class FixtureStorage:
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_signed_stack_can_start_networking_without_either_system(self):
+        recovery = service.Recovery("comma mici")
+        with (
+            patch.object(service, "partitions", return_value={}),
+            patch.object(service, "setup_firmware"),
+            patch.object(service, "running_slot", return_value="a"),
+            patch.object(service.modem, "collect") as collect,
+            patch.object(service.modem, "start") as start,
+            patch.object(recovery.wifi, "start") as wifi,
+            patch.object(recovery, "cached_stack", side_effect=[True, False]),
+        ):
+            recovery.start()
+            collect.assert_not_called()
+            start.assert_called_once_with({})
+            wifi.assert_called_once_with()
+            recovery.start()
+            collect.assert_called_once_with({}, ("a", "b"))
+
+    def test_invalid_cache_does_not_replace_an_existing_runtime(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            stack = root / "existing"
+            stack.mkdir()
+            (stack / "keep").touch()
+            with (
+                patch.object(service.modem, "STACK", stack),
+                patch.object(service, "recoverable_cache", return_value=nullcontext(root / "ground-control")),
+                patch.object(service.wifi_cache, "load", return_value=b"bad archive"),
+            ):
+                self.assertFalse(service.Recovery("comma mici").cached_stack())
+            self.assertTrue((stack / "keep").exists())
+            self.assertEqual(list(root.iterdir()), [stack])
+
     def test_a_new_writer_prevents_writable_userdata_mount(self):
         fs_id = "a8856110-928f-4a6c-acdd-b67f4ad155f2"
         partition = SimpleNamespace(path=Path("/dev/userdata"), start=512, size=8192)
