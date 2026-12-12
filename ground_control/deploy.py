@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import lzma
 import os
@@ -15,9 +16,11 @@ import zlib
 from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .bench import qualification_layout, qualification_preservation, qualification_readback
 from .build_installer import CHECKOUT_INSTALLER, MAX_INSTALLER, installer_recovery_config, verify_installer
+from .recovery.wifi_cache import bundled_stack
 from .recovery.boot_image import BOOT_PARTITION_BYTES, verify_boot_signature, verify_recovery_tools
 from .release import (
     MODELS, MAX_DESCRIPTOR, Artifact, HTTPSRedirect, Image, Release, digest, expand_image, file_matches, https,
@@ -31,6 +34,7 @@ INSTALL_CHECKS = {
 }
 COMMON_CHECKS = INSTALL_CHECKS | {"power_loss_resume", "usb_fallback"}
 RECOVERY_CHECKS = {
+    "cached_wifi_without_system_slots",
     "bootloader_and_memory", "startup_gesture", "display_and_touch", "broken_system", "missing_userdata",
     "corrupt_userdata", "userdata_reformat", "recovery_network", "download_resume", "recovery_update_resume",
     "cold_boot_and_normal_handoff", "usb_fallback",
@@ -74,6 +78,20 @@ def read_json(path, limit=4096):
     return json.loads(value)
 
 
+def require_publishable_endpoint(base):
+    url = urlsplit(base)
+    host = (url.hostname or "").lower().rstrip(".")
+    reserved = ("example.org", "example.com", "example.net", "localhost", "example", "invalid", "test", "local")
+    require(https(base) and url.path.rstrip("/") == "/ground-control" and not url.query and url.port != 0
+            and not any(host == name or host.endswith("." + name) for name in reserved),
+            "Use a real HTTPS release endpoint for upload. Keep fixture hosts in the isolated bench export.")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    require(address.is_global, "Use a public release address for upload")
+
+
 def collect(directory, public_key, channel, base):
     require(https(base) and base.rstrip("/").endswith("/ground-control") and "?" not in base,
             "Use the HTTPS ground-control endpoint")
@@ -112,7 +130,12 @@ def collect(directory, public_key, channel, base):
         installer = Artifact.parse(record["installer"])
         require(installer.size <= MAX_INSTALLER, "Factory installer exceeds the size limit")
         include("installer", "installer", installer)
-        verify_installer((directory / "installer").read_bytes(), public_key, base)
+        binary = (directory / "installer").read_bytes()
+        verify_installer(binary, public_key, base)
+        if release.recovery:
+            stack = bundled_stack(binary)
+            expected = hashlib.sha256(stack).hexdigest() if stack else None
+            require(record.get("wifi_stack_sha256") == expected, "Recovery Wi-Fi archive differs from signed release")
         pointer["installer_sha256"] = installer.sha256
     require(read_json(directory / "channel.json") == pointer, "Channel pointer differs from signed metadata")
     return Publication(release.revision, release.descriptor_sha256, releases, pointer, release.recovery, upstream,
@@ -370,6 +393,8 @@ def main():
                                           args.qualification_preservation)
         )
         require(not report_requested or not args.upload, "Hardware report generation cannot upload a release")
+        if args.upload:
+            require_publishable_endpoint(args.base)
         if args.qualification is not None:
             qualify(bundle, read_json(args.qualification, MAX_DESCRIPTOR))
         if args.verify_recovery_tools or (args.activate and bundle.recovery):
@@ -379,6 +404,9 @@ def main():
         if args.verify_checkout or args.activate:
             verify_checkout_installer(bundle)
         if args.activate:
+            if bundle.recovery:
+                require(bundled_stack(signed_factory_installer(bundle).path.read_bytes()) is not None,
+                        "Activation requires a signed recovery Wi-Fi stack")
             verify_current_revision(args.channel, bundle.revision)
         if args.upload:
             require(args.repo is not None, "Choose a GitHub release repository")

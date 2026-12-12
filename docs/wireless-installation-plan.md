@@ -103,7 +103,7 @@ The mounted installer keeps StarPilot's update overlay mounted during review and
 
 When a separate recording drive covers `/data/media`, file-level cleanup clears both the drive and the original userdata directory beneath it. The worker verifies a private nonrecursive bind of userdata before clearing the hidden files and keeps the mountpoint directory available for the next boot. [Linux bind mount semantics](https://man7.org/linux/man-pages/man8/mount.8.html#Bind_mount_operation)
 
-The mounted installer checks the cache partition before accepting a recovery-capable release. Early recovery checks for pending work before normal AGNOS startup. A missing or unreadable cache, or an invalid pending-marker file, keeps the unit in recovery. On trial boot, the retained Wi-Fi check compares decoded SSID bytes, connection identity and credentials across NetworkManager keyfile rewrites.
+The mounted installer checks the cache partition before accepting a recovery-capable release. Early recovery checks for pending work before normal AGNOS startup. A missing or unreadable cache, or an invalid pending-marker file, keeps the unit in recovery. Early init and the Python workers accept only the complete newline-terminated records `prepare`, `trial-a`, `trial-b`, `trial-a\nintent` and `trial-b\nintent`. Only a trial for the running slot can pass the marker check for normal startup. Extra bytes, blank lines and truncated records block handoff. On trial boot, the retained Wi-Fi check compares decoded SSID bytes, connection identity and credentials across NetworkManager keyfile rewrites.
 
 After durable boot success, remove staged images and temporary Wi-Fi credentials while the resume program and its signed inputs still support a restart. Switch to the normal launcher, then reclaim the remaining metadata and remove the completed journal last. If cleanup stops after the launcher switch, the next installer can choose a new release and reclaim the completed staging under its lock.
 
@@ -124,7 +124,7 @@ The [trial boot supervisor](../ground_control/trial.py) checks the installed AGN
 
 ## Second release — preinstalled recovery
 
-The [early init](../ground_control/recovery/init) matches the kernel slot and normal root to the partition labels. It opens recovery on a failed system or userdata mount, a pending cache marker, five startup taps from the kernel touch counter, or an explicit boot argument. When storage is ready and the touch counter is readable, early init allows four seconds for the gesture before mounting the normal system. A fifth tap leaves that filesystem unmounted, including when its ext4 journal needs replay. Ordinary AGNOS boot can replay the system journal during its normal root mount. The comma four exposed the FocalTech counter in a read-only probe. Verify on each model that the counter is available during early boot and that the gesture works from the startup display. [AGNOS FocalTech driver](https://github.com/commaai/agnos-kernel-sdm845/blob/master/drivers/input/touchscreen/focaltech_touch/focaltech_core.c#L478-L483)
+The [early init](../ground_control/recovery/init) matches the kernel slot and normal root to the partition labels. It opens recovery on a failed system mount, an interrupted installation, five startup taps from the kernel touch counter, or an explicit boot argument. When storage is ready and the touch counter is readable, early init allows four seconds for the gesture before mounting the normal system. A fifth tap leaves that filesystem unmounted, including when its ext4 journal needs replay. Ordinary AGNOS boot can replay the system journal during its normal root mount. The comma four exposed the FocalTech counter in a read-only probe. Verify on each model that the counter is available during early boot and that the gesture works from the startup display. [AGNOS FocalTech driver](https://github.com/commaai/agnos-kernel-sdm845/blob/master/drivers/input/touchscreen/focaltech_touch/focaltech_core.c#L478-L483)
 
 The ARM64 [recovery runtime](../ground_control/recovery/runtime.py) includes OpenSSL, Git, a KMS/evdev screen, WPA2 Personal and open Wi-Fi, IPv4 DHCP, ext4 tools, and the bundled release key. On the comma four, read-only probes reported the 240×536 DSI panel, `fts_ts` touchscreen, `modem_a` and `dsp_a` firmware volumes and an RTC set to 1970. Recovery starts Wi-Fi using read-only firmware mounts. It establishes a date within the build's time window before TLS and independently verifies signatures with the pinned release key. Release downloads require IPv4 DHCP, usable time, and internet access. [Linux DRM KMS](https://www.kernel.org/doc/html/latest/gpu/drm-kms.html) · [WPA supplicant control interface](https://www.w1.fi/wpa_supplicant/devel/ctrl_iface_page.html) · [Cloudflare time service](https://developers.cloudflare.com/time-services/ntp/usage/) · [NIST time servers](https://tf.nist.gov/tf-cgi/servers.cgi)
 
@@ -138,9 +138,10 @@ To build a local candidate, use the ARM64 Ubuntu builder with the public release
 docker build --platform linux/arm64 -t ground-control-builder -f ground_control/recovery/Dockerfile .
 mkdir -p .work/recovery-build
 docker run --rm --platform linux/arm64 -v "$PWD:/workspace:ro" \
+  -e GROUND_CONTROL_BASE="${GROUND_CONTROL_BASE:?Set the HTTPS release endpoint}" \
   -v "$PWD/.work/recovery-build:/out" ground-control-builder sh -ec '
     python3 -m ground_control.recovery.runtime /out/bundle \
-      --public-key .work/signing/local.pub.pem --release-base https://example.org/releases \
+      --public-key .work/signing/local.pub.pem --release-base "$GROUND_CONTROL_BASE" \
       --build-epoch "$(date +%s)"
     python3 -m ground_control.recovery.build /usr/bin/busybox /out/bundle/payload /out/ramdisk.cpio.gz \
       --runtime /out/bundle/root --max-bytes 21407744
@@ -159,7 +160,30 @@ comma's bootloader appends `skip_initramfs` to the kernel command line on every 
 
 Early init therefore runs on every boot of an installed release. It hands off to AGNOS unless recovery was asked for with five taps, an install is unfinished, or the system root cannot start. Unreadable userdata is left to AGNOS's own reset screen unless an unfinished install caused it. Where the touchscreen driver exposes a tap counter, init waits half a second for a first touch before mounting the system, and up to four seconds only once the screen has been touched. So the owner taps repeatedly from power-on. Every normal boot also unpacks the recovery ramdisk, which has not been timed on hardware.
 
-comma's WLAN firmware runs on the modem, which needs AGNOS's daemons. They do not fit in the boot partition, so [recovery](../ground_control/recovery/modem.py) copies them, their libraries, the firmware and the modem's file tree from an installed system partition into memory, then runs AGNOS's `wifi.sh` there. No system partition stays mounted while an install writes one, and the modem's writable files stay in memory. Recovery Wi-Fi depends on at least one system slot being readable. The [Wi-Fi check](../ground_control/integration/check_agnos_wifi.py) shows that the copied files run every daemon; only a device can show that `wlan0` appears.
+### Build the recovery Wi-Fi archive
+
+The modem needs AGNOS programs, libraries and firmware that exceed the remaining boot partition space. Build the archive in a trusted stock container from the release's verified system image. Use the same release key and HTTPS endpoint for the installer and ramdisk. Set `GROUND_CONTROL_BASE` to the actual HTTPS URL ending in `/ground-control`. Upload rejects placeholder hosts. Local test exports still support isolated fixture domains.
+
+```sh
+mkdir -p .work/recovery-build
+docker run --rm --network none --platform linux/arm64 -w /workspace \
+  -v "$PWD/ground_control:/workspace/ground_control:ro" -v "$PWD/.work/recovery-build:/out" \
+  ground-control-agnos-stock:20.8.3 /usr/local/venv/bin/python3 -B \
+  -m ground_control.integration.build_wifi_stack /out/wifi-stack.tar.gz
+docker run --rm --network none --platform linux/arm64 \
+  -v "$PWD/ground_control:/workspace/ground_control:ro" -v "$PWD/.work/recovery-build:/out" \
+  -v "$PWD/.work/signing/local.pub.pem:/release.pub.pem:ro" ground-control-builder \
+  python3 -B -m ground_control.build_installer /out/installer --public-key /release.pub.pem \
+  --release-base "${GROUND_CONTROL_BASE:?Set the HTTPS release endpoint}" --wifi-stack /out/wifi-stack.tar.gz
+```
+
+Use a fresh output path for each Wi-Fi archive. The release producer signs its SHA-256 inside the descriptor. Both install paths take the archive from the staged Settings installer, check its hash, and atomically replace `/cache/ground-control-wifi` before starting the slot transaction. Budget space for the current and replacement files during updates. The stock 20.8.3 archive measured about 4.6 MiB.
+
+[Recovery](../ground_control/recovery/service.py) verifies the cached descriptor signature and archive digest before unpacking to RAM. If the cache file is missing or invalid, recovery tries the running system and then the other slot. Older releases do not seed the archive. The cache filesystem, recovery boot image, modem and DSP firmware, and modem partitions must still work. No system partition stays mounted during the writes.
+
+Run the [Wi-Fi smoke test](../ground_control/integration/check_agnos_wifi.py) with `--wifi-stack .work/recovery-build/wifi-stack.tar.gz` to check the packaged programs. For `cached_wifi_without_system_slots`, verify on each bench model that recovery starts networking, associates, obtains DHCP and fetches a signed release with both system slots unavailable. A container launching the daemons cannot establish those results.
+
+### Publish a recovery build
 
 Pass the ramdisk, boot signing key and qualified load address to `ground_control.publish` with `--ramdisk`, `--boot-signing-key` and `--ramdisk-address`. The producer derives the boot image for each family from its pinned stock kernel and signs the recovery capability into the descriptor. The deployment command publishes each `boot-recovery-<raw-sha256>.xz` at its signed transport-digest URL before updating the channel pointer. The recovery client requires this capability before taking an installation target so the new slot retains recovery. For a recovery build, the producer requires the trial launcher and UI handoff, the updater, boot-logo, and Panda startup interlocks, and an executable installer in the pinned checkout. Apply the common [trial patch](../ground_control/integration/starpilot-trial.patch) and the channel's Settings patch to the same StarPilot revision. Commit the ARM64 installer at `openpilot/starpilot/ground-control-installer` with those integrations before running the producer. Current official revisions still need the companion integrations merged before they can be offered as installable wireless targets. [StarPilot boot-logo installer](https://github.com/StarPilotHQ/StarPilot/blob/8809f9fdffc48efffd4d386127d96e86489adcb0/scripts/install_boot_logo.sh)
 
@@ -292,7 +316,7 @@ python3 -m ground_control.deploy <output-directory> --channel stable \
 | --- | --- |
 | `installs.<entry point>.<target slot>` | Record slots `a` and `b` under both `factory` and `settings`. Each combination needs `writers_stopped`, `inactive_slot_readback`, `userdata_and_recordings`, `wifi_reconnected`, and `trial_boot`. |
 | `power_cuts` | Record recovery from interruptions in `partition_write`, `userdata_cleanup`, `checkout_promotion`, `activation`, `first_boot`, and `after_format`. For activation, cover the cache marker, GPT writes and verified UFS selection boundaries. For `after_format`, confirm the next boot uses the recorded UUID and avoids a second format. |
-| `checks` | Record `bootloader_and_memory`, `startup_gesture`, `display_and_touch`, `broken_system`, `missing_userdata`, `corrupt_userdata`, `userdata_reformat`, `recovery_network`, `download_resume`, `recovery_update_resume`, `cold_boot_and_normal_handoff`, and `usb_fallback`. |
+| `checks` | Record `cached_wifi_without_system_slots`, `bootloader_and_memory`, `startup_gesture`, `display_and_touch`, `broken_system`, `missing_userdata`, `corrupt_userdata`, `userdata_reformat`, `recovery_network`, `download_resume`, `recovery_update_resume`, `cold_boot_and_normal_handoff`, and `usb_fallback`. |
 
 For `trial_boot`, observe that the Panda daemon stays stopped through trial confirmation. After the completion marker appears, verify normal Panda startup in the same session and confirm the release can use the board normally. On a controlled bench, include a case that would normally trigger Panda firmware maintenance and verify that it starts only after confirmation.
 

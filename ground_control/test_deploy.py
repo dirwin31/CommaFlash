@@ -425,6 +425,12 @@ class DeploymentTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, errors[case]):
                         deploy.verify_recovery_prerequisites(bundle)
 
+    def test_upload_rejects_fixture_endpoints(self):
+        for host in ("flash.example.org", "EXAMPLE.COM.", "localhost", "127.0.0.1", "[::1]", "192.168.0.3", "lab.test"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                deploy.require_publishable_endpoint(f"https://{host}/ground-control")
+        deploy.require_publishable_endpoint("https://releases.company.com/ground-control")
+
     def test_serving_dry_run_and_activation_wait_for_recovery_tools_and_upstream_bytes(self):
         publication = deploy.Publication("a" * 40, "b" * 64, {}, {}, True, {})
         args = ["deploy", "candidate", "--channel", "stable", "--base", BASE, "--public-key", "public.pem"]
@@ -463,6 +469,7 @@ class DeploymentTests(unittest.TestCase):
                 deploy.main()
             self.assertEqual(stopped.exception.code, 1)
             github.assert_not_called()
+            args[args.index(BASE)] = "https://releases.company.com/ground-control"
             activation = [*args, "--upload", "--activate", "--qualification", "report.json",
                           "--repo", "StarPilotHQ/flash"]
             prerequisites.side_effect = ValueError("Missing recovery tool")
@@ -478,9 +485,13 @@ class DeploymentTests(unittest.TestCase):
             github.assert_not_called()
             checkout.side_effect = None
             upstream.side_effect = ValueError("No AGNOS mirror served the signed bytes")
-            with patch.object(sys, "argv", activation), self.assertRaises(SystemExit) as stopped:
+            with (
+                patch.object(sys, "argv", activation), self.assertRaises(SystemExit) as stopped,
+                patch.object(deploy, "signed_factory_installer"), patch.object(deploy, "bundled_stack", return_value=b"stack"),
+            ):
                 deploy.main()
             self.assertEqual(stopped.exception.code, 1)
+            upstream.assert_called_with(publication)
             github.return_value.activate.assert_not_called()
 
     def test_immutable_release_verifies_existing_asset_and_pointer_uses_compare_and_swap(self):
