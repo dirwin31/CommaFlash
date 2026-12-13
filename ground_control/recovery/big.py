@@ -107,9 +107,9 @@ class BigView(View):
     def draw_password(self):
         screen = self.screen
         left, top, width = MARGIN, MARGIN, self.width - 2 * MARGIN
-        self.title("Enter password", top, width - 420)
-        self.label(f'for "{screen.network.name}"', left + 20, top + 105, width - 420, 70, 55, color=GREY, alpha=255)
-        self.button(left + width - 386, top, 386, 125, "Cancel", lambda: screen.show_networks(screen.networks))
+        self.title(screen.prompt if screen.field else "Enter password", top, width - 420)
+        self.label("Recovery options" if screen.field else f'for "{screen.network.name}"', left + 20, top + 105, width - 420, 70, 55, color=GREY, alpha=255)
+        self.button(left + width - 386, top, 386, 125, "Cancel", screen.cancel_field)
 
         entry = top + 180
         shown = screen.password if screen.reveal else "•" * len(screen.password)
@@ -162,6 +162,55 @@ class BigView(View):
             self.icon("big_backspace", x, y, width, height)
         self.hit(x, y, width, height, action, repeat=key == "backspace")
 
+    def draw_options(self):
+        screen = self.screen
+        source = screen.stage == "source"
+        self.title("Software source" if source else "Recovery options")
+        width = (self.width - 3 * MARGIN) / 2
+        for i, (title, value, action) in enumerate(screen.option_items()):
+            style = "danger" if title == "Delete old data" and value == "On" else (
+                "primary" if value == "On" or title == "Review" else "normal")
+            self.button(MARGIN + (i % 2) * (width + MARGIN), 185 + 166 * (i // 2), width, 148,
+                        title + "   " + self.elide(value, 43, "medium", 430), action, style, 43, bool(action))
+        if not source:
+            self.bottom(("Exit", screen.stop) if screen.can_exit else ("Change Wi-Fi", screen.scan))
+
+    draw_source = draw_options
+
+    def draw_summary(self):
+        screen = self.screen
+        self.title("Review recovery")
+        pages = [[]]
+        top = self.height - MARGIN - BUTTON_HEIGHT
+        space = top - 190
+        used = 0
+        for title, value in screen.summary():
+            lines = self.wrap(value, 36, "medium", self.width - 600)
+            height = 56 * len(lines)
+            if used + height > space:
+                pages.append([])
+                used = 0
+            pages[-1].append((title, value, height))
+            used += height
+        page = screen.summary_page
+        y = 175
+        for title, value, height in pages[page]:
+            color = RED_TEXT if title in ("Delete old data", "Trust required", "Grant SSH access") else TEXT
+            self.label(title, 70, y, 440, 55, 38, "bold", color, 255)
+            self.label(value, 530, y, self.width - 600, height, 36, "medium", TEXT, 255, line_height=1.15)
+            y += height
+
+        def change(delta):
+            screen.summary_page += delta
+            screen.show("summary")
+
+        back = ("Back", (lambda: change(-1)) if page else screen.edit_options)
+        if page + 1 < len(pages):
+            self.bottom(back, ("Next", lambda: change(1)))
+            return
+        self.button(MARGIN, top, 460, BUTTON_HEIGHT, *back)
+        self.slider(560, top, self.width - MARGIN - 560, BUTTON_HEIGHT, "Slide to " + screen.direct_verb().lower())
+
     def draw_channel(self):
         screen = self.screen
         self.title("Choose Software to Use")
@@ -176,8 +225,7 @@ class BigView(View):
                        align="right", valign="middle")
             if selected:
                 self.icon("big_check", self.width - MARGIN - 195, y, 100, 230)
-        back = ("Exit", screen.stop) if screen.can_exit else ("Change Wi-Fi", screen.scan)
-        self.bottom(back, ("Continue", lambda: screen.channel(screen.choice)))
+        self.bottom(("Back", screen.edit_options), ("Continue", lambda: screen.channel(screen.choice)))
 
     def select(self, name):
         self.screen.choice = name
@@ -213,7 +261,7 @@ class BigView(View):
             self.label("Keeps Wi-Fi: " + screen.network.name, left, 720, width, 80, 55, color=GREY, alpha=255)
 
         top = self.height - MARGIN - BUTTON_HEIGHT
-        back = ("Back", lambda: screen.joined(None)) if not screen.offline else None
+        back = ("Back", lambda: screen.show("channel")) if not screen.offline else None
         if plan is None:
             check = ("Check again", screen.begin if screen.offline else lambda: screen.channel(release.channel))
             self.bottom(back, check)
@@ -271,6 +319,10 @@ class BigView(View):
         self.bottom(leave, self.error_retry())
 
     def draw_reboot(self):
+        if self.screen.direct_plan:
+            self.title("Recovery complete")
+            self.bottom(None, ("Reboot", self.screen.recovery.reboot))
+            return
         self.label("Installation staged", 165, 260, self.width - 330, 115, 90, "bold", TEXT, 255)
         self.label("StarPilot checks its first boot after restart. Keep the comma plugged in.", 165, 400,
                    self.width - 500, 300, 80, color=TEXT, alpha=255)

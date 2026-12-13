@@ -8,7 +8,9 @@ import signal
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
+from ground_control.recovery.options import Options, derive_key, valid_field
 from ground_control.recovery.big import BigView
 from ground_control.recovery.cancel import Cancellation, InstallCancelled
 from ground_control.recovery.mici import MiciView
@@ -76,6 +78,10 @@ class Screen:
         self.reveal = False
         self.candidate = None
         self.choice = "stable"
+        self.direct_plan = None
+        self.summary_page = 0
+        self.options = Options()
+        self.field = self.pending = ""
         self.task = None
         self.result = None
         self.retry = None
@@ -144,7 +150,7 @@ class Screen:
         try:
             result = task.result()
         except InstallCancelled:
-            self.show("review")
+            self.show("summary" if self.direct_plan else "review")
         except Exception as error:
             traceback.print_exc()
             self.error = self.after_error
@@ -202,16 +208,139 @@ class Screen:
 
     @property
     def password_ready(self):
-        return len(self.password) >= 8
+        return valid_field(self.field, self.password) if self.field else len(self.password) >= 8
 
     def connect(self):
+        if self.field:
+            return self.save_field()
         network, password = self.network, self.password
         self.password = ""
         self.submit("Joining Wi-Fi", lambda: self.recovery.connect(network, password),
                     self.joined, "Could not join Wi-Fi. Check the password and try again.")
 
     def joined(self, _):
+        self.options = Options()
+        self.edit_options()
+
+    def edit_options(self):
+        self.direct_plan = None
+        self.field = self.password = self.pending = ""
+        self.show("options")
+
+    def edit_field(self, name):
+        self.field = name
+        self.password = ""
+        self.reveal = name != "key"
+        self.keys, self.caps_lock = "lower", False
+        self.show("password")
+
+    @property
+    def prompt(self):
+        return {"owner": "GitHub owner of openpilot", "branch": "Branch name", "ssh": "GitHub SSH username",
+                "ssid": "Wi-Fi name to save", "key": "WPA2 password (8–63 or hex)"}.get(self.field, "Wi-Fi password")
+
+    def save_field(self):
+        name, value = self.field, self.password
+        if not valid_field(name, value):
+            return
+        if name in ("owner", "ssid"):
+            self.pending = value
+            self.edit_field("branch" if name == "owner" else "key")
+            return
+        if name == "branch":
+            self.options = replace(self.options, owner=self.pending, branch=value)
+        elif name == "key":
+            self.options = replace(self.options, ssid=self.pending, psk=derive_key(self.pending, value))
+        else:
+            self.options = replace(self.options, ssh=value)
+        self.edit_options()
+
+    def cancel_field(self):
+        self.password = ""
+        if self.field:
+            self.edit_options()
+        else:
+            self.show_networks(self.networks)
+
+    def change(self, **kwargs):
+        self.options = replace(self.options, **kwargs)
+        self.edit_options()
+
+    def option_items(self):
+        o = self.options
+        if self.stage == "source":
+            return [
+                ("Stable", "StarPilot", lambda: self.change(owner="", branch="stable")),
+                ("Testing", "StarPilot", lambda: self.change(owner="", branch="testing")),
+                ("Other", "GitHub fork", lambda: self.edit_field("owner")),
+                ("Back", "Recovery options", self.edit_options),
+            ]
+
+        def toggle(active):
+            return ("On" if active else "Off") if o.erase else "Requires delete"
+
+        erase = dict(erase=False, install=False, ssh="", ssid="", psk="") if o.erase else dict(erase=True)
+        ssh = (lambda: self.change(ssh="")) if o.ssh else lambda: self.edit_field("ssh")
+        wifi = (lambda: self.change(ssid="", psk="")) if o.ssid else lambda: self.edit_field("ssid")
+        return [
+            ("Flash AGNOS", "On" if o.flash else "Off", lambda: self.change(flash=not o.flash)),
+            ("Source", o.branch if not o.owner else o.owner + "/" + o.branch, lambda: self.show("source")),
+            ("Delete old data", "On" if o.erase else "Off", lambda: self.change(**erase)),
+            ("Install fork" if o.owner else "Install StarPilot", toggle(o.install),
+             (lambda: self.change(install=not o.install)) if o.erase else None),
+            ("Pre-load SSH key", o.ssh or toggle(False), ssh if o.erase else None),
+            ("Save Wi-Fi", o.ssid or toggle(False), wifi if o.erase else None),
+            ("Signed install", "Stable or testing", self.signed),
+            ("Review", "GitHub recovery" if o.flash or o.erase else "Select flash or delete",
+             self.check_options if o.flash or o.erase else None),
+        ]
+
+    def signed(self):
+        self.options = Options()
         self.show("channel")
+
+    def check_options(self):
+        options = self.options
+        options.validate()
+        self.submit("Checking recovery options", lambda: self.recovery.review_options(options),
+                    self.show_summary, "Could not verify recovery options.", retry=self.edit_options)
+
+    def show_summary(self, plan):
+        self.direct_plan = plan
+        self.summary_page = 0
+        self.show("summary")
+
+    def summary(self):
+        plan = self.direct_plan
+        o, source = plan.options, plan.source
+        rows = []
+        if source.revision:
+            rows.extend([("GitHub source", source.repo), ("Branch", o.branch), ("Commit", source.revision)])
+            rows.append(("Trust required", "Unsigned software can control this device and access its data."))
+        if o.flash:
+            rows.append(("Flash AGNOS", f"{source.version} on {plan.model}, slot {plan.target.upper()}. May replace recovery."))
+        else:
+            rows.append(("Keep AGNOS", "No firmware writes. Check software compatibility."))
+        if o.erase:
+            rows.append(("Delete old data", "Erase software, settings, cache and internal recordings." +
+                         (" Keep separate recording drive." if plan.media else "")))
+            rows.append(("Install software", "Yes" if o.install else "No"))
+            if o.ssh:
+                count = len(source.keys)
+                label = "public key" if count == 1 else "public keys"
+                rows.append(("Grant SSH access", f"{o.ssh} ({count} {label})"))
+            if o.ssid:
+                rows.append(("Save Wi-Fi", o.ssid))
+        else:
+            rows.append(("Keep old data", "Keep software, settings and recordings."))
+        rows.append(("Keep power on", "No automatic resume or first-boot check."))
+        return rows
+
+    def direct_verb(self):
+        o = self.direct_plan.options
+        if not o.erase:
+            return "Flash and keep data"
+        return "Flash and erase" if o.flash else "Erase old data"
 
     def channel(self, name):
         self.choice = name
@@ -227,8 +356,14 @@ class Screen:
         self.dirty = True
 
     def install(self):
-        plan = self.plan
         cancellation = self.cancellation = Cancellation()
+        if self.direct_plan is not None:
+            plan = self.direct_plan
+            self.submit("Preparing recovery", lambda: self.recovery.install_options(plan, self.report, cancellation),
+                        self.ready_to_reboot, "Recovery stopped. Check the device before retrying.", retry=self.edit_options)
+            self.installing = True
+            return
+        plan = self.plan
         if self.reason == "resume":
             cancellation.commit()  # It already started. The error page offers giving up instead.
         self.submit("Preparing installation", lambda: self.recovery.install(plan, self.report, cancellation),
@@ -245,7 +380,7 @@ class Screen:
     # Keyboard
 
     def type_key(self, value):
-        if len(self.password) < MAX_PASSWORD:
+        if len(self.password) < (160 if self.field == "branch" else MAX_PASSWORD):
             self.password += value
         if self.keys == "upper" and not self.caps_lock:
             self.keys = "lower"

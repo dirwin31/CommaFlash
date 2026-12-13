@@ -266,6 +266,66 @@ class ScreenTests(unittest.TestCase):
         beyond = end[0] + screen.slider.direction * screen.handle // 3, middle
         return screen, [start, ((start[0] + end[0]) // 2, middle), end, beyond]
 
+    def test_github_recovery_controls_and_consent(self):
+        for model, panel in PANELS.items():
+            with self.subTest(model=model):
+                backend = PreviewBackend(pace=0)
+                screen = PreviewScreen(self.display(panel), backend, 300)
+                self.addCleanup(screen.executor.shutdown)
+                screen.joined(None)
+                screen.draw()
+                self.assertIsNone(screen.option_items()[3][2])
+                screen.option_items()[1][2]()
+                screen.draw()
+                screen.option_items()[2][2]()
+
+                def enter(value):
+                    screen.password = value
+                    screen.draw()
+                    self.assertTrue(screen.password_ready)
+                    screen.connect()
+                    screen.draw()
+
+                enter("example")
+                enter("topic/new")
+                self.assertEqual(screen.options.repo, "example/openpilot")
+                screen.option_items()[2][2]()
+                screen.option_items()[3][2]()
+                screen.option_items()[4][2]()
+                enter("someone")
+                screen.option_items()[5][2]()
+                enter("Demo")
+                enter("secret-key")
+                self.assertNotIn(screen.options.psk, repr(screen.options))
+                screen.option_items()[7][2]()
+                screen.task.result(timeout=5)
+                screen.poll_job()
+                screen.draw()
+                self.assertEqual(screen.stage, "summary")
+                self.assertNotIn("secret-key", str(screen.summary()))
+                self.assertNotIn(screen.options.psk, str(screen.summary()))
+                if model == "comma four":
+                    screen.scroll = screen.scroll_max
+                    screen.draw()
+                    screen.buttons[-1][1]()
+                    screen.draw()
+                    self.assertEqual(screen.stage, "confirm")
+                elif not screen.track:
+                    screen.buttons[-1][1]()
+                    screen.draw()
+                left, top, right, bottom = screen.track
+                middle = (top + bottom) // 2
+                ends = [(left + screen.handle // 2, middle), ((left + right) // 2, middle),
+                        (right - screen.handle // 2, middle)]
+                self.swipe(screen, ends[::screen.slider.direction])
+                screen.task.result(timeout=5)
+                screen.poll_job()
+                screen.draw()
+                self.assertEqual(screen.stage, "reboot")
+                screen.edit_options()
+                screen.option_items()[2][2]()
+                self.assertFalse(screen.options.psk or screen.options.ssh or screen.options.install)
+
     def test_one_swipe_direction_confirms_the_install(self):
         for model, panel in PANELS.items():
             for flipped in (False, True):

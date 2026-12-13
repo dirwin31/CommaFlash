@@ -48,6 +48,24 @@ class PreviewBackend:
     def connect(self, network, password):
         time.sleep(self.pace)
 
+    def review_options(self, options):
+        options.validate()
+        if self.blocked:
+            raise ValueError(BLOCKED)
+        source = SimpleNamespace(repo=options.repo, revision="0123456789abcdef" if options.flash or options.install else "",
+                                 version="0.0 (preview)", keys=("demo",) if options.ssh else ())
+        return SimpleNamespace(options=options, source=source, model=device_model(), target="b", media=False)
+
+    def install_options(self, plan, progress, cancellation):
+        for item in (["software"] if plan.options.install else []) + (["AGNOS"] if plan.options.flash else []):
+            cancellation.check()
+            progress("Preview download " + item)
+            time.sleep(self.pace)
+        cancellation.commit()
+        progress("Preview " + ("erase" if plan.options.erase else "flash"))
+        time.sleep(self.pace)
+        return "reboot"
+
     def select(self, channel):
         time.sleep(self.pace)
         release = SimpleNamespace(channel=channel, model=device_model(), agnos_version="0.0 (preview)",

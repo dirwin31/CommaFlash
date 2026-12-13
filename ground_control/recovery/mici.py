@@ -64,13 +64,15 @@ class MiciView(View):
         if screen.stage == "networks":
             return leave
         if screen.stage == "password":
-            return lambda: screen.show_networks(screen.networks)
-        if screen.stage == "channel":
+            return screen.cancel_field
+        if screen.stage in ("source", "summary", "channel"):
+            return screen.edit_options
+        if screen.stage == "options":
             return leave or screen.scan
         if screen.stage == "review" and not screen.offline:
-            return lambda: screen.joined(None)
+            return lambda: screen.show("channel")
         if screen.stage == "confirm":
-            return lambda: screen.show("review")
+            return lambda: screen.show("summary" if screen.direct_plan else "review")
         if screen.stage == "error":
             retry = self.error_retry()
             return retry[1] if retry else leave
@@ -184,6 +186,31 @@ class MiciView(View):
         items.append(tile("Scan again", "Wi-Fi networks", screen.scan, "refresh"))
         self.pages([items[i:i + 4] for i in range(0, len(items), 4)], grid=True)
 
+    def draw_options(self):
+        def tile(title, value, action):
+            def draw(x, y):
+                active = value == "On" or title == "Review" or (title in ("Pre-load SSH key", "Save Wi-Fi")
+                                                               and action and value != "Off")
+                self.surface(x, y, 254, 102, action, active)
+                self.label(title, x + 14, y + 10, 226, 42, 24, "bold", INK if action else MUTED, 255, valign="middle")
+                color = PINK if title == "Delete old data" and active else CYAN if active else PURPLE
+                self.label(value, x + 14, y + 55, 226, 33, 19, "medium", color, 255, valign="middle")
+            return draw
+
+        tiles = [tile(*item) for item in self.screen.option_items()]
+        self.pages([tiles[i:i+4] for i in range(0, len(tiles), 4)], grid=True)
+
+    draw_source = draw_options
+
+    def draw_summary(self):
+        screen = self.screen
+        cards = []
+        for title, text in screen.summary():
+            cards.extend(self.paragraphs(text, title))
+        self.pages([*pairs(cards), [self.card("Back", "Change options", "back", screen.edit_options),
+                                    self.card("Continue", screen.direct_verb(), "next",
+                                              lambda: screen.show("confirm"), secondary=True)]])
+
     def draw_channel(self):
         screen = self.screen
         pages = [[self.card("Stable", "Recommended", "shield", lambda: screen.channel("stable")),
@@ -216,7 +243,7 @@ class MiciView(View):
         cards.append(self.card("Target", f"{version}\n{revision}", "chip"))
         actions = []
         if not screen.offline:
-            actions.append(self.card("Cancel", "Go back", "back", lambda: screen.joined(None)))
+            actions.append(self.card("Cancel", "Go back", "back", lambda: screen.show("channel")))
         actions.append(self.card("Continue", "Final confirmation", "next", lambda: screen.show("confirm"), secondary=True))
         self.pages([*pairs(cards), actions])
 
@@ -232,7 +259,7 @@ class MiciView(View):
         color = PINK if danger else CYAN
         self.surface(10, 12, 516, 100, None, not danger)
         self.icon("warning" if danger else "refresh", 58, 62, color)
-        title = {"resume": "Resume installation", "erase and install": "Erase and install",
+        title = screen.direct_verb() if screen.direct_plan else {"resume": "Resume installation", "erase and install": "Erase and install",
                  "reformat and install": "Reformat and install"}[self.slide_verb()]
         self.label(title, 101, 12, 415, 100, 34, "bold", INK, 255, valign="middle", line_height=1.15)
         screen.track, screen.handle = self.box(8, 131, 520, 101), 180
@@ -289,6 +316,10 @@ class MiciView(View):
         self.pages(pairs(cards))
 
     def draw_reboot(self):
+        if self.screen.direct_plan:
+            self.pages([[self.card("Complete", self.screen.direct_verb(), "chip"),
+                         self.card("Reboot", "Restart device", "refresh", self.screen.recovery.reboot, secondary=True)]])
+            return
         self.pages([[self.card("Install staged", "Keep the comma\nplugged in", "shield"),
                      self.card("Reboot", "Check first boot", "refresh", self.screen.recovery.reboot, secondary=True)]])
 
@@ -358,9 +389,11 @@ class MiciView(View):
         if screen.password:
             self.hit(460, 0, 76, KEYBOARD_TOP, screen.backspace, repeat=True)
         candidate = "•" if screen.candidate and len(screen.candidate) == 1 else ""
-        shown = "•" * len(screen.password)
+        if screen.reveal and candidate:
+            candidate = screen.candidate
+        shown = screen.password if screen.reveal else "•" * len(screen.password)
         occupied = bool(shown or candidate)
-        self.text("Wi-Fi password", 94, 10 if occupied else 21, 17 if occupied else 24, "bold", PURPLE, 255)
+        self.text(self.elide(screen.prompt, 17 if occupied else 24, "bold", 350), 94, 10 if occupied else 21, 17 if occupied else 24, "bold", PURPLE, 255)
         if occupied:
             while shown and self.measure(shown + candidate, 27) > 344:
                 shown = shown[1:]
