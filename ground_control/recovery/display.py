@@ -74,6 +74,7 @@ def bind(lib):
         "gc_clip": (number,) * 4,
         "gc_rect": (number, number, number, number, color, number),
         "gc_round": (number, number, number, number, number, color, number),
+        "gc_line": (number, number, number, number, color),
         "gc_glow": (number, number, number, color, number),
         "gc_image": (number, number, number, number, text, number),
         "gc_measure": (number, number, text),
@@ -140,6 +141,9 @@ class Display:
 
     def round(self, x, y, width, height, radius, color, alpha=255):
         self.lib.gc_round(x, y, width, height, radius, color, alpha)
+
+    def line(self, x, y, end_x, end_y, color):
+        self.lib.gc_line(x, y, end_x, end_y, color)
 
     def glow(self, x, y, radius, color, alpha):
         self.lib.gc_glow(x, y, radius, color, alpha)

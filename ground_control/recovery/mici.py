@@ -1,11 +1,41 @@
-"""comma four screens at 536x240, following openpilot's mici setup, reset, updater, dialogs and keyboard."""
+"""Project Umbra recovery views for the 536 × 240 comma four display."""
 
-from ground_control.recovery.look import MODELS, WHITE, View
+from ground_control.recovery.look import MODELS, View
 
-GREY = 0xAAAAAA
-TOP, TALL = 30, 180
-PAD, SPACING = 20, 20
-CARD, BIG, CIRCLE = 476, 402, 180
+INK, MUTED, LOW = 0xF3F2F8, 0x9D9BB8, 0x120F20
+PURPLE, CYAN, PINK = 0xC9AEFF, 0x4DE8E8, 0xFF9FAA
+
+# Strokes relative to the center of each Umbra icon.
+WEAK = (((-10, 5), (-5, 2), (0, 1), (5, 2), (10, 5)), ((-2, 11), (0, 10), (2, 11)))
+ICONS = {
+    "weak": WEAK,
+    "wifi": (*WEAK, ((-15, -2), (-8, -6), (0, -7), (8, -6), (15, -2)),
+             ((-20, -9), (-10, -14), (0, -16), (10, -14), (20, -9))),
+    "shield": (((0, -20), (17, -13), (15, 4), (10, 12), (0, 20), (-10, 12), (-15, 4), (-17, -13), (0, -20)),
+               ((-7, -1), (-2, 5), (8, -6))),
+    "branch": (((-11, -13), (-11, 14)), ((-11, 7), (8, -2), (12, -9)),
+               ((-15, -18), (-7, -18), (-7, -11), (-15, -11), (-15, -18)),
+               ((8, -17), (16, -17), (16, -9), (8, -9), (8, -17)),
+               ((-15, 13), (-7, 13), (-7, 20), (-15, 20), (-15, 13))),
+    "chip": (((-14, -14), (14, -14), (14, 14), (-14, 14), (-14, -14)),
+             *(((x, i * 14), (x, i * 20)) for x in (-7, 7) for i in (-1, 1)),
+             *(((i * 14, y), (i * 20, y)) for y in (-7, 7) for i in (-1, 1))),
+    "warning": (((0, -18), (20, 16), (-20, 16), (0, -18)), ((0, -5), (0, 3)), ((0, 9), (0, 10))),
+    "download": (((0, -19), (0, 7)), ((-10, -3), (0, 7), (10, -3)), ((-17, 8), (-17, 17), (17, 17), (17, 8))),
+    "key": (((-17, 0), (-17, -11), (-11, -17), (0, -17), (6, -11), (6, 0), (19, 13), (13, 19),
+             (7, 13), (3, 14), (3, 9), (-1, 5), (-11, 5), (-17, 0)), ((-9, -9), (-7, -7))),
+    "close": (((-12, -12), (12, 12)), ((-12, 12), (12, -12))),
+    "back": (((18, 0), (-18, 0)), ((-6, -12), (-18, 0), (-6, 12))),
+    "next": (((-18, 0), (18, 0)), ((6, -12), (18, 0), (6, 12))),
+    "refresh": (((16, -6), (11, -13), (4, -17), (-5, -17), (-13, -12), (-17, -4), (-17, 4), (-12, 13),
+                 (-4, 17), (5, 17), (12, 13), (16, 7)), ((16, -16), (16, -5), (5, -5))),
+}
+
+
+def pairs(cards):
+    return [cards[i:i + 2] for i in range(0, len(cards), 2)]
+
+
 KEYBOARD_TOP = 70
 SPACE, CAPS, NUMBERS, SYMBOLS, LETTERS = " ", "caps", "123", "#+=", "abc"
 KEY_LAYOUTS = {
@@ -24,7 +54,6 @@ def interpolate(value, from_range, to_range):
 
 
 class MiciView(View):
-    font_scale = 1.16
     slide_direction = -1  # openpilot's mici sliders confirm right to left.
 
     # Navigation
@@ -53,222 +82,217 @@ class MiciView(View):
     def draw(self):
         super().draw()
         if self.back_action() is not None:
-            self.display.round((self.width - 205) // 2, 6, 205, 8, 4, WHITE, 200)
+            self.display.round(233, 1, 70, 4, 2, MUTED)
 
-    # openpilot widgets
+    def icon(self, name, x, y, color):
+        for stroke in ICONS[name]:
+            for (ax, ay), (bx, by) in zip(stroke, stroke[1:]):
+                self.display.line(x + ax, y + ay, x + bx, y + by, color)
 
-    def scroller(self, items):
-        """A horizontal row of (width, draw) cards that scrolls under the finger."""
+    def surface(self, x, y, width, height, action, secondary):
+        skin = "cyan" if secondary else "violet"
+        self.display.image(f"umbra-{skin}-{width}x{height}", x, y)
+        if action:
+            if self.screen.pressed(self.box(x, y, width, height)):
+                self.display.round(x, y, width, height, 12, PURPLE, 50)
+            self.hit(x, y, width, height, action)
+
+    def pages(self, pages, grid=False):
+        """Keep one snap point per spread, even when several controls share a page."""
         screen = self.screen
-        content = 2 * PAD + sum(width for width, _ in items) + SPACING * (len(items) - 1)
         screen.scroll_axis = "x"
-        screen.scroll_max = max(0, content - self.width)
+        screen.scroll_max = (len(pages) - 1) * self.width
         screen.scroll = min(screen.scroll, screen.scroll_max)
-        x = PAD if screen.scroll_max else (self.width - content) // 2 + PAD
-        for width, draw in items:
-            screen.items.append((x, width))
-            left = x - round(screen.scroll)
-            if left < self.width and left + width > 0:
-                draw(left)
-            x += width + SPACING
+        for index, page in enumerate(pages):
+            start = index * self.width
+            screen.items.append((start, self.width))
+            left = start - round(screen.scroll)
+            if abs(left) >= self.width:
+                continue
+            for i, tile in enumerate(page):
+                if grid:
+                    tile(left + 10 + (i % 2) * 262, 10 + (i // 2) * 110)
+                else:
+                    tile(left + (140 if len(page) == 1 else 8 + i * 264))
+        if len(pages) > 1:
+            pitch = min(23, (self.width - 20) / len(pages))
+            start = (self.width - pitch * (len(pages) - 1)) / 2
+            width = max(1, round(pitch * .74))
+            for i in range(len(pages)):
+                self.display.round(round(start + pitch * i - width / 2), 235, width, 2, 1, 0x636A76)
+            active = start + pitch * screen.scroll / self.width
+            self.display.round(round(active - width / 2), 234, width, 4, 2, 0xDDFFFF)
 
     def card_stops(self):
-        # The two small action buttons at the end share the last page.
-        screen = self.screen
-        return sorted({min(x - PAD, screen.scroll_max) for x, _ in screen.items})
+        return [x for x, _ in self.screen.items]
 
-    def card(self, title="", value="", icon=None):
-        """GreyBigButton: information that cannot be tapped."""
+    def card(self, title, value, icon, action=None, *, secondary=False, danger=False):
         def draw(x):
-            self.display.round(x, TOP, CARD, TALL, 36, WHITE, 38)
-            width = CARD - 60
-            icon_width = 0
+            self.surface(x, 8, 256, 216, action, secondary)
+            accent = PINK if danger else CYAN if secondary else PURPLE
+            size = 28
+            while size > 19 and len(self.wrap(title, size, "bold", 236)) > 2:
+                size -= 1
+            titles = self.wrap(title, size, "bold", 236) if title else []
+            details = self.wrap(value, 21, "medium", 232) if value else []
+            height = len(titles) * (size + 4) + len(details) * 25
+            y = min(58, 211 - height - 56) if icon else 116 - height // 2
             if icon:
-                icon_width = self.display.image_size(icon)[0]
-                self.display.image(icon, x + CARD - 30 - icon_width, TOP + 30, 230)
-            if title:
-                padding = 23
-                used = self.label(title, x + 30, TOP + padding, width - (icon_width if value else 0),
-                                  TALL - 2 * padding, 36, "bold", line_height=1.0)
-                if value:
-                    self.label(value, x + 30, TOP + padding + used + 4, width, TALL - 2 * padding - used - 4, 36,
-                               valign="bottom", line_height=0.95)
-            else:
-                self.label(value, x + 30, TOP + 18, width, TALL - 36, 36, valign="middle", line_height=0.95)
-        return CARD, draw
+                self.icon(icon, x + 128, y + 20, accent)
+                y += 56
+            for rows, font, step, weight, color in ((titles, size, size + 4, "bold", INK),
+                                                    (details, 21, 25, "medium", PINK if danger else CYAN)):
+                for row in rows:
+                    self.text(row, x + (256 - self.measure(row, font, weight)) / 2, y, font, weight, color, 255)
+                    y += step
+        return draw
 
-    def cards(self, text, title="", icon=None, lines=3):
-        """Split a sentence across as many cards as it needs, so none of it is cut off."""
-        rows = self.wrap(text, 36, "regular", CARD - 60)
-        first = lines - 1 if title else lines
-        groups = [rows[:first]] + [rows[index:index + lines] for index in range(first, len(rows), lines)]
-        return [self.card(title if index == 0 else "", "\n".join(group), icon if index == 0 else None)
-                for index, group in enumerate(groups)]
-
-    def texture_button(self, x, y, width, height, name, action):
-        pressed = self.screen.pressed(self.box(x, y, width, height))
-        self.display.image(f"{name}_pressed" if pressed else name, x, y)
-        self.hit(x, y, width, height, action)
-
-    def big(self, title, value, action, icon=None):
-        """BigButton: a tappable card."""
-        def draw(x):
-            self.texture_button(x, TOP, BIG, TALL, "button", action)
-            inset = 98 if icon else 40
-            if icon:
-                self.display.image(icon, x + 30, TOP + 30)
-            width = BIG - inset - 30
-            size = 48 if len(title) <= 18 else 42
-            if "\n" not in title and self.measure(title, size, "bold") > width:
-                size = 36  # Two lines of a long network name.
-            self.label(title, x + inset, TOP + 23, width, TALL - 46 - (48 if value else 0), size, "bold",
-                       valign="top" if value else "bottom", line_height=0.9)
-            if value:
-                self.label(value, x + 40, TOP + TALL - 23 - self.pixels(36), BIG - 80, self.pixels(36), 36,
-                           color=GREY, alpha=255)
-        return BIG, draw
-
-    def pill(self, text, action, green=False):
-        def draw(x):
-            self.texture_button(x, TOP, BIG, TALL, "start_button" if green else "continue", action)
-            self.label(text, x + 30, TOP, BIG - 60, TALL, 48, "bold", align="center", valign="middle",
-                       line_height=0.9)
-        return BIG, draw
-
-    def circle(self, icon, action, red=False):
-        def draw(x):
-            self.texture_button(x, TOP, CIRCLE, CIRCLE, "circle_red" if red else "circle", action)
-            width, height = self.display.image_size(icon)
-            self.display.image(icon, x + (CIRCLE - width) // 2, TOP + (CIRCLE - height) // 2, 230)
-        return CIRCLE, draw
-
-    # Pages
+    def paragraphs(self, text, title=""):
+        lines = self.wrap(text, 21, "medium", 232)
+        return [self.card(title if i == 0 else "", "\n".join(lines[i:i + 5]), None)
+                for i in range(0, len(lines), 5)]
 
     def draw_startup(self):
-        self.scroller([self.card("ground control", "", "green_info")])
+        self.pages([[self.card("Ground Control", "Starting", "download")]])
 
     def draw_networks(self):
         screen = self.screen
-        items = [self.card("connect to wi-fi", "swipe down\nto exit" if screen.can_exit else "", "green_info")]
+        if len(screen.networks) == 1 and screen.networks[0].security == "Saved":
+            network = screen.networks[0]
+            self.pages([[self.card("Use Wi-Fi", self.elide_network(network.name), "wifi",
+                                   lambda: screen.choose(network), secondary=True),
+                         self.card("Scan again", "Refresh connection", "refresh", screen.scan)]])
+            return
+
+        def tile(title, value, action, icon, secondary=False):
+            def draw(x, y):
+                self.surface(x, y, 254, 102, action, secondary)
+                self.icon(icon, x + 32, y + 43, CYAN if secondary else PURPLE)
+                size = next((s for s in (23, 21, 19, 17, 15) if len(self.wrap(title, s, "bold", 183)) <= 2), 14)
+                self.label(title, x + 60, y + 6, 183, 58, size, "bold", INK, 255, valign="middle", line_height=1.15)
+                self.label(value, x + 60, y + 66, 183, 26, 17, "medium", CYAN if secondary else PURPLE, 255)
+            return draw
+
+        items = []
         for network in screen.networks:
-            if network.security == "Saved":
-                icon, value = "wifi_full", "connected"
-            else:
-                level = "full" if network.signal >= -60 else "medium" if network.signal >= -72 else "low"
-                icon, value = f"wifi_{level}", "open" if network.security == "Open" else "secured"
-            items.append(self.big(network.name, value, lambda selected=network: screen.choose(selected), icon))
-        if not screen.networks:
-            items.append(self.card("", "No supported\nnetworks found"))
-        items.append(self.pill("scan again", screen.scan))
-        self.scroller(items)
+            saved = network.security == "Saved"
+            value = "Connected" if saved else "Open" if network.security == "Open" else "Secured"
+            icon = "wifi" if saved or network.signal >= -67 else "weak"
+            items.append(tile(network.name, value, lambda n=network: screen.choose(n), icon, saved))
+        if not items:
+            items.append(tile("No networks", "Check Wi-Fi", None, "wifi"))
+        items.append(tile("Scan again", "Wi-Fi networks", screen.scan, "refresh"))
+        self.pages([items[i:i + 4] for i in range(0, len(items), 4)], grid=True)
 
     def draw_channel(self):
         screen = self.screen
-        items = [
-            self.card("ground control", "pick a StarPilot\nrelease", "green_info"),
-            self.big("stable", "recommended", lambda: screen.channel("stable")),
-            self.big("testing", "newest changes", lambda: screen.channel("testing")),
-        ]
+        pages = [[self.card("Stable", "Recommended", "shield", lambda: screen.channel("stable")),
+                  self.card("Testing", "Latest changes", "branch", lambda: screen.channel("testing"), secondary=True)]]
         if not screen.can_exit:
-            items.append(self.big("change\nwi-fi", "", screen.scan))
-        self.scroller(items)
+            pages.append([self.card("Change Wi-Fi", "Choose a network", "wifi", screen.scan)])
+        self.pages(pages)
 
     def draw_review(self):
         screen = self.screen
         release, plan = screen.selected, screen.plan
         details = f"{MODELS.get(release.model, release.model)}\nAGNOS {release.agnos_version}"
-        revision = f"revision {release.revision[:10]}"
+        revision = f"Revision {release.revision[:10]}"
         if plan is None:
-            items = [self.card("can't install", "" if screen.offline else "swipe down\nto go back", "red_warning")]
-            items += self.cards(screen.unavailable)
-            items.append(self.pill("check again", screen.begin if screen.offline
+            cards = [self.card("Can't install", "", "warning", danger=True), *self.paragraphs(screen.unavailable)]
+            cards.append(self.card("Check again", "", "refresh", screen.begin if screen.offline
                                    else lambda: screen.channel(release.channel)))
-            self.scroller(items)
+            self.pages(pairs(cards))
             return
-        revision += f"\nslot {plan.original.upper()} to {plan.target.upper()}"
         if screen.offline:
-            items = [self.card("resume install", "uses the saved\nWi-Fi profile", "green_info")]
+            cards = [self.card("Resume install", "Uses saved Wi-Fi", "refresh")]
         else:
-            items = [
-                self.card(f"install {release.channel}", details, "green_info"),
-                self.card("this erases", "software, settings\nand recordings", "warning"),
-                self.card("", "accounts, SSH keys\nand other saved\nWi-Fi networks"),
-            ]
+            cards = [self.card(f"Install {release.channel.title()}", details, "download"),
+                     self.card("This erases", "Software, settings\nand recordings", "warning", danger=True),
+                     self.card("Also erased", "Accounts, SSH keys\nand other saved\nWi-Fi networks", "key", danger=True),
+                     self.card("Keep Wi-Fi", self.elide_network(screen.network.name), "wifi", secondary=True)]
         if self.erase_notes():
-            items += self.cards(self.erase_notes())
+            cards.append(self.card("Storage", self.erase_notes(), "warning", danger=True))
+        version = details if screen.offline else f"Slot {plan.original.upper()} to {plan.target.upper()}"
+        cards.append(self.card("Target", f"{version}\n{revision}", "chip"))
+        actions = []
         if not screen.offline:
-            items.append(self.card("keeps wi-fi", screen.network.name))
-        items.append(self.card("", revision if not screen.offline else f"{details}\n{revision.splitlines()[0]}"))
-        if not screen.offline:
-            items.append(self.circle("cancel", lambda: screen.joined(None)))
-        items.append(self.circle("uninstall", lambda: screen.show("confirm"), red=True))
-        self.scroller(items)
+            actions.append(self.card("Cancel", "Go back", "back", lambda: screen.joined(None)))
+        actions.append(self.card("Continue", "Final confirmation", "next", lambda: screen.show("confirm"), secondary=True))
+        self.pages([*pairs(cards), actions])
+
+    def elide_network(self, name):
+        rows = self.wrap(name, 21, "medium", 232)
+        if len(rows) > 4:
+            rows = rows[:3] + [self.elide(" ".join(rows[3:]), 21, "medium", 232)]
+        return "\n".join(rows)
 
     def draw_confirm(self):
-        """openpilot's BigConfirmationDialog with the red slider."""
         screen = self.screen
-        left, width, knob = 8, 520, CIRCLE
-        screen.track, screen.handle = self.box(left, TOP, width, TALL), knob
+        danger = not screen.offline
+        color = PINK if danger else CYAN
+        self.surface(10, 12, 516, 100, None, not danger)
+        self.icon("warning" if danger else "refresh", 58, 62, color)
+        title = {"resume": "Resume installation", "erase and install": "Erase and install",
+                 "reformat and install": "Reformat and install"}[self.slide_verb()]
+        self.label(title, 101, 12, 415, 100, 34, "bold", INK, 255, valign="middle", line_height=1.15)
+        screen.track, screen.handle = self.box(8, 131, 520, 101), 180
         offset = round(screen.slider.offset)
-        self.display.image("slider_bg", left, TOP)
-        fade = round(255 * (1 - offset / (width - knob)))
-        text = {"resume": "slide to\nresume", "erase and install": "slide to\nerase &\ninstall",
-                "reformat and install": "slide to\nreformat &\ninstall"}[self.slide_verb()]
-        self.label(text, 20, TOP, self.width - knob - 50, TALL, 48, "bold", alpha=fade, align="right",
-                   valign="middle", line_height=0.875)
-        x = left + width - knob - offset
-        self.display.image("circle_red_pressed" if screen.slider.start is not None else "circle_red", x, TOP)
-        icon_width, icon_height = self.display.image_size("uninstall")
-        self.display.image("uninstall", x + (knob - icon_width) // 2, TOP + (knob - icon_height) // 2)
+        self.display.round(8, 131, 520, 101, 16, LOW)
+        self.text("Slide left to confirm", 31, 167, 24, "medium", MUTED, max(0, round(255 * (1 - offset / 170))))
+        self.display.round(352 - offset, 136, 172, 91, 13, 0x642436 if danger else 0x24444E)
+        self.icon("back", 438 - offset, 181, color)
 
     def draw_wait(self):
         screen = self.screen
         message, done, total = screen.transfer
-        title = (message or screen.message).lower()
-        width = self.width - 24
-        size = next((size for size in (64, 48) if self.measure(title, size, "bold") <= width), 36)
-        self.label(title, 12, 2, width, 80, size, "bold", line_height=0.9)
+        self.surface(10, 10, 516, 100, None, False)
+        title = message or screen.message
+        self.label(title, 28, 15, 480, 57, 26, "bold", INK, 255, valign="middle", line_height=1.1)
         if screen.installing:
-            self.text("keep the comma plugged in", 12, 82, 28, color=GREY, alpha=255)
+            self.text("Keep the comma plugged in", 28, 76, 20, "medium", PURPLE, 255)
+        cancel = screen.cancellation and screen.cancellation.available()
+        width = 356 if cancel else 476
+        self.display.round(30, 189, width, 12, 6, 0x413853)
         if total > 0:
-            done = max(0, min(done, total))
-            line = self.pixels(132)
-            self.text(f"{done * 100 // total}%", 12, self.height - line + 6, 132, alpha=150)
+            share = max(0, min(1, done / total))
+            self.text(f"{int(share * 100)}%", 30, 128, 44, "bold", INK, 255)
+            x, length = 30, round(width * share)
         else:
-            step = int(screen.clock() / self.refresh) % 3
-            for index in range(3):
-                self.display.round(14 + index * 24, 190, 16, 16, 8, WHITE, 230 if index == step else 110)
-        if screen.cancellation and screen.cancellation.available():
-            x, y = self.width - 112, self.height - 112
-            pressed = screen.pressed(self.box(x, y, 100, 100))
-            self.display.image("small_button_pressed" if pressed else "small_button", x, y)
-            self.display.image("cancel", x + 18, y + 18)
-            self.hit(x, y, 100, 100, screen.cancellation.cancel)
+            phase = 1 - abs(screen.clock() % 2 - 1)
+            x, length = 30 + round(width * .65 * phase), round(width * .35)
+        if length >= 12:
+            self.display.round(x, 189, 12, 12, 6, CYAN)
+            self.display.round(x + length - 12, 189, 12, 12, 6, 0x9D72FF)
+            for i in range(length - 12):
+                t = i / (length - 12)
+                color = (round(77 + 80 * t) << 16) | (round(232 - 118 * t) << 8) | round(232 + 23 * t)
+                self.display.rect(x + 6 + i, 189, 1, 12, color)
+        elif length:
+            self.display.round(x, 189, length, 12, 6, CYAN)
+        if cancel:
+            self.display.round(416, 125, 100, 100, 14, 0x241E3E if screen.pressed(self.box(416, 125, 100, 100)) else LOW)
+            self.icon("close", 466, 175, PURPLE)
+            self.hit(416, 125, 100, 100, screen.cancellation.cancel)
 
     def draw_error(self):
         screen = self.screen
         retry = self.error_retry()
-        hint = "swipe down\nto try again" if retry else ""
-        items = [self.card("setup stopped", hint, "red_warning")]
-        items += self.cards(screen.error)
+        cards = [self.card("Setup stopped", "", "warning", danger=True), *self.paragraphs(screen.error)]
         if screen.detail and screen.detail != screen.error:
-            items += self.cards(screen.detail, "details")
+            cards += self.paragraphs(screen.detail, "Details")
         if retry:
-            items.append(self.pill(retry[0].lower(), retry[1]))
+            cards.append(self.card(retry[0], "", "refresh", retry[1]))
         if screen.can_exit:
-            items.append(self.pill("exit", screen.stop))
+            cards.append(self.card("Exit", "", "back", screen.stop))
         if screen.abort:
-            items.append(self.pill("cancel install", screen.cancel_install))
-        self.scroller(items)
+            cards.append(self.card("Cancel install", "", "close", screen.cancel_install, danger=True))
+        self.pages(pairs(cards))
 
     def draw_reboot(self):
-        self.scroller([
-            self.card("install staged", "StarPilot checks\nits first boot", "green_info"),
-            self.card("", "Keep the comma\nplugged in."),
-            self.pill("reboot", self.screen.recovery.reboot, green=True),
-        ])
+        self.pages([[self.card("Install staged", "Keep the comma\nplugged in", "shield"),
+                     self.card("Reboot", "Check first boot", "refresh", self.screen.recovery.reboot, secondary=True)]])
 
-    # Password entry: openpilot's BigInputDialog over its mici keyboard
+    # Keep the keyboard touch map and expanding key preview.
 
     def keys(self):
         """Each key and where its center sits."""
@@ -313,7 +337,7 @@ class MiciView(View):
             screen.type_key(key)
 
     def password_swipe(self, x, y):
-        # The green enter arrow points right. Keep downward swipes for going back.
+        # The enter arrow points right. Keep downward swipes for going back.
         screen = self.screen
         start = screen.button_at(*screen.press)
         dx, dy = x - screen.press[0], y - screen.press[1]
@@ -323,24 +347,26 @@ class MiciView(View):
 
     def draw_password(self):
         screen = self.screen
-        candidate = screen.candidate if screen.candidate and len(screen.candidate) == 1 else ""
-        shown = "•" * len(screen.password)
-        field_left, field_width = 106, self.width - 212
-        if not shown and not candidate:
-            self.label("enter password...", field_left, 18, field_width + 100, self.pixels(35), 35, "medium", alpha=90)
-        else:
-            while shown and self.measure(shown + candidate, 35) > field_width:
-                shown = shown[1:]
-            self.text(shown, field_left, 18, 35, alpha=255)
-            self.text(candidate, field_left + self.measure(shown, 35), 18, 35, alpha=128)
-        if screen.password:
-            self.display.rect(field_left + self.measure(shown, 35) + 3, 20, 4, 36, WHITE, 180)
-            self.display.image("key_backspace", self.width - 69, 14)
-            self.hit(self.width - field_left, 0, field_left, KEYBOARD_TOP, screen.backspace, repeat=True)
         ready = screen.password_ready
-        self.display.image("key_enter" if ready else "key_enter_disabled", 10, 0)
+        self.display.round(8, 7, 67, 58, 12, 0x254D4D if ready else 0x1A152E)
+        self.icon("next", 41, 36, CYAN if ready else MUTED)
         if ready:
-            self.hit(0, 0, field_left, KEYBOARD_TOP, screen.connect)
+            self.hit(0, 0, 80, KEYBOARD_TOP, screen.connect)
+        self.display.round(84, 7, 371, 58, 10, LOW)
+        self.display.round(464, 7, 64, 58, 12, LOW)
+        self.display.image("key_backspace", 475, 18, 255 if screen.password else 110)
+        if screen.password:
+            self.hit(460, 0, 76, KEYBOARD_TOP, screen.backspace, repeat=True)
+        candidate = "•" if screen.candidate and len(screen.candidate) == 1 else ""
+        shown = "•" * len(screen.password)
+        occupied = bool(shown or candidate)
+        self.text("Wi-Fi password", 94, 10 if occupied else 21, 17 if occupied else 24, "bold", PURPLE, 255)
+        if occupied:
+            while shown and self.measure(shown + candidate, 27) > 344:
+                shown = shown[1:]
+            self.text(shown, 94, 30, 27, color=INK, alpha=255)
+            self.text(candidate, 94 + self.measure(shown, 27), 30, 27, color=MUTED, alpha=255)
+            self.display.rect(96 + self.measure(shown + candidate, 27), 34, 2, 22, CYAN)
         self.draw_keys()
 
     def draw_keys(self):
@@ -382,4 +408,4 @@ class MiciView(View):
         weight = "semibold"
         if len(key) > 1:
             weight, size = "bold", round(size * 24 / 42)
-        self.text(key, x - self.measure(key, size, weight) / 2, y - self.pixels(size) / 2, size, weight, alpha=alpha)
+        self.text(key, x - self.measure(key, size, weight) / 2, y - self.pixels(size) / 2, size, weight, color=INK, alpha=alpha)

@@ -246,6 +246,25 @@ void gc_rect(int left, int top, int width, int height, uint32_t color, int alpha
   }
 }
 
+/* A three-pixel stroke with round caps for the 536 x 240 panel's line icons. */
+void gc_line(int x, int y, int end_x, int end_y, uint32_t color) {
+  int left, top, right, bottom;
+  bounds((x < end_x ? x : end_x) - 2, (y < end_y ? y : end_y) - 2,
+         abs(x - end_x) + 5, abs(y - end_y) + 5, &left, &top, &right, &bottom);
+  float dx = end_x - x, dy = end_y - y, length2 = dx * dx + dy * dy;
+  for (int row = top; row < bottom; ++row) {
+    for (int col = left; col < right; ++col) {
+      float u = col - x, v = row - y;
+      float t = length2 ? (dx * u + dy * v) / length2 : 0;
+      t = fminf(1, fmaxf(0, t));
+      u -= t * dx;
+      v -= t * dy;
+      float coverage = 2 - sqrtf(u * u + v * v);
+      if (coverage > 0) mix(pixel(col, row), color, (unsigned)(255 * fminf(coverage, 1)));
+    }
+  }
+}
+
 void gc_round(int left, int top, int width, int height, int radius, uint32_t color, int alpha) {
   if (radius * 2 > width) radius = width / 2;
   if (radius * 2 > height) radius = height / 2;

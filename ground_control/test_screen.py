@@ -292,27 +292,32 @@ class ScreenTests(unittest.TestCase):
         screen.install.assert_not_called()
 
     def test_comma_four_pages_scroll_and_swipe_back(self):
-        screen = self.screen(self.display(PANELS["comma four"]), "channel")
-        screen.channel = Mock()
-        screen.networks = []
-        first = screen.buttons[0][0]
+        screen = self.screen(self.display(PANELS["comma four"]), "networks")
+        screen.choose = Mock()
+        self.assertEqual(len(screen.buttons), 4)
+        self.assertEqual(screen.view.card_stops(), [0, 536])
         self.swipe(screen, [(500, 120), (250, 120)])
         self.assertGreater(screen.scroll, 0)
-        screen.channel.assert_not_called()
-        screen.scroll = screen.velocity = 0
+        screen.choose.assert_not_called()
+        screen.show("channel")
+        screen.channel = Mock()
         screen.draw()
-        self.tap(screen, first)
-        screen.channel.assert_called_once_with("stable")
+        self.assertEqual(screen.scroll_max, 0)
+        self.assertEqual(len(screen.buttons), 2)
+        for (box, _), channel in zip(screen.buttons, ("stable", "testing")):
+            self.tap(screen, box)
+            screen.channel.assert_called_once_with(channel)
+            screen.channel.reset_mock()
         screen.show("review")
         screen.plan, screen.offline = review_fixture(), False
         screen.draw()
         self.swipe(screen, [(270, 40), (272, 90), (274, 200)])
         self.assertEqual(screen.stage, "channel")
 
-    def test_four_review_swipes_move_one_card_even_with_batched_input(self):
+    def test_four_review_swipes_move_one_page_even_with_batched_input(self):
         screen = self.screen(self.display(PANELS["comma four"]), "review")
         stops = screen.view.card_stops()
-        self.assertGreater(len(stops), 4)
+        self.assertEqual(stops, [0, 536, 1072, 1608])
         self.assertEqual(stops[-1], screen.scroll_max)
         screen.clock = iter(i * 0.00001 for i in range(10000)).__next__
 
@@ -358,6 +363,28 @@ class ScreenTests(unittest.TestCase):
                 screen.draw()
                 self.type_on(screen, "hunter")
                 self.assertEqual(screen.password, "hunter")
+
+    def test_four_saved_network_and_review_controls(self):
+        screen = self.screen(self.display(PANELS["comma four"]), "networks")
+        network = Network(b"Test Wi-Fi", "Saved", -45)
+        screen.networks = [network]
+        screen.choose = Mock()
+        screen.draw()
+        self.assertEqual(len(screen.buttons), 2)
+        self.tap(screen, screen.buttons[0][0])
+        screen.choose.assert_called_once_with(network)
+        screen.show("review")
+        screen.plan = review_fixture()
+        screen.install = Mock()
+        screen.draw()
+        screen.scroll = screen.scroll_max
+        screen.draw()
+        self.assertEqual(len(screen.buttons), 2)
+        self.tap(screen, screen.buttons[-1][0])
+        self.assertEqual(screen.stage, "confirm")
+        self.assertEqual(screen.track, (8, 131, 528, 232))
+        self.swipe(screen, [(440, 60), (210, 60), (20, 60)])
+        screen.install.assert_not_called()
 
     def test_four_password_arrow_accepts_tap_or_right_swipe_only_when_ready(self):
         screen = self.screen(self.display(PANELS["comma four"]), "password-lower")
@@ -473,7 +500,10 @@ class AssetTests(unittest.TestCase):
     def test_every_image_the_views_name_is_packed(self):
         names = {path.stem for path in (ROOT / "art").glob("*.png")}
         source = (ROOT / "recovery/big.py").read_text() + (ROOT / "recovery/mici.py").read_text()
-        for name in ("slider_bg", "circle_red", "keyboard", "key_enter_disabled", "big_shift_fill", "small_button"):
+        for color in ("violet", "cyan"):
+            for size in ("256x216", "254x102", "516x100"):
+                self.assertIn(f"umbra-{color}-{size}", names)
+        for name in ("keyboard", "key_backspace", "big_shift_fill", "big_arrow"):
             self.assertIn(name, names)
             self.assertIn(name.removesuffix("_disabled"), source)
         with tempfile.TemporaryDirectory() as work:
