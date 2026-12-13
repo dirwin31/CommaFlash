@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from . import wifi
+from .testing import file_owner
 from .wifi import sanitize
 
 UUID = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
@@ -75,10 +76,21 @@ class WiFiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "saved WPA2"):
             sanitize(PROFILE.replace("psk=private-secret", "psk-flags=1").encode(), UUID)
 
+    def test_keyfile_rejects_untrusted_owner_or_permissive_mode(self):
+        with tempfile.TemporaryDirectory() as work:
+            profile = Path(work).resolve() / "profile.nmconnection"
+            profile.write_bytes(PROFILE.encode())
+            for uid, mode in ((1001, 0o600), (0, 0o644)):
+                with self.subTest(uid=uid, mode=mode), file_owner(wifi, uid):
+                    profile.chmod(mode)
+                    with self.assertRaisesRegex(ValueError, "permissions are unsafe"):
+                        wifi.read_keyfile(profile)
+
     def test_retained_network_is_found_after_netplan_renames_its_keyfile(self):
         expected = sanitize(PROFILE.encode(), UUID)
-        with tempfile.TemporaryDirectory() as work:
-            saved, runtime = Path(work, "saved"), Path(work, "run")
+        with tempfile.TemporaryDirectory() as work, file_owner(wifi):
+            root = Path(work).resolve()
+            saved, runtime = root / "saved", root / "run"
             saved.mkdir()
             runtime.mkdir()
             installed = saved / "ground-control.nmconnection"
@@ -107,8 +119,8 @@ class WiFiTests(unittest.TestCase):
                 numeric = b";".join(str(byte).encode() for byte in ssid) + b";"
                 original = PROFILE.encode().replace(b"ssid=Private Wi-Fi", b"ssid=" + numeric)
                 rewritten = original.replace(b"ssid=" + numeric, b"ssid=" + networkmanager_value)
-                with tempfile.TemporaryDirectory() as directory:
-                    installed = Path(directory, "profile.nmconnection")
+                with tempfile.TemporaryDirectory() as directory, file_owner(wifi):
+                    installed = Path(directory).resolve() / "profile.nmconnection"
                     installed.write_bytes(rewritten)
                     installed.chmod(0o600)
                     wifi.verify_retained(installed, original, ())
@@ -118,8 +130,8 @@ class WiFiTests(unittest.TestCase):
 
     def test_trailing_space_changes_the_network_name(self):
         original = PROFILE.encode()
-        with tempfile.TemporaryDirectory() as directory:
-            installed = Path(directory, "profile.nmconnection")
+        with tempfile.TemporaryDirectory() as directory, file_owner(wifi):
+            installed = Path(directory).resolve() / "profile.nmconnection"
             installed.write_bytes(original.replace(b"ssid=Private Wi-Fi\n", b"ssid=Private Wi-Fi \n"))
             installed.chmod(0o600)
             with self.assertRaisesRegex(ValueError, "Retained Wi-Fi profile changed"):

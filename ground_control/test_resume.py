@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from . import build_resume, install, resume
 from .recovery import assets, install as recovery_install
+from .testing import file_owner
 from .transaction import BootState, Journal, Phase, Transaction
 
 
@@ -79,10 +80,15 @@ class ResumeTests(unittest.TestCase):
                     resume.resume(stage, None, None)
 
     def test_resume_holds_the_staging_lock_while_writing(self):
-        with tempfile.TemporaryDirectory() as work:
-            stage = install.private_stage(Path(work))
+        with tempfile.TemporaryDirectory() as work, file_owner(install):
+            stage = Path(work)
             job = resume.ResumeInstall(stage, None, SimpleNamespace(abort=lambda: None))
             job.reboot = lambda: None
             with install.staging_lock(stage), self.assertRaises(BlockingIOError):
                 job.abort()
             job.abort()
+
+    def test_staging_lock_rejects_untrusted_owner(self):
+        with tempfile.TemporaryDirectory() as work, file_owner(install, uid=1001):
+            with self.assertRaisesRegex(ValueError, "Unsafe staging lock"), install.staging_lock(Path(work)):
+                self.fail("Acquired an untrusted lock")
