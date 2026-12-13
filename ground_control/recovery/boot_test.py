@@ -22,7 +22,9 @@ BOOTLOADER = "skip_initramfs rootwait ro init=/sbin/init"
 EXT4_INCOMPAT_OFFSET = 1024 + 0x60
 EXT4_MAGIC_OFFSET = 1024 + 0x38
 EXT4_NEEDS_RECOVERY = 0x4
-INSTALL_CASES = {"install": "", "install-write-cut": "write", "install-cleanup-cut": "cleanup", "install-promotion-cut": "promotion",
+MENU_CASES = ("menu-reset", "menu-repair", "menu-full")
+INSTALL_CASES = {**dict.fromkeys(MENU_CASES, ""),
+                 "install": "", "install-write-cut": "write", "install-cleanup-cut": "cleanup", "install-promotion-cut": "promotion",
                  "install-activation-cut": "activation", "install-staging-cut": "staging",
                  "install-finish-cut": "finish", "install-confirm-cut": "confirm",
                  "install-recordings": "", "install-fallback": "fallback", "install-profile": "profile",
@@ -145,6 +147,9 @@ SCENARIOS = (
              userdata="corrupt", provision="archive"),
     Scenario("provision after completing an image download", "recovery provision-cache-resumed",
              userdata="corrupt", provision="cache"),
+    Scenario("five taps and offline factory reset", "install menu-reset", taps="fifth", provision="menu-reset"),
+    Scenario("five taps and AGNOS repair", "install menu-repair", taps="fifth", provision="menu-repair"),
+    Scenario("five taps and full fork recovery", "install menu-full", taps="fifth", provision="menu-full"),
     Scenario("install and confirm trial boot", "install trial-complete", userdata="corrupt", provision="install"),
     Scenario("install Stable on comma 3X", "install trial-complete", userdata="corrupt", provision="install",
              model="tizi"),
@@ -346,7 +351,9 @@ def run(scenario, kernel, ramdisk, workspace):
         ext4(recordings, tree)
         command += ["-drive", f"file={recordings},format=raw,id=recordings,if=none",
                     "-device", "nvme,drive=recordings,serial=ground-control-fixture"]
-    if install_test:
+    if scenario.provision in MENU_CASES:
+        arguments += " ground_control.test_menu=" + scenario.provision.removeprefix("menu-")
+    elif install_test:
         cut = INSTALL_CASES[scenario.provision]
         if cut in EARLY_INSTALL_CUTS:
             boot(command, f"{arguments}{asked} ground_control.test_install_cut={cut}", directory / f"{cut}-cut.log",

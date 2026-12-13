@@ -20,7 +20,7 @@ from ground_control.recovery.assets import FONTS, LIBRARIES
 from ground_control.recovery.install import Cancellation, RecoveryInstaller, profile_for
 from ground_control.recovery.provision import Phase as PreparationPhase, PinnedRelease, RecoveryPreparation
 from ground_control.recovery.storage import RUNTIME, recoverable_cache
-from ground_control.release import CHUNK, MAX_DESCRIPTOR, PARTITIONS, atomic_file
+from ground_control.release import CHUNK, MAX_DESCRIPTOR, PARTITIONS, atomic_file, git
 from ground_control.transaction import Phase, Transaction
 from ground_control.trial import verify_trial_support
 
@@ -830,6 +830,96 @@ def reclaim_handoff():
     print("GROUND-CONTROL-BOOT install handoff-reclaimed", flush=True)
 
 
+def test_menu_operation(mode):
+    """Run the production menu and worker on a virtual GPT without needing a display or radio."""
+    from ground_control import github_source
+    from ground_control.download_check import StockImage
+    from ground_control.recovery.ui import Screen
+
+    controller = configure_platform(Path("/run"))
+    before = protected_digests()
+    with recoverable_cache() as cache:
+        (cache.parent / "keep").write_text("cached")
+    backend = recovery_service.Recovery(partitions.hardware_model())
+    screen = Screen(SimpleNamespace(width=536, height=240), backend, "requested")
+
+    def complete(expected):
+        screen.task.result(timeout=75)
+        screen.poll_job()
+        if screen.stage != expected:
+            raise RuntimeError(f"Expected {expected}, got {screen.stage}")
+
+    screen.begin()
+    complete("home")
+    if mode == "reset":
+        # No network setup or time synchronization is available.
+        screen.start_mode("reset")
+    else:
+        # Supply a pinned local fixture in place of GitHub and the physical Wi-Fi.
+        release = fixture_release().release
+        images = tuple(StockImage(i.name, i.artifact.urls, i.sparse, i.decoded_sha256, i.raw_size, i.raw_sha256)
+                       for i in release.images)
+        def fixture_source(opener, options, model):
+            options.validate()
+            return github_source.Source(release.revision, release.agnos_version, images,
+                                        ("fixture-key",) if options.ssh else (), options.repo)
+
+        def fixture_pack(opener, repo, revision, output, report):
+            if (repo, revision) != ("example/openpilot", release.revision):
+                raise RuntimeError("Unexpected fork or revision")
+            with opener.open(release.checkout.urls[0], timeout=15) as source:
+                output.write(source.read())
+
+        github_source.resolve = fixture_source
+        github_source.download_pack = fixture_pack
+        recovery_service.set_clock = lambda *_: None
+        backend.profile = b"fixture"
+        backend.start = lambda: None
+        backend.wifi.scan = lambda: []
+        screen.start_mode(mode)
+        complete("networks")
+        screen.joined(None)
+        if mode == "full":
+            screen.select_source("example", "feature/test")
+            screen.change(ssh="example", ssid="example", psk="1"*64)
+            screen.check_options()
+        else:
+            screen.select_source("", "stable")
+    complete("summary")
+    old = (DATA / "media/old-recording", DATA / ".ssh/authorized_keys",
+           DATA / "etc/NetworkManager/system-connections/old.nmconnection")
+    if not all(path.is_file() for path in old) or controller.path.exists():
+        raise RuntimeError("Review modified storage before consent")
+    if mode == "reset":
+        screen.install()
+        complete("reboot")
+        if any(path.exists() for path in old) or controller.path.exists():
+            raise RuntimeError("Factory reset left old data or touched slot flags")
+    else:
+        with serve_assets(()) as requests:
+            screen.install()
+            complete("reboot")
+        verify_written(images)
+        if not requests or controller.selected() != fixture_slots()[2]:
+            raise RuntimeError("Recovery did not select the verified target")
+        if mode == "repair" and not all(path.is_file() for path in old):
+            raise RuntimeError("Repair removed userdata")
+        if mode == "full":
+            tree = DATA / "openpilot"
+            profile = DATA / "etc/NetworkManager/system-connections/ground-control.nmconnection"
+            if (any(path.exists() for path in old) or not (DATA / "continue.sh").is_file()
+                    or git(tree, "rev-parse", "HEAD").strip().decode() != release.revision
+                    or git(tree, "branch", "--show-current").strip() != b"feature/test"
+                    or (DATA / "params/d/GithubUsername").read_text() != "example"
+                    or profile.stat().st_mode & 0o777 != 0o600):
+                raise RuntimeError("Full recovery did not apply the reviewed options")
+    screen.executor.shutdown()
+    with recoverable_cache(readonly=True) as cache:
+        if (cache.parent / "keep").exists() != (mode != "full") or protected_digests() != before:
+            raise RuntimeError("Unexpected cache, persist or original slot contents")
+    print(f"GROUND-CONTROL-BOOT install menu-{mode}", flush=True)
+
+
 if __name__ == "__main__":
     fixture_interlock()
     model = fixture_option("model", ("tici", "tizi", "mici"))
@@ -841,8 +931,14 @@ if __name__ == "__main__":
     early_cuts = ("write", "cleanup", "promotion", "activation", "staging", "select", *SLOT_WRITE_CUTS)
     arguments = Path("/proc/cmdline").read_text().split()
     recordings = "ground_control.test_recordings=1" in arguments
-    if sys.argv[1:] == ["requested", "--cut-worker"] and cut in early_cuts:
+    if sys.argv[1:] == ["requested"] and "ground_control.test_menu=reset" in arguments:
+        test_menu_operation("reset")
+    elif sys.argv[1:] == ["requested"] and "ground_control.test_menu=repair" in arguments:
+        test_menu_operation("repair")
+    elif sys.argv[1:] == ["requested", "--cut-worker"] and cut in early_cuts:
         install_from_recovery(cut)
+    elif sys.argv[1:] == ["requested"] and "ground_control.test_menu=full" in arguments:
+        test_menu_operation("full")
     elif sys.argv[1:] == ["requested"] and "ground_control.test_mounted=1" in arguments:
         install_from_mounted_agnos()
     elif sys.argv[1:] == ["requested"] and recordings:
