@@ -98,7 +98,8 @@ def assemble(output, public_key, release_base, build_epoch, abctl=None, bench_ce
     package = payload / "ground_control"
     package.mkdir()
     bundle_bench_tls(package, release_base, bench_cert)
-    for filename in ("__init__.py", "bench_readback.py", "install.py", "release.py", "partitions.py", "slots.py",
+    for filename in ("__init__.py", "bench_readback.py", "direct.py", "github_source.py", "download_check.py",
+                     "install.py", "release.py", "partitions.py", "slots.py",
                      "transaction.py", "trial.py", "userdata.py", "wifi.py", "writers.py"):
         shutil.copy2(PROJECT / filename, package / filename)
     recovery = package / "recovery"

@@ -104,7 +104,7 @@ class XZStream(io.RawIOBase):
         return 0
 
 
-def check_image(opener, image, log):
+def check_image(opener, image, log, output=None):
     errors = []
     for url in image.urls:
         host = urlsplit(url).hostname
@@ -126,7 +126,10 @@ def check_image(opener, image, log):
 
                 stream = XZStream(response, limit, progress)
                 with io.BufferedReader(stream) as source:
-                    verify_image_stream(source, image)
+                    if output is not None:
+                        output.seek(0)
+                        output.truncate()
+                    verify_image_stream(source, image, None if output is None else output.write)
                 require(length is None or length == stream.count, "HTTP size mismatch")
                 return stream.count
         except ERRORS as error:

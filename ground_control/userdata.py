@@ -104,7 +104,7 @@ def empty_tree(fd, mount_id, preserve=(), check=lambda: None, *, filesystem_id=f
     os.fsync(fd)
 
 
-def clean_userdata(expected_mounts, interlock):
+def clean_userdata(expected_mounts, interlock, *, keep_launcher=True, keep_recordings=False):
     """Clean verified volumes while services that write to userdata are stopped."""
     next_check = 0
 
@@ -125,11 +125,14 @@ def clean_userdata(expected_mounts, interlock):
             volumes[path] = fd
         data_fd = volumes[DATA]
         worker = os.stat(WORKER, dir_fd=data_fd, follow_symlinks=False)
-        launcher = os.stat(LAUNCHER, dir_fd=data_fd, follow_symlinks=False)
-        require(stat.S_ISDIR(worker.st_mode) and worker.st_uid == 0 and worker.st_mode & 0o077 == 0
-                and stat.S_ISREG(launcher.st_mode) and launcher.st_uid == 0 and launcher.st_mode & 0o022 == 0,
-                "Ground Control staging or launcher is unsafe")
-        preserve = (WORKER, LAUNCHER)
+        require(stat.S_ISDIR(worker.st_mode) and worker.st_uid == 0 and worker.st_mode & 0o077 == 0,
+                "Ground Control staging is unsafe")
+        preserve = (WORKER,)
+        if keep_launcher:
+            launcher = os.stat(LAUNCHER, dir_fd=data_fd, follow_symlinks=False)
+            require(stat.S_ISREG(launcher.st_mode) and launcher.st_uid == 0 and launcher.st_mode & 0o022 == 0,
+                    "Ground Control launcher is unsafe")
+            preserve += (LAUNCHER,)
         if MEDIA in volumes:
             # A nonrecursive bind exposes the userdata directory beneath the mounted recording volume.
             private = Path(tempfile.mkdtemp(prefix="ground-control-userdata-", dir="/run"))
@@ -149,6 +152,7 @@ def clean_userdata(expected_mounts, interlock):
             underlying = os.open(MEDIA.name, DIRECTORY, dir_fd=view_fd)
             stack.callback(os.close, underlying)
             empty_tree(underlying, view_mount, check=check)
-            empty_tree(volumes[MEDIA], expected_mounts[MEDIA].mount_id, check=check)
+            if not keep_recordings:
+                empty_tree(volumes[MEDIA], expected_mounts[MEDIA].mount_id, check=check)
             preserve += ("media",)
         empty_tree(data_fd, expected_mounts[DATA].mount_id, preserve, check)

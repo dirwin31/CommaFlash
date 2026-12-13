@@ -56,7 +56,7 @@ def build(output, public_key, release_base, wifi_stack=None, bench_cert=None):
         package = work / "app/ground_control"
         modules = package / "recovery"
         modules.mkdir(parents=True)
-        for module in (*MODULES, "mounted.py"):
+        for module in (*MODULES, "mounted.py", "direct.py", "github_source.py", "download_check.py"):
             shutil.copyfile(ROOT / module, package / module)
         for module in ("assets.py", "install.py", "network.py", "provision.py", "storage.py", "wifi_cache.py", *UI_MODULES):
             shutil.copyfile(ROOT / "recovery" / module, modules / module)

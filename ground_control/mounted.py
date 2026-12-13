@@ -96,6 +96,15 @@ class MountedInstaller:
         return MountedReview(self.model, boot.running, target, worker.filesystem_id(mounts=mounts),
                              userdata.MEDIA in mounts)
 
+    def review_options(self, options):
+        from ground_control import direct
+        require(self.profile is not None, "Connect to Wi-Fi first")
+        return direct.review(options, self.model, independent=False)
+
+    def install_options(self, plan, progress, cancellation):
+        from ground_control import direct
+        return direct.run(plan, progress, cancellation, independent=False)
+
     def select(self, channel):
         base = (self.assets / "release-url").read_text().strip()
         key = self.assets / "release.pub.pem"
