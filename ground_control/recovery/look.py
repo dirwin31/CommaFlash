@@ -137,6 +137,8 @@ class View:
 
     def error_retry(self):
         """The error page's way forward, if it has one."""
+        if self.screen.retry in (self.screen.home, self.screen.back_to_choices):
+            return "Back", self.screen.retry
         if self.screen.retry is not None:
             return "Try again", self.screen.retry
         if self.screen.error.startswith("Wi-Fi could not start"):

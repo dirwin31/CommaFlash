@@ -202,6 +202,19 @@ class VolumeTests(unittest.TestCase):
         self.layout.write_image.assert_not_called()
         self.assertEqual((self.root / "old").read_text(), "keep")
 
+    def test_factory_reset_preserves_cache_and_never_writes_firmware(self):
+        options = Options(flash=False, erase=True, factory_reset=True)
+        self.assertEqual(self.run_options(options), "reboot")
+        self.opener.open.assert_not_called()
+        self.slots.make_unbootable.assert_not_called()
+        self.slots.select.assert_not_called()
+        self.layout.write_image.assert_not_called()
+        self.assertFalse((self.root / "continue.sh").exists())
+        self.assertFalse((self.root / "old").exists())
+        self.assertEqual((self.cache / "old").read_text(), "keep")
+        with self.assertRaises(ValueError):
+            Options(erase=True, factory_reset=True).validate()
+
     def test_flash_only_keeps_launcher_and_cache(self):
         self.run_options(Options())
         self.assertEqual((self.root / "continue.sh").read_text(), "old")

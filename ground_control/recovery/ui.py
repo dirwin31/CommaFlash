@@ -78,6 +78,8 @@ class Screen:
         self.reveal = False
         self.candidate = None
         self.choice = "stable"
+        self.mode = "advanced"
+        self.wifi_started = False
         self.direct_plan = None
         self.summary_page = 0
         self.options = Options()
@@ -166,28 +168,57 @@ class Screen:
             self.offline, self.plan = True, None
             self.install()
         elif self.can_exit:
-            self.start_wifi()
+            self.home()
         else:
             self.submit("Checking saved installation", self.recovery.saved_install, self.open_saved,
                         "Could not verify the saved installation. Use USB recovery if this persists.", retry=self.begin)
 
     def open_saved(self, result):
-        if result is None:
-            self.start_wifi()
-        else:
+        if result is not None:
             self.offline = True
             self.review(result)
+        elif self.reason == "interrupted-install":
+            self.start_mode("signed")
+        else:
+            self.home()
+
+    def home(self):
+        self.direct_plan = None
+        self.options = Options()
+        self.field = self.password = self.pending = ""
+        self.offline = False
+        self.show("home")
+
+    def home_items(self):
+        return [
+            ("Repair AGNOS", "Keep user data", lambda: self.start_mode("repair")),
+            ("Full Recovery", "Flash and reinstall", lambda: self.start_mode("full")),
+            ("Factory Reset", "Erase data offline", lambda: self.start_mode("reset")),
+            ("Advanced", "Choose operations", lambda: self.start_mode("advanced")),
+            ("Signed install", "Verified StarPilot", lambda: self.start_mode("signed")),
+            ("Exit", "Return to software", self.stop) if self.can_exit else
+            ("Reboot", "Restart device", self.recovery.reboot),
+        ]
+
+    def start_mode(self, mode):
+        self.mode = mode
+        self.options = Options(erase=mode == "full", install=mode == "full")
+        if mode == "reset":
+            self.options = Options(flash=False, erase=True, factory_reset=True)
+            self.check_options()
+        else:
+            self.start_wifi()
 
     def start_wifi(self):
         def start():
-            self.recovery.start()
+            if not self.wifi_started:
+                self.recovery.start()
+                self.wifi_started = True
             return self.recovery.wifi.scan()
 
-        if self.can_exit:
-            self.submit("Checking Wi-Fi", start, self.show_networks,
-                        "Connect to Wi-Fi first, then open Ground Control again.", retry=self.start_wifi)
-        else:
-            self.submit("Starting Wi-Fi", start, self.show_networks, "Wi-Fi could not start. Use USB recovery.")
+        error = ("Connect to Wi-Fi first, then open Ground Control again." if self.can_exit
+                 else "Wi-Fi could not start. Return to the menu or use USB recovery.")
+        self.submit("Checking Wi-Fi", start, self.show_networks, error, retry=self.home)
 
     def scan(self):
         self.submit("Scanning for Wi-Fi", self.recovery.wifi.scan, self.show_networks,
@@ -219,8 +250,35 @@ class Screen:
                     self.joined, "Could not join Wi-Fi. Check the password and try again.")
 
     def joined(self, _):
-        self.options = Options()
-        self.edit_options()
+        if self.mode == "signed":
+            self.signed()
+        elif self.mode in ("repair", "full"):
+            self.show("source")
+        else:
+            self.edit_options()
+
+    def back_to_choices(self):
+        if self.mode in ("signed", "reset"):
+            self.home()
+        elif self.mode == "repair":
+            self.direct_plan = None
+            self.show("source")
+        else:
+            self.edit_options()
+
+    def source_back(self):
+        if self.mode == "advanced":
+            self.edit_options()
+        else:
+            self.home()
+
+    def select_source(self, owner, branch):
+        self.options = replace(self.options, owner=owner, branch=branch)
+        self.field = self.pending = self.password = ""
+        if self.mode == "repair":
+            self.check_options()
+        else:
+            self.edit_options()
 
     def edit_options(self):
         self.direct_plan = None
@@ -248,7 +306,7 @@ class Screen:
             self.edit_field("branch" if name == "owner" else "key")
             return
         if name == "branch":
-            self.options = replace(self.options, owner=self.pending, branch=value)
+            return self.select_source(self.pending, value)
         elif name == "key":
             self.options = replace(self.options, ssid=self.pending, psk=derive_key(self.pending, value))
         else:
@@ -257,7 +315,10 @@ class Screen:
 
     def cancel_field(self):
         self.password = ""
-        if self.field:
+        if self.field in ("owner", "branch"):
+            self.field = self.pending = ""
+            self.show("source")
+        elif self.field:
             self.edit_options()
         else:
             self.show_networks(self.networks)
@@ -268,12 +329,14 @@ class Screen:
 
     def option_items(self):
         o = self.options
+        if self.stage == "home":
+            return self.home_items()
         if self.stage == "source":
             return [
-                ("Stable", "StarPilot", lambda: self.change(owner="", branch="stable")),
-                ("Testing", "StarPilot", lambda: self.change(owner="", branch="testing")),
+                ("Stable", "StarPilot", lambda: self.select_source("", "stable")),
+                ("Testing", "StarPilot", lambda: self.select_source("", "testing")),
                 ("Other", "GitHub fork", lambda: self.edit_field("owner")),
-                ("Back", "Recovery options", self.edit_options),
+                ("Back", "Recovery options", self.source_back),
             ]
 
         def toggle(active):
@@ -282,6 +345,13 @@ class Screen:
         erase = dict(erase=False, install=False, ssh="", ssid="", psk="") if o.erase else dict(erase=True)
         ssh = (lambda: self.change(ssh="")) if o.ssh else lambda: self.edit_field("ssh")
         wifi = (lambda: self.change(ssid="", psk="")) if o.ssid else lambda: self.edit_field("ssid")
+        if self.mode == "full":
+            return [
+                ("Pre-load SSH key", o.ssh or "Off", ssh),
+                ("Save Wi-Fi", o.ssid or "Off", wifi),
+                ("Back", "Change source", lambda: self.show("source")),
+                ("Review", "Flash and reinstall", self.check_options),
+            ]
         return [
             ("Flash AGNOS", "On" if o.flash else "Off", lambda: self.change(flash=not o.flash)),
             ("Source", o.branch if not o.owner else o.owner + "/" + o.branch, lambda: self.show("source")),
@@ -303,7 +373,7 @@ class Screen:
         options = self.options
         options.validate()
         self.submit("Checking recovery options", lambda: self.recovery.review_options(options),
-                    self.show_summary, "Could not verify recovery options.", retry=self.edit_options)
+                    self.show_summary, "Could not verify recovery options.", retry=self.back_to_choices)
 
     def show_summary(self, plan):
         self.direct_plan = plan
@@ -313,6 +383,10 @@ class Screen:
     def summary(self):
         plan = self.direct_plan
         o, source = plan.options, plan.source
+        if o.factory_reset:
+            return [("Factory Reset", "Erase apps, settings, accounts, Wi-Fi and internal recordings."),
+                    ("Keep AGNOS", "Keep cache and any separate recording drive. Reboot into setup."),
+                    ("Keep power on", "Deleted data cannot be recovered from this menu.")]
         rows = []
         if source.revision:
             rows.extend([("GitHub source", source.repo), ("Branch", o.branch), ("Commit", source.revision)])
@@ -338,6 +412,8 @@ class Screen:
 
     def direct_verb(self):
         o = self.direct_plan.options
+        if o.factory_reset:
+            return "Erase user data"
         if not o.erase:
             return "Flash and keep data"
         return "Flash and erase" if o.flash else "Erase old data"
@@ -360,7 +436,7 @@ class Screen:
         if self.direct_plan is not None:
             plan = self.direct_plan
             self.submit("Preparing recovery", lambda: self.recovery.install_options(plan, self.report, cancellation),
-                        self.ready_to_reboot, "Recovery stopped. Check the device before retrying.", retry=self.edit_options)
+                        self.ready_to_reboot, "Recovery stopped. Check the device before retrying.", retry=self.back_to_choices)
             self.installing = True
             return
         plan = self.plan

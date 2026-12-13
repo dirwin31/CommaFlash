@@ -43,12 +43,15 @@ class Options:
     ssh: str = ""
     ssid: str = ""
     psk: str = field(default="", repr=False)
+    factory_reset: bool = False
 
     @property
     def repo(self):
         return self.owner + "/openpilot" if self.owner else "StarPilotHQ/StarPilot"
 
     def validate(self):
+        if self.factory_reset and self != Options(flash=False, erase=True, factory_reset=True):
+            raise ValueError("Factory reset can only clear userdata")
         if not self.flash and not self.erase:
             raise ValueError("Select Flash AGNOS or Delete old data")
         if not self.erase and (self.install or self.ssh or self.ssid or self.psk):

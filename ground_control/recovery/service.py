@@ -82,8 +82,9 @@ class Recovery:
 
     def review_options(self, options):
         from ground_control import direct
-        require(self.profile is not None, "Connect to Wi-Fi first")
-        set_clock(int((BOOT_ROOT / "build-epoch").read_text()))
+        if not options.factory_reset:
+            require(self.profile is not None, "Connect to Wi-Fi first")
+            set_clock(int((BOOT_ROOT / "build-epoch").read_text()))
         return direct.review(options, self.model, independent=True)
 
     def install_options(self, plan, progress, cancellation):

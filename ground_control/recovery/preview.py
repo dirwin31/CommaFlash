@@ -53,7 +53,7 @@ class PreviewBackend:
         if self.blocked:
             raise ValueError(BLOCKED)
         source = SimpleNamespace(repo=options.repo, revision="0123456789abcdef" if options.flash or options.install else "",
-                                 version="0.0 (preview)", keys=("demo",) if options.ssh else ())
+                                 version="20.8.3 (preview)", keys=("demo",) if options.ssh else ())
         return SimpleNamespace(options=options, source=source, model=device_model(), target="b", media=False)
 
     def install_options(self, plan, progress, cancellation):
@@ -68,7 +68,7 @@ class PreviewBackend:
 
     def select(self, channel):
         time.sleep(self.pace)
-        release = SimpleNamespace(channel=channel, model=device_model(), agnos_version="0.0 (preview)",
+        release = SimpleNamespace(channel=channel, model=device_model(), agnos_version="20.8.3 (preview)",
                                   revision="0123456789abcdef0123456789abcdef01234567")
         if self.blocked:
             return release, None, BLOCKED

@@ -1,6 +1,27 @@
 # Ground Control recovery options
 
-After Wi-Fi selection, choose the operations to perform. On comma four, swipe left to see the second page with SSH, Wi-Fi, Signed install and Review. Tap a selected SSH account or network again to clear it. Turning off **Delete old data** clears all three optional setup choices.
+## Start here
+
+With a Ground Control recovery image installed on the booting slot, tap the screen five times as the device starts. Start tapping immediately. The early boot check extends its window once it sees a touch. An unfinished signed installation may take you directly to recovery review. On stock AGNOS 20.8.3 the same gesture opens the stock reset screen. Cancel it if you expected Ground Control.
+
+The menu works on the device touchscreen. Factory Reset works offline. For downloads, connect to a Wi-Fi network with access to the selected source. The installer opened from running AGNOS uses the current connection. On comma four, swipe left for the second page and swipe down to go back.
+
+| Choice | What happens after you review and confirm |
+| --- | --- |
+| Repair AGNOS | Write the selected branch's AGNOS to the inactive slot. Keep installed software and data. Use a compatible branch to avoid another update at boot. |
+| Full Recovery | Flash the selected branch's AGNOS, clear userdata and cache and install its software. Optionally save Wi-Fi and SSH keys. |
+| Factory Reset | Clear apps, accounts, network settings and internal recordings without downloading anything. Keep firmware, cache and any separate recording drive. Reboot into setup. |
+| Advanced | Select individual operations using the table below. |
+| Signed install | Install a signed Stable or Testing release with its own first-boot checks. Use this to install a release that includes Ground Control. |
+| Reboot or Exit | Restart from early recovery or leave the installer when launched from running AGNOS. |
+
+Repair and Full Recovery resolve live GitHub branches. Their boot images can replace Ground Control, even when the AGNOS version number stays the same. Only the signed channel uses the configured release server. Check the review screen for the exact target and erasure scope.
+
+Factory Reset uses file deletion on an existing validated filesystem. It does not reformat damaged userdata or remove old settings in cache. Advanced with **Delete old data** alone also clears cache. The installer leaves the protected persist partition alone. If the recovery image cannot boot, or neither the verified Wi-Fi cache nor an installed system can supply networking, have USB recovery available.
+
+## Advanced
+
+On comma four, swipe left for SSH, Wi-Fi, Signed install and Review. Tap a selected SSH account or network again to clear it. Turning off **Delete old data** clears all three optional setup choices.
 
 | Flash AGNOS | Delete old data | Result after confirmation |
 | --- | --- | --- |

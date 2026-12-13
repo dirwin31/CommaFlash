@@ -91,7 +91,7 @@ class BigView(View):
         if not screen.networks:
             self.label("No supported networks found", left, top, right - left, height, 60, color=GREY, alpha=255,
                        align="center", valign="middle")
-        self.bottom(("Exit", screen.stop) if screen.can_exit else None, ("Scan again", screen.scan))
+        self.bottom(("Back", screen.home), ("Scan again", screen.scan))
 
     def network_status(self, network, right, y):
         if network.security == "Saved":
@@ -165,16 +165,23 @@ class BigView(View):
     def draw_options(self):
         screen = self.screen
         source = screen.stage == "source"
-        self.title("Software source" if source else "Recovery options")
+        title = "Ground Control" if screen.stage == "home" else "Recovery options"
+        if screen.stage == "home" and screen.reason == "preview":
+            title += " preview"
+        self.title("Software source" if source else title)
         width = (self.width - 3 * MARGIN) / 2
-        for i, (title, value, action) in enumerate(screen.option_items()):
-            style = "danger" if title == "Delete old data" and value == "On" else (
-                "primary" if value == "On" or title == "Review" else "normal")
-            self.button(MARGIN + (i % 2) * (width + MARGIN), 185 + 166 * (i // 2), width, 148,
+        items = screen.option_items()
+        pitch = {4: 299, 6: 268}.get(len(items), 166)
+        for i, (title, value, action) in enumerate(items):
+            danger = title == "Factory Reset" or (title == "Delete old data" and value == "On")
+            style = "danger" if danger else (
+                "primary" if value == "On" or title in ("Review", "Repair AGNOS", "Signed install") else "normal")
+            self.button(MARGIN + (i % 2) * (width + MARGIN), 185 + pitch * (i // 2), width, pitch - 18,
                         title + "   " + self.elide(value, 43, "medium", 430), action, style, 43, bool(action))
-        if not source:
-            self.bottom(("Exit", screen.stop) if screen.can_exit else ("Change Wi-Fi", screen.scan))
+        if screen.stage == "options":
+            self.bottom(("Main menu", screen.home))
 
+    draw_home = draw_options
     draw_source = draw_options
 
     def draw_summary(self):
@@ -204,7 +211,7 @@ class BigView(View):
             screen.summary_page += delta
             screen.show("summary")
 
-        back = ("Back", (lambda: change(-1)) if page else screen.edit_options)
+        back = ("Back", (lambda: change(-1)) if page else screen.back_to_choices)
         if page + 1 < len(pages):
             self.bottom(back, ("Next", lambda: change(1)))
             return
@@ -225,7 +232,7 @@ class BigView(View):
                        align="right", valign="middle")
             if selected:
                 self.icon("big_check", self.width - MARGIN - 195, y, 100, 230)
-        self.bottom(("Back", screen.edit_options), ("Continue", lambda: screen.channel(screen.choice)))
+        self.bottom(("Back", screen.back_to_choices), ("Continue", lambda: screen.channel(screen.choice)))
 
     def select(self, name):
         self.screen.choice = name

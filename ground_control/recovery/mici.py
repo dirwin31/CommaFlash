@@ -61,14 +61,16 @@ class MiciView(View):
     def back_action(self):
         screen = self.screen
         leave = screen.stop if screen.can_exit else None
-        if screen.stage == "networks":
+        if screen.stage == "home":
             return leave
+        if screen.stage in ("networks", "options"):
+            return screen.home
         if screen.stage == "password":
             return screen.cancel_field
-        if screen.stage in ("source", "summary", "channel"):
-            return screen.edit_options
-        if screen.stage == "options":
-            return leave or screen.scan
+        if screen.stage == "source":
+            return screen.source_back
+        if screen.stage in ("summary", "channel"):
+            return screen.back_to_choices
         if screen.stage == "review" and not screen.offline:
             return lambda: screen.show("channel")
         if screen.stage == "confirm":
@@ -112,7 +114,7 @@ class MiciView(View):
             if abs(left) >= self.width:
                 continue
             for i, tile in enumerate(page):
-                if grid:
+                if grid is True or (grid and index in grid):
                     tile(left + 10 + (i % 2) * 262, 10 + (i // 2) * 110)
                 else:
                     tile(left + (140 if len(page) == 1 else 8 + i * 264))
@@ -186,19 +188,27 @@ class MiciView(View):
         items.append(tile("Scan again", "Wi-Fi networks", screen.scan, "refresh"))
         self.pages([items[i:i + 4] for i in range(0, len(items), 4)], grid=True)
 
-    def draw_options(self):
-        def tile(title, value, action):
-            def draw(x, y):
-                active = value == "On" or title == "Review" or (title in ("Pre-load SSH key", "Save Wi-Fi")
-                                                               and action and value != "Off")
-                self.surface(x, y, 254, 102, action, active)
-                self.label(title, x + 14, y + 10, 226, 42, 24, "bold", INK if action else MUTED, 255, valign="middle")
-                color = PINK if title == "Delete old data" and active else CYAN if active else PURPLE
-                self.label(value, x + 14, y + 55, 226, 33, 19, "medium", color, 255, valign="middle")
-            return draw
+    def option_tile(self, title, value, action):
+        def draw(x, y):
+            configured = title in ("Pre-load SSH key", "Save Wi-Fi") and action and value != "Off"
+            active = value == "On" or title in ("Review", "Repair AGNOS") or configured
+            self.surface(x, y, 254, 102, action, active)
+            self.label(title, x + 14, y + 10, 226, 42, 24, "bold", INK if action else MUTED, 255, valign="middle")
+            danger = title == "Factory Reset" or (title == "Delete old data" and active)
+            color = PINK if danger else CYAN if active else PURPLE
+            self.label(value, x + 14, y + 55, 226, 33, 19, "medium", color, 255, valign="middle")
+        return draw
 
-        tiles = [tile(*item) for item in self.screen.option_items()]
+    def draw_options(self):
+        tiles = [self.option_tile(*item) for item in self.screen.option_items()]
         self.pages([tiles[i:i+4] for i in range(0, len(tiles), 4)], grid=True)
+
+    def draw_home(self):
+        items = self.screen.home_items()
+        first = [self.option_tile(*item) for item in items[:4]]
+        second = [self.card(title, value, icon, action, secondary=icon == "shield")
+                  for (title, value, action), icon in zip(items[4:], ("shield", "back"))]
+        self.pages([first, second], grid={0})
 
     draw_source = draw_options
 
@@ -207,7 +217,7 @@ class MiciView(View):
         cards = []
         for title, text in screen.summary():
             cards.extend(self.paragraphs(text, title))
-        self.pages([*pairs(cards), [self.card("Back", "Change options", "back", screen.edit_options),
+        self.pages([*pairs(cards), [self.card("Back", "Change options", "back", screen.back_to_choices),
                                     self.card("Continue", screen.direct_verb(), "next",
                                               lambda: screen.show("confirm"), secondary=True)]])
 

@@ -98,7 +98,10 @@ class MountedInstaller:
 
     def review_options(self, options):
         from ground_control import direct
-        require(self.profile is not None, "Connect to Wi-Fi first")
+        if not options.factory_reset:
+            require(self.profile is not None, "Connect to Wi-Fi first")
+        else:
+            self.start()
         return direct.review(options, self.model, independent=False)
 
     def install_options(self, plan, progress, cancellation):

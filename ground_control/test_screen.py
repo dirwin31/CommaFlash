@@ -469,6 +469,61 @@ class ScreenTests(unittest.TestCase):
         screen.connect.assert_not_called()
         self.assertEqual(screen.stage, "networks")
 
+    def test_guided_modes_from_boot_menu(self):
+        for model, panel in PANELS.items():
+            for index, mode in enumerate(("repair", "full", "reset", "advanced")):
+                with self.subTest(model=model, mode=mode):
+                    backend = PreviewBackend(pace=0)
+                    backend.saved_install = lambda: None
+                    backend.start = Mock()
+                    backend.install_options = Mock(return_value="reboot")
+                    screen = Screen(self.display(panel), backend, "requested")
+                    self.addCleanup(screen.executor.shutdown)
+
+                    def finish():
+                        screen.task.result(timeout=5)
+                        screen.poll_job()
+                        screen.draw()
+
+                    screen.begin()
+                    finish()
+                    self.assertEqual(screen.stage, "home")
+                    backend.start.assert_not_called()
+                    self.tap(screen, screen.buttons[index][0])
+                    self.assertEqual(screen.mode, mode)
+                    finish()
+                    if mode == "reset":
+                        backend.start.assert_not_called()
+                        self.assertTrue(screen.direct_plan.options.factory_reset)
+                        self.assertFalse(screen.direct_plan.options.flash)
+                    else:
+                        backend.start.assert_called_once_with()
+                        self.assertEqual(screen.stage, "networks")
+                        screen.choose(screen.networks[2])
+                        finish()
+                        if mode == "advanced":
+                            self.assertEqual(screen.stage, "options")
+                            continue
+                        self.assertEqual(screen.stage, "source")
+                        self.tap(screen, screen.buttons[1][0])
+                        if mode == "full":
+                            self.assertEqual(screen.stage, "options")
+                            self.tap(screen, screen.buttons[3][0])
+                        finish()
+                        options = screen.direct_plan.options
+                        self.assertEqual(options.branch, "testing")
+                        self.assertTrue(options.flash)
+                        self.assertEqual(options.install, mode == "full")
+                        self.assertEqual(options.erase, mode == "full")
+                    self.assertEqual(screen.stage, "summary")
+                    backend.install_options.assert_not_called()
+                    screen.back_to_choices()
+                    self.assertIsNone(screen.direct_plan)
+                    screen.home()
+                    screen.draw()
+                    self.assertFalse(screen.options.erase)
+                    backend.install_options.assert_not_called()
+
     def test_the_preview_walks_from_wifi_to_reboot_and_leaves_when_idle(self):
         for model, panel in PANELS.items():
             with self.subTest(model=model):
@@ -482,10 +537,13 @@ class ScreenTests(unittest.TestCase):
                     screen.draw()
 
                 screen.begin()
+                self.assertEqual(screen.stage, "home")
+                screen.start_mode("signed")
                 finish()
                 self.assertEqual(screen.stage, "networks")
                 screen.choose(screen.networks[2])
                 finish()
+                self.assertEqual(screen.stage, "channel")
                 screen.channel("stable")
                 finish()
                 self.assertEqual(screen.stage, "review")

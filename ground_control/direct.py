@@ -72,7 +72,7 @@ def inspect(options, source, model, cache):
     worker.check_writers()
     device = cache_partition().device
     check_cache(cache, device)
-    if options.erase:
+    if options.erase and not options.factory_reset:
         writers.require_writers_stopped(cache)
     if os.path.lexists(stage):
         private_stage(root, create=False)
@@ -87,7 +87,9 @@ def inspect(options, source, model, cache):
 
 
 def review(options, model, independent):
-    source = github_source.resolve(urllib.request.build_opener(HTTPSRedirect()), options, model)
+    options.validate()
+    source = (github_source.Source() if options.factory_reset else
+              github_source.resolve(urllib.request.build_opener(HTTPSRedirect()), options, model))
     with volumes(independent, model) as cache:
         return inspect(options, source, model, cache)
 
@@ -155,7 +157,7 @@ def prepare(work, plan, progress, cancellation):
     os.sync()
 
 
-def erase(work, cache, mounts, guard):
+def erase(work, cache, mounts, guard, *, clear_cache):
     next_check = 0
 
     def check():
@@ -168,12 +170,13 @@ def erase(work, cache, mounts, guard):
     userdata.release_update_overlay()
     guard()
     root = userdata.DATA
-    fd = os.open(cache, userdata.DIRECTORY)
-    try:
-        require(os.fstat(fd).st_dev == cache.stat().st_dev, "Cache changed")
-        userdata.empty_tree(fd, userdata.fd_mount(fd), check=check)
-    finally:
-        os.close(fd)
+    if clear_cache:
+        fd = os.open(cache, userdata.DIRECTORY)
+        try:
+            require(os.fstat(fd).st_dev == cache.stat().st_dev, "Cache changed")
+            userdata.empty_tree(fd, userdata.fd_mount(fd), check=check)
+        finally:
+            os.close(fd)
     userdata.clean_userdata(mounts, guard, keep_launcher=False, keep_recordings=True)
     stage = work.parent
     fd = os.open(stage, userdata.DIRECTORY)
@@ -203,7 +206,7 @@ def commit(work, plan, cache, mounts, progress, guard):
             require(layout.image_matches(plan.target, image), "AGNOS readback failed")
     if plan.options.erase:
         progress("Deleting old data")
-        erase(work, cache, mounts, guard)
+        erase(work, cache, mounts, guard, clear_cache=not plan.options.factory_reset)
     if plan.options.flash:
         progress("Selecting verified slot")
         layout.check()
@@ -223,7 +226,7 @@ def run(plan, progress, cancellation, independent):
         def guard():
             writers.require_writers_stopped()
             check_cache(cache, plan.cache_device)
-            if plan.options.erase:
+            if plan.options.erase and not plan.options.factory_reset:
                 writers.require_writers_stopped(cache)
             require(slots.boot_state() == plan.boot and os.path.samestat(identity, private_stage(root, create=False).stat())
                     and not os.path.lexists(stage / JOURNAL_FILE)
