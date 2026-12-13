@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-b=$PWD/.work/bench-four
+b=$PWD/.work/bench-four-20.8.3
 ip=192.168.35.10
 base=https://$ip:8443/ground-control
 name=ground-control-four
@@ -43,7 +43,34 @@ preflight() {
   done
   echo 'Preflight passed. Boot, Wi-Fi recovery and first boot remain unverified on hardware.'
 }
+preview() {
+  local binary="$b/build/ground-control-preview" digest launch
+  digest=$(python3 - "$binary" "$b/checksums" <<'PYTHON'
+import hashlib, sys, zipfile
+from pathlib import Path
+binary = Path(sys.argv[1])
+expected = [line.split()[0] for line in Path(sys.argv[2]).read_text().splitlines()
+            if line.endswith("  build/ground-control-preview")]
+digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+if expected != [digest]:
+    raise SystemExit("Preview checksum mismatch")
+with zipfile.ZipFile(binary) as archive:
+    names = set(archive.namelist())
+    if "ground_control/recovery/preview.py" not in names or any(
+        name.endswith(("/mounted.py", "/service.py", "/direct.py", "/install.py", "/slots.py", "/partitions.py"))
+        for name in names
+    ):
+        raise SystemExit("Unexpected preview package")
+print(digest)
+PYTHON
+)
+  launch=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.stdin.read()))' < ground_control/integration/bench_launch.sh)
+  echo "Preview temporarily stops StarPilot. Keep the comma parked."
+  remote "sudo -n /bin/sh -c $launch sh $digest preview" < "$binary"
+  echo "Preview requested. Swipe down from the main menu to exit on comma four."
+}
 case "${1:-}" in
+  preview) preview ;;
   verify) verify ;;
   start)
     verify
@@ -62,7 +89,7 @@ case "${1:-}" in
     ;;
   check) preflight ;;
   open)
-    echo 'Real installer on 192.168.35.249. Final on-screen slide erases data and flashes AGNOS.'
+    echo 'Real installer on 192.168.35.249. Use Signed install for the 20.8.3 bench trial. A final slide can erase data or flash firmware.'
     echo 'Use a dedicated bench device with stable power, backups and independent USB recovery.'
     read -r -p 'Type OPEN REAL INSTALLER to continue: ' answer
     [[ "$answer" == 'OPEN REAL INSTALLER' ]] || exit 1
@@ -73,5 +100,5 @@ case "${1:-}" in
     echo 'Launch requested. Check the device display. No install gesture was sent.'
     ;;
   stop) docker stop "$name" ;;
-  *) echo 'Usage: scripts/bench-four {verify|start|check|open|stop}'; exit 2 ;;
+  *) echo 'Usage: scripts/bench-four {preview|verify|start|check|open|stop}'; exit 2 ;;
 esac
