@@ -80,6 +80,82 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bootloader"):
             github.resolve(opener, options, "comma tici")
 
+    def test_comma_chain_and_suffixed_version(self):
+        def rows(hashes):
+            data = manifest("main")
+            for row in data:
+                if row["name"] in PARTITIONS[:5]:
+                    row["hash_raw"] = hashes[PARTITIONS.index(row["name"])]
+            return response(json.dumps(data).encode())
+
+        def fetch(url, **kwargs):
+            if url.endswith("repos/tester/openpilot"):
+                return response(b'{"full_name":"tester/openpilot","private":false}')
+            if "/git/ref/" in url:
+                ref = "refs/heads/" + url.split("/heads/")[1]
+                return response(json.dumps(dict(ref=ref, object=dict(type="commit", sha="a"*40))).encode())
+            if url.endswith("launch_env.sh"):
+                return response(b'  export AGNOS_VERSION="20.8-sunnypilot.1"')
+            if "tester" in url:
+                return rows(github.COMMA)
+            return response(json.dumps(manifest("c3" if "-c3." in url else "main")).encode())
+
+        opener = Mock()
+        opener.open.side_effect = fetch
+        options = Options(owner="tester", branch="staging")
+        for model in ("comma tizi", "comma mici"):
+            self.assertEqual(github.resolve(opener, options, model).version, "20.8-sunnypilot.1")
+        with self.assertRaisesRegex(ValueError, "bootloader"):
+            github.resolve(opener, options, "comma tici")
+
+    def test_new_comma_bootloader_needs_no_code_change(self):
+        def fetch(url, **kwargs):
+            if url.endswith("repos/tester/openpilot"):
+                return response(b'{"full_name":"tester/openpilot","private":false}')
+            if "/git/ref/" in url:
+                ref = "refs/heads/" + url.split("/heads/")[1]
+                branches.append(url)
+                return response(json.dumps(dict(ref=ref, object=dict(type="commit", sha="a"*40))).encode())
+            if url.endswith("launch_env.sh"):
+                return response(b"export AGNOS_VERSION=99.1")
+            if "tester" in url or "commaai" in url:
+                return response(json.dumps(manifest("future")).encode())
+            return response(json.dumps(manifest("c3" if "-c3." in url else "main")).encode())
+
+        opener = Mock()
+        opener.open.side_effect = fetch
+        for model in ("comma tici", "comma tizi", "comma mici"):
+            branches = []
+            github.resolve(opener, Options(owner="tester", branch="staging"), model)
+            self.assertTrue(branches[-1].endswith("commaai/openpilot/git/ref/heads/release-" + model.split()[-1]))
+
+    def test_git_lfs(self):
+        payload = b"#!/bin/sh\n" + bytes(2000)
+        oid = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp).resolve()
+            git(tree, "init", "-q")
+            (tree / ".gitattributes").write_text("updater filter=lfs -text\n")
+            (tree / ".lfsconfig").write_text("[lfs]\n  url = https://example.com/lfs\n")
+            updater = tree / "updater"
+            pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(payload)}\n"
+            updater.write_text(pointer)
+            updater.chmod(0o755)
+            git(tree, "add", ".")
+            batch = dict(objects=[dict(oid=oid, actions=dict(download=dict(href="https://example.com/o")))])
+            opener = Mock()
+            opener.open.side_effect = [response(json.dumps(batch).encode()), response(payload[:-1] + b"x")]
+            with self.assertRaisesRegex(ValueError, "verification"):
+                github.download_lfs(opener, tree, "tester/openpilot", lambda text: None)
+            self.assertEqual(updater.read_text(), pointer)
+            opener.open.side_effect = [response(json.dumps(batch).encode()), response(payload)]
+            github.download_lfs(opener, tree, "tester/openpilot", lambda text: None)
+            self.assertEqual(updater.read_bytes(), payload)
+            self.assertTrue(os.access(updater, os.X_OK))
+            self.assertIn(f"size: {len(payload)}".encode(), git(tree, "ls-files", "--debug", "updater"))
+            self.assertEqual(git(tree, "show", ":updater").decode(), pointer)
+            self.assertEqual((tree / ".git/lfs/objects" / oid[:2] / oid[2:4] / oid).read_bytes(), payload)
+
     def test_ssh(self):
         key = "ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(32)).decode()
         opener = Mock()

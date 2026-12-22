@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from 'bun:test';
-import { loadRelease } from './release.js';
+import { checkForkBootChain, loadRelease } from './release.js';
 
 test('uses one live revision for each branch and preserves its mirror order', async () => {
   const stable = '1'.repeat(40);
@@ -64,6 +64,39 @@ test('falls back for official channels and pins every GitLab input to one commit
       null,stable,stable,stable,testing,testing,testing,
     ]);
     await expect(loadRelease('other')).rejects.toThrow('Unknown StarPilot branch');
+  } finally {
+    fetchMock.mockRestore();
+  }
+});
+
+test('accepts a new comma bootloader from comma\'s own release branch for that model', async () => {
+  const names = ['xbl','xbl_config','abl','aop','devcfg','boot','system'];
+  const manifest = letter => names.map(name => ({
+    name, size:4096, has_ab:true, sparse:false, hash:letter.repeat(64), hash_raw:letter.repeat(64),
+    url:'https://files.firestar.link/image',
+  }));
+  const branches = [];
+  const fetchMock = spyOn(globalThis,'fetch').mockImplementation(async url => {
+    if (url.endsWith('/commits/stable')) return Response.json({sha:'1'.repeat(40)});
+    if (url.endsWith('/repos/commaai/openpilot')) return Response.json({private:false,full_name:'commaai/openpilot'});
+    if (url.includes('/git/ref/heads/')) {
+      const branch = url.split('/heads/')[1];
+      branches.push(branch);
+      return Response.json({ref:'refs/heads/' + branch,object:{sha:'2'.repeat(40)}});
+    }
+    if (url.endsWith('/launch_env.sh')) return new Response('export AGNOS_VERSION=99.1\n');
+    if (url.includes('commaai/openpilot')) {
+      return url.endsWith('/agnos.json') ? Response.json(manifest('f')) : new Response(null,{status:404});
+    }
+    return Response.json(manifest(url.endsWith('/agnos-c3.json') ? 'a' : 'b'));
+  });
+  const images = manifest('f');
+  try {
+    for (const [type,branch] of [['32','release-tici'],['33','release-tizi'],['34','release-mici']]) {
+      await checkForkBootChain(images,type);
+      expect(branches.at(-1)).toBe(branch);
+    }
+    await expect(checkForkBootChain(manifest('e'),'33')).rejects.toThrow('hardware');
   } finally {
     fetchMock.mockRestore();
   }

@@ -1,4 +1,5 @@
-import {browserRef, COMMIT, github, STAR_PILOT_MIRROR} from './github.js';
+import {browserRef, COMMIT, github, resolveFork, STAR_PILOT_MIRROR} from './github.js';
+import {imagesForDevice} from './devices.js';
 
 const SOURCE = 'https://raw.githubusercontent.com/StarPilotHQ/StarPilot';
 const HARDWARE = 'openpilot/common/hardware/comma';
@@ -13,6 +14,12 @@ const OFFICIAL_RECOVERY_CHAIN = {
   abl: 'b6fba807b9bcd66a31f2afb0eba5163ec239693ad32e2e4200f6c356adfe098c',
   aop: '78b2287ca219a0811b3004c523fa0f4749e4d1fd92be3aba61699305b7943ad1',
   devcfg: 'f71df3a86958c093ba3969254c4db025187eef9385427f1ade946742939b43cc',
+};
+// comma's current chains are read live. This AGNOS 20.8 one stays for forks that lag behind.
+const COMMA_CHAIN = {
+  ...OFFICIAL_RECOVERY_CHAIN,
+  xbl: 'f289f018c2fd1437f8e530cd6b986850a14078ce110c6c7b2fc18e8e06103729',
+  abl: 'c8270604f6f868ba20c70e93d6829a8a52e2ccec0a648d195632b8002a59bb1c',
 };
 
 export function validBranch(branch) {
@@ -82,7 +89,7 @@ export async function loadRelease(branch) {
 export async function loadForkRelease(fork, flash = true) {
   const base = fork.revision + '/';
   const env = await github(fork.repo, base + 'launch_env.sh', 'text');
-  const version = env?.match(/^\s*export AGNOS_VERSION=["']?(\d+(?:\.\d+)+)["']?\s*$/m)?.[1];
+  const version = env?.match(/^\s*export AGNOS_VERSION=["']?(\d+(?:\.\d+)+(?:-[A-Za-z0-9.]+)?)["']?\s*$/m)?.[1];
   if (!flash) return {...fork, version};
   if (!version) throw new Error('This fork does not specify an AGNOS version');
   for (const directory of [HARDWARE, 'openpilot/system/hardware/comma',
@@ -102,6 +109,26 @@ export function verifyForkBootChain(images, reference, deviceType) {
     return HASH.test(hash) && hash === expected(name);
   });
   if (matches(name => reference.find(image => image.name === name)?.hash_raw)) return;
-  if (['33', '34'].includes(deviceType) && matches(name => OFFICIAL_RECOVERY_CHAIN[name])) return;
+  if (['33', '34'].includes(deviceType) &&
+      [OFFICIAL_RECOVERY_CHAIN, COMMA_CHAIN].some(chain => matches(name => chain[name]))) return;
   throw new Error('This fork’s bootloader does not match the detected hardware. Nothing was written.');
+}
+
+// comma ships a release branch per model. comma 3's stays on the bootloader that hardware needs.
+const COMMA_BRANCHES = {'32': ['release-tici'], '33': ['release-tizi', 'release-mici'], '34': ['release-mici', 'release-tizi']};
+
+export async function checkForkBootChain(images, deviceType) {
+  const sources = [
+    () => loadRelease('stable'),
+    ...(COMMA_BRANCHES[deviceType] ?? []).map(branch => async () => loadForkRelease(await resolveFork('commaai', branch))),
+  ];
+  let failure;
+  for (const load of sources) {
+    try {
+      return verifyForkBootChain(images, imagesForDevice(await load(), deviceType), deviceType);
+    } catch (cause) {
+      failure = cause;
+    }
+  }
+  throw failure;
 }

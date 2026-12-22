@@ -65,3 +65,16 @@ test('allows the complete official recovery boot chain on comma 3X and four', ()
   expect(() => verifyForkBootChain(images,release.c3Images,'32')).toThrow('hardware');
   expect(() => verifyForkBootChain(imagesForDevice(release,'32'),release.c3Images,'32')).not.toThrow();
 });
+
+test('allows comma AGNOS 20.8 boot chain on comma 3X and four only', () => {
+  const images = Object.entries({
+    xbl: 'f289f018c2fd1437f8e530cd6b986850a14078ce110c6c7b2fc18e8e06103729',
+    xbl_config: '758552ecf92b5569677197783bf0ccb73d7f961685308e45d3276ac9dd974f85',
+    abl: 'c8270604f6f868ba20c70e93d6829a8a52e2ccec0a648d195632b8002a59bb1c',
+    aop: '78b2287ca219a0811b3004c523fa0f4749e4d1fd92be3aba61699305b7943ad1',
+    devcfg: 'f71df3a86958c093ba3969254c4db025187eef9385427f1ade946742939b43cc',
+  }).map(([name, hash_raw]) => ({name, hash_raw}));
+  const reference = images.map(image => ({...image, hash_raw:'d'.repeat(64)}));
+  for (const type of ['33', '34']) expect(() => verifyForkBootChain(images,reference,type)).not.toThrow();
+  expect(() => verifyForkBootChain(images,reference,'32')).toThrow('hardware');
+});

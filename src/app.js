@@ -4,7 +4,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { flashRelease, planFlash } from './flash.js';
 import { downloadImage, probeStorage } from './images.js';
-import { loadForkRelease, loadRelease, verifyForkBootChain } from './release.js';
+import { checkForkBootChain, loadForkRelease, loadRelease } from './release.js';
 import { resolveFork, validRef } from './github.js';
 import { stageFork, stageOfficialMirror } from './fork.js';
 import { imagesForDevice } from './devices.js';
@@ -160,7 +160,7 @@ async function runRecovery(flash, erase, setup, selectedRelease) {
     const release = await selectedRelease;
     if (release) Object.assign(attempt.release, {agnos:release.version, revision:release.revision});
     const images = flash ? imagesForDevice(release,deviceType) : [];
-    if (flash && setup.fork) verifyForkBootChain(images,imagesForDevice(await loadRelease('stable'),deviceType),deviceType);
+    if (flash && setup.fork) await checkForkBootChain(images,deviceType);
     const plan = flash ? await planFlash(device,images,deviceType) : null;
     if (plan) attempt.slots = {active:plan.active, target:plan.target};
     root = localFolder ?? await navigator.storage.getDirectory();
