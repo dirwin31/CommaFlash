@@ -34,11 +34,11 @@ On comma four, swipe left for SSH, Wi-Fi, Signed install and Review. Tap a selec
 
 ## GitHub recovery
 
-Choose **Source** for StarPilot Stable, Testing or Other. For Other, enter the owner of a public GitHub openpilot repository and the exact branch. The review shows the resolved repository and commit, including any rename. Check them carefully. A fork can supply both AGNOS and the application, take control of the device, read secrets and replace Ground Control. The installer checks image hashes and hardware bootloader compatibility. These checks do not authenticate a fork as a StarPilot release.
+Choose **Source** for StarPilot Stable, Testing or Other. For Other, enter the owner of a public GitHub openpilot repository and the exact branch. The review shows the resolved repository and commit, including any rename. Check them carefully. A fork can supply both AGNOS and the application, take control of the device, read secrets and replace Ground Control. The installer checks image hashes and requires a bootloader matching StarPilot Stable, comma's release branch for the model or, on comma 3X and four, a known earlier comma chain. These checks do not authenticate a fork as a StarPilot release.
 
 When deleting old data, choose any combination of the following.
 
-- **Install StarPilot** or **Install fork** checks out the reviewed commit and its pinned public GitHub submodules. Git LFS downloads and private repositories are unsupported. If keeping AGNOS, verify the selected branch works with the installed version. Without a software install, the device returns to setup.
+- **Install StarPilot** or **Install fork** checks out the reviewed commit and its pinned public GitHub submodules. Git LFS files are downloaded and verified. Private repositories are unsupported. If keeping AGNOS, verify the selected branch works with the installed version. Without a software install, the device returns to setup.
 - **Pre-load SSH key** grants access to the selected GitHub account's public keys fetched at review. Verify the username and key count before confirming.
 - **Save Wi-Fi** stores the entered WPA2 network on the next boot. The current download connection is independent of this setting.
 

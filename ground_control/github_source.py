@@ -2,9 +2,13 @@
 
 import base64
 import configparser
+import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
+import sys
 import tempfile
 import urllib.request
 from dataclasses import dataclass
@@ -22,6 +26,27 @@ ALTERNATE = (
     "78b2287ca219a0811b3004c523fa0f4749e4d1fd92be3aba61699305b7943ad1",
     "f71df3a86958c093ba3969254c4db025187eef9385427f1ade946742939b43cc",
 )
+# comma's current chains are read live. These older ones stay for forks that lag behind. Same as src/release.js.
+COMMA_REPO = "commaai/openpilot"
+COMMA = (
+    "f289f018c2fd1437f8e530cd6b986850a14078ce110c6c7b2fc18e8e06103729",
+    ALTERNATE[1],
+    "c8270604f6f868ba20c70e93d6829a8a52e2ccec0a648d195632b8002a59bb1c",
+    ALTERNATE[3],
+    ALTERNATE[4],
+)
+LFS_POINTER = re.compile(rb"version https://git-lfs\.github\.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n")
+LFS_LIMIT = 4 * 1024**3
+LFS_CLEAN = """
+import hashlib, sys
+digest, size = hashlib.sha256(), 0
+while block := sys.stdin.buffer.read(1 << 20):
+    digest.update(block)
+    size += len(block)
+sys.stdout.write(f"version https://git-lfs.github.com/spec/v1\\noid sha256:{digest.hexdigest()}\\nsize {size}\\n")
+"""
+# openpilot replaced the Git LFS server with its own client and this bucket.
+OPENPILOT_LFS = "https://huggingface.co/buckets/commaai/openpilot-lfs/resolve/sha256/"
 
 
 @dataclass(frozen=True)
@@ -71,7 +96,7 @@ def pin(opener, repo, branch):
 def manifest(opener, repo, revision, model):
     base = f"https://raw.githubusercontent.com/{repo}/{revision}/"
     env = read(opener, base + "launch_env.sh").decode()
-    version = re.search(r"""^\s*export AGNOS_VERSION=["']?(\d+(?:\.\d+)+)["']?\s*$""", env, re.M)
+    version = re.search(r"""^\s*export AGNOS_VERSION=["']?(\d+(?:\.\d+)+(?:-[A-Za-z0-9.]+)?)["']?\s*$""", env, re.M)
     require(version, "No AGNOS version in launch_env.sh")
     for folder in (HARDWARE, "openpilot/system/hardware/comma", "system/hardware/tici", "openpilot/system/hardware/tici"):
         url = base + folder + "/agnos"
@@ -93,6 +118,17 @@ def chain(images):
     return tuple(i.raw_sha256 for i in images[:5])
 
 
+def trusted_chains(opener, model):
+    """Yield the boot chains known to suit this model, fetching each only if the earlier ones don't match."""
+    yield chain(manifest(opener, REPO, pin(opener, REPO, "stable"), model)[1])
+    if MODELS[model] == "main":
+        yield ALTERNATE
+        yield COMMA
+    # comma ships a release branch per model. comma 3's stays on the bootloader that hardware needs.
+    branch = "release-" + model.split()[-1]
+    yield chain(manifest(opener, COMMA_REPO, pin(opener, COMMA_REPO, branch), model)[1])
+
+
 def resolve(opener, options, model):
     options.validate()
     keys = keys_for(opener, options.ssh) if options.ssh else ()
@@ -110,8 +146,7 @@ def resolve(opener, options, model):
         return Source(revision, keys=keys, repo=repo)
     version, images = manifest(opener, repo, revision, model)
     if options.owner:
-        _, reference = manifest(opener, REPO, pin(opener, REPO, "stable"), model)
-        require(chain(images) == chain(reference) or (MODELS[model] == "main" and chain(images) == ALTERNATE),
+        require(any(chain(images) == trusted for trusted in trusted_chains(opener, model)),
                 "Fork bootloader does not match this device")
     return Source(revision, version, images, keys, repo)
 
@@ -150,7 +185,8 @@ def submodules(tree, repo):
     config = tree / ".gitmodules"
     require(not config.is_symlink() and config.is_file() and config.stat().st_size <= CHUNK, "Invalid .gitmodules")
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read_string(config.read_text())
+    # Git ignores indentation, but configparser reads a deeper line as a continuation.
+    parser.read_string("\n".join(map(str.strip, config.read_text().splitlines())))
     urls = {section["path"]: section["url"] for section in parser.values() if "path" in section}
     for info, path in links:
         destination = tree / path.decode()
@@ -163,6 +199,80 @@ def submodules(tree, repo):
         require(match and match[1].split("/")[1].removesuffix(".git") not in ("", ".", ".."),
                 "Only public GitHub submodules are supported")
         yield destination, match[1].removesuffix(".git"), info.split()[2].decode()
+
+
+def lfs_endpoint(tree, repo):
+    config = tree / ".lfsconfig"
+    if config.is_file() and not config.is_symlink():
+        require(config.stat().st_size <= CHUNK, "Invalid .lfsconfig")
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string("\n".join(map(str.strip, config.read_text().splitlines())))
+        url = parser.get("lfs", "url", fallback="")
+        if url:
+            require(url.startswith("https://"), "Unsupported Git LFS server")
+            return url.rstrip("/")
+    return "" if (tree / "lfs.py").is_file() else f"https://github.com/{repo}.git/info/lfs"
+
+
+def lfs_actions(opener, endpoint, objects):
+    """Return the download URL and headers for each (oid, size)."""
+    if not endpoint:
+        return {oid: (OPENPILOT_LFS + oid, {}) for oid, _ in objects}
+    media = "application/vnd.git-lfs+json"
+    result = {}
+    for start in range(0, len(objects), 100):
+        body = {"operation": "download", "transfers": ["basic"],
+                "objects": [{"oid": oid, "size": size} for oid, size in objects[start:start+100]]}
+        request = urllib.request.Request(endpoint + "/objects/batch", json.dumps(body).encode(),
+                                         {"Content-Type": media, "Accept": media})
+        with opener.open(request, timeout=60) as response:
+            data = response.read(CHUNK + 1)
+        require(len(data) <= CHUNK, "Git LFS response too large")
+        for row in json.loads(data)["objects"]:
+            action = row.get("actions", {}).get("download")
+            require(action and action["href"].startswith("https://"), "A Git LFS file is unavailable")
+            result[row["oid"]] = (action["href"], action.get("header", {}))
+    require(all(oid in result for oid, _ in objects), "A Git LFS file is unavailable")
+    return result
+
+
+def download_lfs(opener, tree, repo, report):
+    """Replace LFS pointers with their verified contents, as `git lfs pull` would."""
+    wanted = {}
+    for name in filter(None, git(tree, "ls-files", "-z", "--", ":(attr:filter=lfs)").split(b"\0")):
+        path = tree / os.fsdecode(name)
+        if path.is_symlink() or path.stat().st_size > 1024:
+            continue
+        pointer = LFS_POINTER.fullmatch(path.read_bytes())
+        if pointer:
+            wanted.setdefault((pointer[1].decode(), int(pointer[2])), []).append(path)
+    if not wanted:
+        return
+    total = sum(size for _, size in wanted)
+    require(total <= LFS_LIMIT, "Git LFS files are too large")
+    actions = lfs_actions(opener, lfs_endpoint(tree, repo), list(wanted))
+    done = 0
+    for (oid, size), paths in wanted.items():
+        stored = tree / ".git/lfs/objects" / oid[:2] / oid[2:4] / oid
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        url, headers = actions[oid]
+        digest, count = hashlib.sha256(), 0
+        with opener.open(urllib.request.Request(url, headers=headers), timeout=60) as response, stored.open("wb") as out:
+            while block := response.read(CHUNK):
+                count += len(block)
+                require(count <= size, "Git LFS file has the wrong size")
+                digest.update(block)
+                out.write(block)
+                report(f"Downloading {repo} files  {(done+count) // CHUNK} of {total // CHUNK} MiB")
+        require(count == size and digest.hexdigest() == oid, "Git LFS file failed verification")
+        done += size
+        for path in paths:
+            # Writing into the existing file keeps its executable bit.
+            shutil.copyfile(stored, path)
+    # Record the new sizes in the index, or Git reports every file as modified. The filter stands in for git-lfs.
+    paths = [str(path.relative_to(tree)) for group in wanted.values() for path in group]
+    git(tree, "-c", f"filter.lfs.clean={shlex.quote(sys.executable)} -c {shlex.quote(LFS_CLEAN)}",
+        "-c", "filter.lfs.required=true", "add", "--", *paths)
 
 
 def checkout(opener, tree, repo, revision, branch, report):
@@ -186,6 +296,7 @@ def checkout(opener, tree, repo, revision, branch, report):
             git(directory, "update-ref", f"refs/remotes/origin/{branch}", commit)
             git(directory, "checkout", "--no-recurse-submodules", "-b", branch, "--track", f"origin/{branch}")
         require(git(directory, "rev-parse", "HEAD").decode().strip() == commit, "Wrong Git revision")
+        download_lfs(opener, directory, name, report)
         for child, child_repo, sha in submodules(directory, name):
             extract(child, child_repo, sha, depth+1)
 
